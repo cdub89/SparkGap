@@ -9,7 +9,7 @@ from datetime import date
 from email.message import Message
 from pathlib import Path
 
-from rbn_known import _write, base_call, busts, day_counts, known_calls, refresh, spotter
+from rbn_known import _write, base_call, busts, cache_days, day_counts, known_calls, refresh, spotter
 
 HEADER = "callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx_mode\n"
 
@@ -76,6 +76,17 @@ def test_refresh_caches_days_and_skips_unpublished(tmp_path: Path) -> None:
                    sleep=_nap) == {"K1ABC"}
     assert fetched[7:] == [date(2026, 10, 13)]           # only the missing day is tried again
     assert (tmp_path / "rbn_known.txt").read_text().splitlines()[1:] == ["K1ABC"]
+
+
+def test_cache_days_names_the_days_it_fetched_now(tmp_path: Path) -> None:
+    """The server restarts a running receiver on a day fetched now, never on one already cached."""
+    good = _zip([_row(f"SK{i}", "K1ABC") for i in range(10)])
+    assert cache_days(tmp_path, "WX7V", days=2, today=date(2026, 11, 29), fetch=lambda d: good,
+                      sleep=_nap)[3] == [date(2026, 11, 28), date(2026, 11, 27)]
+    assert cache_days(tmp_path, "WX7V", days=2, today=date(2026, 11, 29), fetch=lambda d: good,
+                      sleep=_nap)[3] == []
+    assert cache_days(tmp_path, "WX7V", days=2, today=date(2026, 11, 30), fetch=lambda d: good,
+                      sleep=_nap)[3] == [date(2026, 11, 29)]
 
 
 def test_refresh_refetches_a_damaged_day_and_stops_when_offline(tmp_path: Path) -> None:

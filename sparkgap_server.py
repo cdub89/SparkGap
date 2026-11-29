@@ -35,6 +35,7 @@ import struct
 import sys
 import threading
 import time
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -211,10 +212,12 @@ class Proc:
                 "status": self.status}
 
 
-def fetch_rbn_days(seat: Seat) -> int:
-    """Fetch any RBN archive day a receiver config on this machine reads; the folders filled."""
+def fetch_rbn_days(seat: Seat) -> dict[str, date]:
+    """Fetch any RBN archive day a receiver config on this machine reads; each receiver whose
+    folder got a new day, with the newest, when its rbn_known_restart is on (off by default)."""
     import rbn_known
-    done: set[tuple[Path, str, int]] = set()
+    done: dict[tuple[Path, str, int], date | None] = {}
+    fresh: dict[str, date] = {}
     for i in seat.instances():
         try:
             cfg = seat.config(i)
@@ -227,9 +230,11 @@ def fetch_rbn_days(seat: Seat) -> int:
         call = str(cfg.get("callsign", ""))
         key = (d.resolve(), rbn_known.spotter(call) if call else "ALL", int(cfg.get("rbn_known_days", rbn_known.DAYS)))
         if key not in done:
-            done.add(key)
-            rbn_known.cache_days(d, call, key[2])
-    return len(done)
+            new = rbn_known.cache_days(d, call, key[2])[3]
+            done[key] = max(new) if new else None
+        if (day := done[key]) is not None and cfg.get("rbn_known_restart"):
+            fresh[i.name] = day
+    return fresh
 
 
 class Server:
@@ -262,6 +267,7 @@ class Server:
         self.local_listener: asyncio.Server | None = None  # loopback, for a network bind
         self.radio_logs: dict[str, tuple[float, list[str]]] = {}  # radio -> (read at, its newest lines)
         self.busy: dict[str, str] = {}  # instance -> operation in progress or queued
+        self.day_waiting: dict[str, date] = {}  # instance -> a new archive day it was busy for
         self.procs: dict[tuple[str, str], Proc] = {}  # (role, name) -> its link to the hub
         self.loop: asyncio.AbstractEventLoop | None = None
         self.state: dict[str, Any] = {}
@@ -324,10 +330,37 @@ class Server:
         first (two missing days held a LakeDog start 19 s before it reached the radio, 2026-11-26)."""
         while True:
             try:
-                await asyncio.to_thread(fetch_rbn_days, self.seat)
+                fresh = await asyncio.to_thread(fetch_rbn_days, self.seat)
+                await self._restart_for_days({**self.day_waiting, **fresh})
             except Exception:
                 log.exception("Server: downloads")
             await asyncio.sleep(DOWNLOADS_EVERY_S)
+
+    async def _restart_for_days(self, fresh: dict[str, date]) -> None:
+        """A running receiver reads the archive days once, at its start: a new day restarts it.
+        One busy then is tried again at the next check."""
+        self.day_waiting = {}
+        done: set[str] = set()
+        for name, day in fresh.items():
+            key = self.seat.process_name(name)  # an HPSDR receiver: its radio's process
+            if key in done or not self._running(key):
+                continue
+            done.add(key)
+            who = f"new RBN archive day {day:%Y-%m-%d}"
+            if key in self.busy:  # a restart or change under way reads the new day itself
+                log.info("Server: %s: %s is busy (%s), restarted at the next check", who, key, self.busy[key])
+                self.day_waiting[key] = day
+                continue
+            self.busy[key] = busy_word("restart", {})
+            log.info("Server: %s by %s", what_asked("restart", key, {}), who)
+            try:
+                text = await asyncio.get_running_loop().run_in_executor(
+                    self.ops, self._run_op, "restart", key, {}, who)
+                log.info("Server: %s", text)
+            except Exception as err:
+                log.warning("Server: restart %s failed: %s", key, err)
+            finally:
+                self.busy.pop(key, None)
 
     async def _state_loop(self) -> None:
         last_ping = time.monotonic()

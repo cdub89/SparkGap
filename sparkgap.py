@@ -8696,6 +8696,7 @@ class SparkGap:
 
     async def start(self):
         self.start_time = time.time()
+        self.running = True   # before the slow steps: a stop while starting (an archive day fetching) sticks
 
         self._add_calls_path = self.cfg.get('add_calls', 'add_calls.txt')
         spot_log_path = self.cfg.get('spot_log')
@@ -8997,7 +8998,6 @@ class SparkGap:
                 self.tracker.spot_rule if self._feed_takes('rbn') else self.tracker.local_rule, call, khz)
 
         self.receiver.start()
-        self.running = True
 
         for name, center_hz, rx_idx in self._band_meta:
             cal_center_khz = self._corrected_freq_khz(center_hz / 1000.0)

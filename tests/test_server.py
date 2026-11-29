@@ -1,11 +1,14 @@
 """sparkgap_server.py: the seat over a WebSocket, a copy's feed passed through, the web page."""
 
+import asyncio
 import json
+import logging
 import socket
 import stat
 import threading
 import time
 from collections.abc import Iterator
+from datetime import date
 from pathlib import Path
 
 import pytest
@@ -613,14 +616,41 @@ def test_the_server_fetches_the_rbn_days_its_receivers_read(seat: Seat, monkeypa
     one fetch per cache folder and spotter, none for a config that does not read them."""
     import rbn_known
     asked: list[tuple[Path, str, int]] = []
-    monkeypatch.setattr(rbn_known, "cache_days", lambda d, call, days: asked.append((d, call, days)))
+    new: list[date] = []
+    monkeypatch.setattr(rbn_known, "cache_days",
+                        lambda d, call, days: asked.append((d, call, days)) or ([], [], None, list(new)))
     cfg = seat.root / "config"
-    for n, extra in (("dallas1", {"spot_validation_calls": "rbn", "callsign": "K1ABC-1"}),
+    for n, extra in (("dallas1", {"spot_validation_calls": "rbn", "callsign": "K1ABC-1", "rbn_known_restart": True}),
                      ("dallas2", {"itila_known_calls": "rbn", "callsign": "K1ABC-2", "rbn_known_days": 7})):
         path = cfg / f"{n}.local.json"
         path.write_text(json.dumps({**json.loads(path.read_text()), **extra}))
-    assert sparkgap_server.fetch_rbn_days(seat) == 1               # one folder, one spotter (K1ABC)
-    assert asked == [(seat.instances()[0].code / "rbn_known", "K1ABC-1", 7)]
+    assert sparkgap_server.fetch_rbn_days(seat) == {}              # nothing new: nothing to restart
+    assert asked == [(seat.instances()[0].code / "rbn_known", "K1ABC-1", 7)]  # one folder, one spotter
+    new[:] = [date(2026, 11, 28), date(2026, 11, 27)]
+    assert sparkgap_server.fetch_rbn_days(seat) == {"dallas1": date(2026, 11, 28)}  # dallas2: restart off
     for n in ("dallas1", "dallas2"):
         (cfg / f"{n}.local.json").write_text(json.dumps({"sdr_type": "flex", "rbn_known_dir": "/x"}))
-    assert sparkgap_server.fetch_rbn_days(seat) == 0
+    assert sparkgap_server.fetch_rbn_days(seat) == {}
+
+
+def test_a_new_archive_day_restarts_the_running_receivers_that_read_it(
+        seat: Seat, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:  # noqa: F811
+    """A running receiver reads the archive days at its start only (WebRX ran on 11-27's days into 11-29):
+    the server restarts it on a new day, logged by that day; a stopped or busy one is left alone."""
+    a = Server(seat.root, {"bind": "127.0.0.1", "port": 0, "join_code": CODE})
+    a.seat = seat
+    ran: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(a, "_running", lambda name: name == "dallas1")
+    monkeypatch.setattr(a, "_run_op", lambda cmd, name, settings, who="": ran.append((cmd, name, who)) or "restarted")
+    day = date(2026, 11, 28)
+    caplog.set_level(logging.INFO, logger="sparkgap.server")
+    asyncio.run(a._restart_for_days({"dallas1": day, "dallas2": day}))
+    assert ran == [("restart", "dallas1", "new RBN archive day 2026-11-28")]
+    assert "restart dallas1 by new RBN archive day 2026-11-28" in caplog.text
+    assert not a.busy
+    a.busy["dallas1"] = "changing band"
+    asyncio.run(a._restart_for_days({"dallas1": day}))
+    assert len(ran) == 1 and a.day_waiting == {"dallas1": day}  # busy: tried again at the next check
+    a.busy.clear()
+    asyncio.run(a._restart_for_days(dict(a.day_waiting)))
+    assert len(ran) == 2 and not a.day_waiting

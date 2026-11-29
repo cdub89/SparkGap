@@ -151,9 +151,10 @@ def uses_archives(cfg: dict) -> bool:
 
 def cache_days(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None = None,
                fetch: Callable[[date], bytes] = _fetch,
-               sleep: Callable[[float], None] = time.sleep) -> tuple[list[Counter[str]], list[date], str | None]:
+               sleep: Callable[[float], None] = time.sleep) -> tuple[list[Counter[str]], list[date], str | None, list[date]]:
     """Fetch and cache any missing day of the last days (yesterday back); each day's counts, the days
-    held, and the last failure.  The server runs it ahead of a receiver's start (start without the wait)."""
+    held, the last failure, and the days fetched now.  The server runs it ahead of a receiver's start
+    (start without the wait), and restarts a running receiver when it fetched a day."""
     today = today or datetime.now(timezone.utc).date()
     cache_dir.mkdir(parents=True, exist_ok=True)
     tag = spotter(own_call) if own_call else "ALL"
@@ -161,6 +162,7 @@ def cache_days(cache_dir: Path, own_call: str, days: int = DAYS, today: date | N
     have: list[date] = []
     offline = False
     fetched = 0
+    new: list[date] = []
     error = None                                 # the last failed day, for downloads.json
     for back in range(1, days + 1):
         day = today - timedelta(days=back)
@@ -192,6 +194,7 @@ def cache_days(cache_dir: Path, own_call: str, days: int = DAYS, today: date | N
                 log.warning("rbn_known: unreadable archive for %s (%r)", day, e)
                 continue
             _write(path, "".join(f"{c}\t{n}\n" for c, n in sorted(counts.items())))
+            new.append(day)
         counted.append(counts)
         have.append(day)
     for old in cache_dir.glob("*.calls"):
@@ -202,7 +205,7 @@ def cache_days(cache_dir: Path, own_call: str, days: int = DAYS, today: date | N
                 old.unlink()
         except ValueError:
             continue
-    return counted, have, error
+    return counted, have, error, new
 
 
 def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None = None,
@@ -213,7 +216,7 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
     drop_busts, keep: see known_calls()."""
     today = today or datetime.now(timezone.utc).date()
     tag = spotter(own_call) if own_call else "ALL"
-    counted, have, error = cache_days(cache_dir, own_call, days, today, fetch, sleep)
+    counted, have, error, _new = cache_days(cache_dir, own_call, days, today, fetch, sleep)
     known = known_calls(counted, drop_busts=drop_busts, keep=keep)
     span = f"{min(have):%Y-%m-%d} to {max(have):%Y-%m-%d}" if have else "none"
     dropped = len(known_calls(counted)) - len(known) if drop_busts else 0

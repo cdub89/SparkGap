@@ -134,6 +134,7 @@ Off unless set, except where a default is given:
 | `spot_validation`, `spot_validation_calls` | Score each call before spotting it, using calls RBN skimmers heard (`rbn`) and the SKCC roster (`rbn+skcc`); `normal` is the tested level (`docs/ITILA2.md`) |
 | `spot_rule_owned_two_windows` | A call heard on a frequency another call owns needs copies in two decode windows: a caller read in the runner's text waits |
 | `rbn_known_drop_busts` | A call that reaches 10 RBN skimmers in a day only as a bust many of them share (a far busier look-alike that day) doesn't count as known; calls in MASTER.SCP always do |
+| `rbn_known_restart` | A new RBN archive day restarts the receiver (server) |
 | `itila2_tone_lock_hz` | Each bin locks on the tone that keys most of its time (the runner) and blanks a short over sent more than this many hertz from it (a caller off zero beat); 8 is the tested value |
 | `spot_rule_clean_cq` | With validation: a call that signs one CQ cleanly (`CQ CQ DE WA6BBQ K`) scores higher, so one clean window can spot it |
 | `spot_rule_clip_busts` | With `rbn` or `rbn+skcc` validation: a call that is a longer call cut off at its end or start (K1AY of K1AYZ), decoded nearby and far better known to RBN, doesn't spot |
