@@ -628,6 +628,16 @@ def test_the_server_fetches_the_rbn_days_its_receivers_read(seat: Seat, monkeypa
     assert asked == [(seat.instances()[0].code / "rbn_known", "K1ABC-1", 7)]  # one folder, one spotter
     new[:] = [date(2026, 11, 28), date(2026, 11, 27)]
     assert sparkgap_server.fetch_rbn_days(seat) == {"dallas1": date(2026, 11, 28)}  # dallas2: restart off
+    asked.clear()
+    (cfg / "Lake.radio.json").write_text(json.dumps({"callsign": "N0CALL-2", "grid": "EM12ub"}))
+    for n in ("dallas1", "dallas2"):  # the receiver's callsign is its radio file's
+        (cfg / f"{n}.local.json").write_text(json.dumps({"radio": "Lake", "itila_known_calls": "rbn"}))
+    sparkgap_server.fetch_rbn_days(seat)
+    assert [call for _d, call, _n in asked] == ["N0CALL-2"]
+    asked.clear()
+    (cfg / "Lake.radio.json").write_text(json.dumps({"callsign": "N0CALL-2"}))  # no grid: not a node yet
+    sparkgap_server.fetch_rbn_days(seat)
+    assert [call for _d, call, _n in asked] == [""]
     for n in ("dallas1", "dallas2"):
         (cfg / f"{n}.local.json").write_text(json.dumps({"sdr_type": "flex", "rbn_known_dir": "/x"}))
     assert sparkgap_server.fetch_rbn_days(seat) == {}
@@ -654,3 +664,64 @@ def test_a_new_archive_day_restarts_the_running_receivers_that_read_it(
     a.busy.clear()
     asyncio.run(a._restart_for_days(dict(a.day_waiting)))
     assert len(ran) == 2 and not a.day_waiting
+
+
+def test_a_receiver_a_failed_day_restart_left_down_is_tried_again(
+        seat: Seat, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """WebRX stayed off the air 11 h after a failed new-day restart (2026-11-30): the next check starts it
+    while it is on logs/running; a receiver the operator stopped, or started since, is left alone."""
+    a = Server(seat.root, {"bind": "127.0.0.1", "port": 0, "join_code": CODE})
+    a.seat = seat
+    ran: list[str] = []
+    up = True
+    fails = True
+
+    def run_op(cmd: str, name: str, settings: dict, who: str = "") -> str:
+        ran.append(name)
+        if fails:
+            raise sparkgap_server.SeatError(f"{name}: still running after 30 s")
+        return "restarted"
+
+    monkeypatch.setattr(a, "_running", lambda name: up)
+    monkeypatch.setattr(a, "_run_op", run_op)
+    day = date(2026, 11, 29)
+    seat._write_running("dallas1", True)
+    asyncio.run(a._restart_for_days({"dallas1": day}))
+    assert len(ran) == 1 and a.day_failed == {"dallas1": day} and not a.busy
+    up = False
+    asyncio.run(a._restart_for_days({}))                     # down, on logs/running: tried, fails again
+    assert len(ran) == 2 and a.day_failed == {"dallas1": day}
+    a.busy["dallas1"] = "starting"
+    asyncio.run(a._restart_for_days({}))                     # busy: kept for the next check
+    assert len(ran) == 2 and a.day_failed == {"dallas1": day}
+    a.busy.clear()
+    fails = False
+    asyncio.run(a._restart_for_days({}))
+    assert len(ran) == 3 and not a.day_failed                # up again
+    for up, listed in ((True, True), (False, False)):        # started since; stopped by the operator
+        seat._write_running("dallas1", listed)
+        a.day_failed = {"dallas1": day}
+        asyncio.run(a._restart_for_days({}))
+        assert len(ran) == 3 and not a.day_failed
+
+
+def test_only_a_remote_browser_is_logged_connected_and_left(
+        server: Server, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    """sparkgap.sh status filled the log with 127.0.0.1 connected and left (580 of 732 lines on the Pi)."""
+    caplog.set_level(logging.INFO, logger="sparkgap.server")
+
+    def visit() -> str:
+        caplog.clear()
+        ws = _ws(server)
+        ws.json("hello")
+        ws.send(OP_CLOSE, b"")
+        end = time.monotonic() + 5
+        while server.clients and time.monotonic() < end:
+            time.sleep(0.05)
+        time.sleep(0.1)
+        return caplog.text
+
+    assert "127.0.0.1 " not in visit()
+    monkeypatch.setattr(sparkgap_server, "is_loopback", lambda host: False)
+    text = visit()
+    assert "127.0.0.1 connected" in text and "127.0.0.1 left" in text

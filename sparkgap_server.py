@@ -227,7 +227,8 @@ def fetch_rbn_days(seat: Seat) -> dict[str, date]:
             continue
         d = Path(str(cfg.get("rbn_known_dir", "rbn_known"))).expanduser()
         d = d if d.is_absolute() else i.code / d     # a receiver runs from its code folder
-        call = str(cfg.get("callsign", ""))
+        node = seat.node(i)                          # its radio file's callsign, as load_config reads it
+        call = str((node if node.get("callsign") and node.get("grid") else cfg).get("callsign", ""))
         key = (d.resolve(), rbn_known.spotter(call) if call else "ALL", int(cfg.get("rbn_known_days", rbn_known.DAYS)))
         if key not in done:
             new = rbn_known.cache_days(d, call, key[2])[3]
@@ -268,6 +269,7 @@ class Server:
         self.radio_logs: dict[str, tuple[float, list[str]]] = {}  # radio -> (read at, its newest lines)
         self.busy: dict[str, str] = {}  # instance -> operation in progress or queued
         self.day_waiting: dict[str, date] = {}  # instance -> a new archive day it was busy for
+        self.day_failed: dict[str, date] = {}  # instance -> the archive day whose restart failed
         self.procs: dict[tuple[str, str], Proc] = {}  # (role, name) -> its link to the hub
         self.loop: asyncio.AbstractEventLoop | None = None
         self.state: dict[str, Any] = {}
@@ -338,18 +340,17 @@ class Server:
 
     async def _restart_for_days(self, fresh: dict[str, date]) -> None:
         """A running receiver reads the archive days once, at its start: a new day restarts it.
-        One busy then is tried again at the next check."""
-        self.day_waiting = {}
-        done: set[str] = set()
-        for name, day in fresh.items():
-            key = self.seat.process_name(name)  # an HPSDR receiver: its radio's process
-            if key in done or not self._running(key):
+        One busy then is tried again at the next check, and so is one a failed restart left down
+        (still on logs/running: an operator's stop takes it off)."""
+        failed, self.day_failed, self.day_waiting = self.day_failed, {}, {}
+        new = {self.seat.process_name(name): day for name, day in fresh.items()}  # HPSDR: its radio's process
+        for key, day in {**failed, **new}.items():
+            if not (key in new if self._running(key) else key in failed and key in self.seat.running_list()):
                 continue
-            done.add(key)
             who = f"new RBN archive day {day:%Y-%m-%d}"
             if key in self.busy:  # a restart or change under way reads the new day itself
                 log.info("Server: %s: %s is busy (%s), restarted at the next check", who, key, self.busy[key])
-                self.day_waiting[key] = day
+                (self.day_waiting if key in new else self.day_failed)[key] = day
                 continue
             self.busy[key] = busy_word("restart", {})
             log.info("Server: %s by %s", what_asked("restart", key, {}), who)
@@ -358,7 +359,8 @@ class Server:
                     self.ops, self._run_op, "restart", key, {}, who)
                 log.info("Server: %s", text)
             except Exception as err:
-                log.warning("Server: restart %s failed: %s", key, err)
+                log.warning("Server: restart %s failed: %s; tried again at the next check if it is down", key, err)
+                self.day_failed[key] = day
             finally:
                 self.busy.pop(key, None)
 
@@ -646,7 +648,9 @@ class Server:
             return
         c = Client(writer, peer)
         self.clients.add(c)
-        log.info("Server: %s connected", peer)
+        quiet = is_loopback(peer)  # sparkgap.sh on this machine: a connection per command
+        if not quiet:
+            log.info("Server: %s connected", peer)
         try:
             self._send_json(c, self.hello)
             self._send_json(c, {"type": "log", "reset": True, "lines": list(self.log_ring.lines)})
@@ -662,7 +666,8 @@ class Server:
                     self._request_op(c, data)
         finally:
             self.clients.discard(c)
-            log.info("Server: %s left", peer)
+            if not quiet:
+                log.info("Server: %s left", peer)
 
     def _request_op(self, c: Client, data: bytes) -> None:
         try:
