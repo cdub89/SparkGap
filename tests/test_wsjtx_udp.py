@@ -225,3 +225,22 @@ def test_systemctl_stop_sends_close(tmp_path) -> None:
     proc.send_signal(signal.SIGTERM)
     err = proc.communicate(timeout=10)[1]
     assert proc.returncode == 0 and "would send" in err and "close SG 20m FT8" in err
+
+
+@pytest.mark.parametrize("rate", [192000, 96000])
+def test_a_minute_at_its_own_rate_decodes_at_the_same_frequency(monkeypatch, rate) -> None:
+    """cdub89/SparkGap#72: _ft8_cycle cuts a minute at the receiver's sample_rate; the spot lands at the dial
+    plus the decode's audio offset either way."""
+    cut, spots = [], []
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: types.SimpleNamespace(
+        stdout="000000 +05.0 +0.80 1803 ~  CQ N4DWD EM86\n"))
+    monkeypatch.setattr(sparkgap, "_get_mqtt_publisher", lambda: None)
+    real = sparkgap.band_slice_12k
+    monkeypatch.setattr(sparkgap, "band_slice_12k", lambda *a, **k: cut.append(k.get("fs")) or real(*a, **k))
+    sk = types.SimpleNamespace(cfg={"enable_ft8": True, "enable_rtty": True, "sample_rate": rate}, spot_count=0,
+                               managers=[], _corrected_freq_khz=lambda f: f, broadcast=lambda **s: spots.append(s))
+    z = np.zeros(60 * rate, dtype=np.float32)
+    sparkgap._ft8_cycle([("40m", 0, 7038.4, 7074, z, z, len(z), 1792605660.0)], sk)
+    assert cut and set(cut) == {rate}
+    assert spots and spots[0]["freq_khz"] == pytest.approx(7075.803)
