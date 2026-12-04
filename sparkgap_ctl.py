@@ -150,7 +150,7 @@ def receiver_lines(i: dict[str, Any], now: float, rr: dict[str, Any] | None = No
         if i.get("rss_mb") is not None:
             head += [f"{i['rss_mb']} MB"]
     out = ["  " + ", ".join(x for x in head if x)]
-    out.append(f"    spots {i.get('spots', 0)}, errors {i.get('errors', 0)}, warnings "
+    out.append(f"    Spots: {spots_text(i, i.get('spots', 0))}, errors {i.get('errors', 0)}, warnings "
                f"{i.get('warnings', 0)}, reconnects {i.get('reconnects', 0)}, telnet "
                f"{i.get('telnet_port')}, feed {i.get('feed_port') or 'off'}")
     if i.get("top_calls"):
@@ -203,7 +203,7 @@ def receiver_row(i: dict[str, Any], now: float, paint: Paint) -> tuple[list[str]
     cpu = f"{i['cpu']}%" if i.get("cpu") is not None and up else ""
     mem = f"{i['rss_mb']} MB" if i.get("rss_mb") is not None and up else ""
     err, warn = int(i.get("errors") or 0), int(i.get("warnings") or 0)
-    plain = [i["name"], state, band, khz, str(i.get("spots", 0)), str(err), str(warn), up, cpu,
+    plain = [i["name"], state, band, khz, spots_text(i, i.get("spots", 0)), str(err), str(warn), up, cpu,
              mem, str(i.get("build") or ""), _cell(i.get("telnet_port"))]
     rec = i["state"] == "running" and not i.get("busy") and (i.get("settings") or {}).get("record")
     shown_state = paint.state(state) if not i.get("busy") else paint(state, "33")
@@ -281,6 +281,11 @@ def _total(i: dict[str, Any], key: str) -> int | None:
     return sum(v for v in vals if v is not None) if any(v is not None for v in vals) else None
 
 
+def spots_text(i: dict[str, Any], cw: Any) -> str:
+    """CW spots, and FT8 (with FT4) apart when the receiver decodes it (cdub89/SparkGap#72): "CW 170 / FT8 1200"."""
+    return f"CW {cw}" + (f" / FT8 {i['ft8_spots']}" if i.get("ft8_spots") is not None else "")
+
+
 def skimmer_text(i: dict[str, Any], now: float, paint: Paint) -> str:
     """An HPSDR radio's one process, for all its receivers: state, up, cpu, memory, errors,
     warnings and build."""
@@ -290,7 +295,8 @@ def skimmer_text(i: dict[str, Any], now: float, paint: Paint) -> str:
     parts = [paint.state(state), _uptime(i.get("started"), now) if run else "",
              f"cpu {i['cpu']}%" if run and i.get("cpu") is not None else "",
              f"{i['rss_mb']} MB" if run and i.get("rss_mb") is not None else "",
-             *(f"{k} {_total(i, k)}" for k in ("spots", "calls", "windows", "bins") if _total(i, k) is not None),
+             f"Spots: {spots_text(i, _total(i, 'spots'))}" if _total(i, "spots") is not None else "",
+             *(f"{k} {_total(i, k)}" for k in ("calls", "windows", "bins") if _total(i, k) is not None),
              f"err {paint.count(err, '31')}", f"warn {paint.count(warn, '33')}", str(i.get("build") or "")]
     return "  ".join(x for x in parts if x)
 

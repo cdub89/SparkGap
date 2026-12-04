@@ -44,6 +44,7 @@ HPSDR_LINK_RE = re.compile(r"SDR IP|hpsdr|HPSDR|C receiver|Web-888|board|reconne
 FEED_PORT_RE = re.compile(r"GUI feed on wss?://\S+?:(\d+)/")
 ERROR_RE = re.compile(r"^[0-9:]+ ERROR |^[A-Za-z_.]*(Error|Exception): ")
 SPOT_RE = re.compile(r"SPOT:")
+FT8_MODES = ("FT8", "FT4")  # a spot line's mode, after its dB: "*** SPOT: 3573.3 W4VPK +10 dB FT8 [CQ W4VPK FM02] ***"
 LIVE_RE = re.compile(r"SparkGap LIVE: (\S+) \(([\d.]+) kHz\) rx(\d+)")  # one receiver's band and centre
 RAW_RE = re.compile(r"ITILA raw ([\d.]+) kHz")  # one decoded window, at its frequency
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
@@ -105,6 +106,7 @@ class LogStats:
     offset: int = 0
     partial: str = ""
     spots: Counter[str] = field(default_factory=Counter)
+    ft8_spots: int = 0  # FT8 and FT4 spot lines, out of spots, spot_khz and spot_calls (cdub89/SparkGap#72)
     spot_khz: Counter[int] = field(default_factory=Counter)  # spots by kHz: an HPSDR receiver's own
     spot_calls: set[tuple[int, str]] = field(default_factory=set)  # (kHz, call): its calls
     raw_khz: Counter[int] = field(default_factory=Counter)  # decoded windows by kHz: its windows
@@ -127,7 +129,9 @@ class LogStats:
         self.offset += len(chunk)
         *lines, self.partial = (self.partial + chunk.decode(errors="replace")).split("\n")
         for line in lines:
-            if SPOT_RE.search(line) and len(line.split()) > 5:
+            if SPOT_RE.search(line) and len(line.split()) > 8 and line.split()[8] in FT8_MODES:
+                self.ft8_spots += 1
+            elif SPOT_RE.search(line) and len(line.split()) > 5:
                 self.spots[line.split()[5]] += 1
                 with contextlib.suppress(ValueError):
                     khz = int(float(line.split()[4]))
@@ -1304,6 +1308,7 @@ class Seat:
             "telnet_port": cfg.get("telnet_port", 7300),
             "settings": self.settings(i),
             "spots": sum(stats.spots.values()),
+            **({"ft8_spots": stats.ft8_spots} if cfg.get("enable_ft8", True) else {}),
             "top_calls": stats.spots.most_common(TOP_CALLS),
             "errors": stats.n_errors,
             "last_error": errors[-1] if errors and not pid else None,

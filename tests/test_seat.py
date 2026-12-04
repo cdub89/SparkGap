@@ -945,3 +945,14 @@ def test_a_band_given_by_its_centre_is_labelled_by_name(seat: Seat) -> None:
     i = seat.instance("dallas1")
     write_config(i.config, {"bands": ["40m", {"name": "6m digital", "center_khz": 50290}]})
     assert seat.band(i) == "40m+6m digital"
+
+
+def test_ft8_spot_lines_count_apart_from_the_cw_spots(seat: Seat) -> None:
+    """cdub89/SparkGap#72: FT8 and FT4 lines in a log are counted as ft8_spots, out of spots and the top calls."""
+    log = seat.logs / "dallas1_20261204_120000Z.log"
+    log.write_text("12:00:02 INFO *** SPOT:   7030.00  K8TLJ         12 dB  20 WPM  [repeat] ***\n"
+                   "12:00:14 INFO *** SPOT:     3573.3  W4VPK         +10 dB  FT8  [CQ W4VPK FM02] ***\n"
+                   "12:00:14 INFO *** SPOT:     7047.9  K1ABC         -3 dB  FT4  [CQ K1ABC FN42] ***\n")
+    st = seat_mod.LogStats()
+    st.update(log)
+    assert st.ft8_spots == 2 and dict(st.spots) == {"K8TLJ": 1} and set(st.spot_khz) == {7030}

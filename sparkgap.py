@@ -1208,7 +1208,8 @@ def _ft8_cycle(jobs, skimmer):
                         total += 1
                     else:
                         total_ft4 += 1
-                    skimmer.spot_count += 1
+                    # counted apart from the CW spots (cdub89/SparkGap#72): "Spots: CW 170 / FT8 1200"
+                    skimmer.ft8_spot_count = getattr(skimmer, 'ft8_spot_count', 0) + 1
                     rf_khz_corr = skimmer._corrected_freq_khz(rf_khz)
                     # an Aggregator's port has no FT8 or FT4 lines: they reach it by WSJT-X UDP (cdub89/SparkGap#72)
                     skimmer.broadcast(
@@ -8790,6 +8791,7 @@ class SparkGap:
         self.telnet_local = None   # telnet_local_port, else None
         self.running = False
         self.spot_count = 0
+        self.ft8_spot_count = 0   # FT8 and FT4 decodes, apart from spot_count (cdub89/SparkGap#72)
         self._rtty_excluded = 0     # RTTY signals CW bins were kept off (rtty_excludes_cw)
         self.start_time = None
         self._iq_lock = threading.Lock()
@@ -9295,6 +9297,7 @@ class SparkGap:
         self._band_meta[0] = (name, center_hz, rx_idx)
         self.cfg['bands'] = [name]
         self.spot_count = 0   # the status page counts the new band from zero, as a restart would
+        self.ft8_spot_count = 0
         self._set_telnet_bands()
         if _gui_feed is not None and mgr._spectrum_tap is not None:
             import feed_server
@@ -10148,8 +10151,9 @@ class SparkGap:
                 last_gui_status = now
                 proc = {}
                 if _gui_feed:
+                    ft8 = {'ft8_spots': self.ft8_spot_count} if self.cfg.get('enable_ft8', True) else {}
                     proc = _publish_gui_status(self.managers, self.spot_count,
-                                               now - self.start_time, self._gui_health(live_rate))
+                                               now - self.start_time, {**self._gui_health(live_rate), **ft8})
                 if _link:
                     _link.status(spots=self.spot_count, cpu=proc.get('cpu'),
                                  rss_mb=proc.get('rss_mb'), receivers=self._link_receivers())
@@ -10615,6 +10619,7 @@ class _FileDigital:
     def __init__(self, config, tracker, manager, center_khz, t0):
         self.cfg, self.tracker, self.managers = config, tracker, [manager]
         self.spot_count, self._rtty_excluded, self._ft8_running = 0, 0, False
+        self.ft8_spot_count = 0
         self.wspr_sync = True                   # enable_wspr: decode each cycle in line, in audio order
         self.center_khz, self.t0 = center_khz, t0 or 0.0
         self.bn = 'file%d' % os.getpid()        # decode_ft8's temp WAVs are named by band
