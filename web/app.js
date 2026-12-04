@@ -1822,17 +1822,22 @@ function leftPaneHtml(pick) {
       if (i.receiver_list) return i.receiver_list.map(r => {  // an HPSDR radio: one card per receiver, one process
         const on = pick.k === k && pick.kind === "rx" && pick.name === i.name && (pick.rx || 1) === r.receiver;
         const run = i.state === "running", bins = run ? ((i.receivers || []).find(x => x.rx === r.receiver - 1) || {}).bins : null;
-        const st = i.busy ? `${i.busy}...` : i.state, spots = run && r.spots !== null && r.spots !== undefined ? ` · ${spotsText(r)}` : "";
-        const open = bins !== null && bins !== undefined ? ` · ${bins} bins` : "";
+        // the state beside the name; bins and spots under it (cdub89/SparkGap#72)
+        const st = i.busy ? `${i.busy}...` : i.state;
+        const sub = [bins !== null && bins !== undefined ? `bins ${bins}` : "",
+          run && r.spots !== null && r.spots !== undefined ? `spots: Telnet ${r.spots}` + (r.ft8_spots !== undefined && r.ft8_spots !== null ? ` UDP ${r.ft8_spots}` : "") : ""].filter(Boolean).join(" · ");
         return `<button class="navrx${on ? " on" : ""}" data-act="pick" data-server="${k}" data-kind="rx" data-pick="${esc(i.name)}" data-rx="${r.receiver}">`
-          + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(r.name)}</b><span class="rxband">${esc(r.band)}</span><span class="chev">›</span></span>`
-          + `<span class="rxsub">${esc(st)}${esc(open)}${esc(spots)}</span></button>`;
+          + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(r.name)}</b><span class="rxband">${esc(r.band)}</span><span class="rxstate">${esc(st)}</span><span class="chev">›</span></span>`
+          + (sub ? `<span class="rxsub">${esc(sub)}</span>` : "") + `</button>`;
       }).join("");
       const pend = app.pending[pendKey(sv, i.name)];
       const band = (i.receivers && i.receivers.length ? i.receivers.map(r => r.band).join(", ") : String(i.band || ""));
+      const fbins = (i.receivers || []).some(x => x.bins != null) ? (i.receivers || []).reduce((n, x) => n + (Number(x.bins) || 0), 0) : null;
+      const fsub = i.state === "running" ? [fbins !== null ? `bins ${fbins}` : "", i.spots != null ? `spots: Telnet ${i.spots}`
+        + (i.ft8_spots != null ? ` UDP ${i.ft8_spots}` : "") : ""].filter(Boolean).join(" · ") : "";
       return `<button class="navrx${is("rx", i.name) ? " on" : ""}" data-act="pick" data-server="${k}" data-kind="rx" data-pick="${esc(i.name)}">`
-        + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(i.name)}</b><span class="rxband">${esc(band)}</span>${pend ? '<span class="pdot" title="change not applied"></span>' : ""}<span class="chev">›</span></span>`
-        + `<span class="rxsub">${esc(i.busy ? `${i.busy}...` : i.state)}</span></button>`;
+        + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(i.name)}</b><span class="rxband">${esc(band)}</span><span class="rxstate">${esc(i.busy ? `${i.busy}...` : i.state)}</span>${pend ? '<span class="pdot" title="change not applied"></span>' : ""}<span class="chev">›</span></span>`
+        + (fsub ? `<span class="rxsub">${esc(fsub)}</span>` : "") + `</button>`;
     };
     const card = (kind, name, top, sub) => `<div class="navrx${is(kind, name) ? " on" : ""}" role="button" tabindex="0" data-act="pick" data-server="${k}" data-kind="${kind}" data-pick="${esc(name)}">`
       + `<span class="rxtop">${top}<span class="chev">›</span></span>${sub ? `<span class="rxsub">${sub}</span>` : ""}</div>`;
