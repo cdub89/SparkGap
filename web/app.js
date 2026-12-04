@@ -1524,8 +1524,8 @@ function renderStatus() {
   renderPause();
   const items = [["Load", s.cpu !== undefined && s.cpu !== null ? s.cpu + "%" : "-"], ["Memory", s.rss_mb ? s.rss_mb + " MB" : "-"],
     ["Bins", s.bins !== undefined ? s.bins : "-"],
-    // CW spots, and FT8 (with FT4) apart when the receiver decodes it (cdub89/SparkGap#72)
-    ["Spots:", s.spots === undefined ? "-" : `CW ${s.spots}` + (s.ft8_spots !== undefined ? ` / FT8 ${s.ft8_spots}` : "")],
+    // spots by the way they go out: telnet (CW, RTTY), and FT8 and FT4 by WSJT-X UDP when decoded (cdub89/SparkGap#72)
+    ["Spots:", s.spots === undefined ? "-" : `Telnet ${s.spots}` + (s.ft8_spots !== undefined ? ` / UDP ${s.ft8_spots}` : "")],
     ["Decoder", i && i.hello.decoder ? i.hello.decoder : "-"], ["Server Build", i && i.hello.build ? i.hello.build : "-"],
     ["Up", `${Math.floor(up / 3600)}h ${Math.floor(up % 3600 / 60)}m`]];
   $("statusbar").innerHTML = items.map(([k, v]) => `<span><span class="k">${k}</span><span class="v">${esc(String(v))}</span></span>`).join("");

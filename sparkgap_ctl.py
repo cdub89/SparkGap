@@ -282,8 +282,9 @@ def _total(i: dict[str, Any], key: str) -> int | None:
 
 
 def spots_text(i: dict[str, Any], cw: Any) -> str:
-    """CW spots, and FT8 (with FT4) apart when the receiver decodes it (cdub89/SparkGap#72): "CW 170 / FT8 1200"."""
-    return f"CW {cw}" + (f" / FT8 {i['ft8_spots']}" if i.get("ft8_spots") is not None else "")
+    """Spots by the way they go out (cdub89/SparkGap#72): telnet (CW, RTTY), and FT8 and FT4, which reach an
+    Aggregator by WSJT-X UDP, when the receiver decodes them: "Telnet 170 / UDP 1200"."""
+    return f"Telnet {cw}" + (f" / UDP {i['ft8_spots']}" if i.get("ft8_spots") is not None else "")
 
 
 def skimmer_text(i: dict[str, Any], now: float, paint: Paint) -> str:
