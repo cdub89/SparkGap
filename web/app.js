@@ -1230,7 +1230,9 @@ function statusTilesHtml(s, all) {
   const tile = (k, v, sub, bad, primary) => `<div class="stat${bad ? " bad" : ""}${primary ? " primary" : ""}"><div class="label">${k}</div><div class="mono">${esc(dash(v))}</div>`
     + `${sub ? `<div class="tsub">${esc(sub)}</div>` : ""}</div>`;
   const tiles = [tile("UPTIME", s.uptime_s === undefined ? null : duration(s.uptime_s), all ? all.label : ""),
-    tile("SPOTS", s.ft8_spots !== undefined && s.ft8_spots !== null ? spotsText(s, num) : num(s.spots), of("spots") || (s.spots_hour !== undefined ? `${s.spots_hour} last hour` : ""), false, true),
+    // telnet the figure; UDP (FT8, FT4) under it, as the figure in the tile's font wraps (cdub89/SparkGap#72)
+    tile("SPOTS", num(s.spots), [s.ft8_spots !== undefined && s.ft8_spots !== null ? `UDP ${num(s.ft8_spots)}` : "",
+      of("spots") || (s.spots_hour !== undefined ? `${s.spots_hour} last hour` : "")].filter(Boolean).join(" · "), false, true),
     tile("CALLS", num(s.calls), of("calls"), false, true), tile("WINDOWS", num(s.windows), of("windows"), false, true),
     tile("BINS", num(s.bins), of("bins") || (s.bins_peak !== undefined ? `peak ${s.bins_peak}` : "")),
     tile("CPU", s.cpu !== undefined && s.cpu !== null ? s.cpu + "%" : "-", "of a core" + (s.rss_mb ? ` · ${s.rss_mb} MB` : "") + (all ? `, ${all.label}` : ""))];
