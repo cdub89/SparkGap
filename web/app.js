@@ -1230,7 +1230,7 @@ function statusTilesHtml(s, all) {
   const tile = (k, v, sub, bad, primary) => `<div class="stat${bad ? " bad" : ""}${primary ? " primary" : ""}"><div class="label">${k}</div><div class="mono">${esc(dash(v))}</div>`
     + `${sub ? `<div class="tsub">${esc(sub)}</div>` : ""}</div>`;
   const tiles = [tile("UPTIME", s.uptime_s === undefined ? null : duration(s.uptime_s), all ? all.label : ""),
-    tile("SPOTS", num(s.spots), of("spots") || (s.spots_hour !== undefined ? `${s.spots_hour} last hour` : ""), false, true),
+    tile("SPOTS", s.ft8_spots !== undefined && s.ft8_spots !== null ? spotsText(s, num) : num(s.spots), of("spots") || (s.spots_hour !== undefined ? `${s.spots_hour} last hour` : ""), false, true),
     tile("CALLS", num(s.calls), of("calls"), false, true), tile("WINDOWS", num(s.windows), of("windows"), false, true),
     tile("BINS", num(s.bins), of("bins") || (s.bins_peak !== undefined ? `peak ${s.bins_peak}` : "")),
     tile("CPU", s.cpu !== undefined && s.cpu !== null ? s.cpu + "%" : "-", "of a core" + (s.rss_mb ? ` · ${s.rss_mb} MB` : "") + (all ? `, ${all.label}` : ""))];
@@ -1516,6 +1516,9 @@ function renderDetail() {
   }).join("");
 }
 
+// spots by the way they go out: telnet (CW, RTTY), and FT8 and FT4 by WSJT-X UDP when decoded (cdub89/SparkGap#72)
+const spotsText = (o, n = v => v) => `Telnet ${n(o.spots)}` + (o.ft8_spots !== undefined && o.ft8_spots !== null ? ` / UDP ${n(o.ft8_spots)}` : "");
+
 function renderStatus() {
   const i = inst(), s = i ? i.status : {}, up = s.uptime_s || 0;
   const rec = i && s && s.recording;  // the server is writing IQ: REC in the header
@@ -1524,8 +1527,7 @@ function renderStatus() {
   renderPause();
   const items = [["Load", s.cpu !== undefined && s.cpu !== null ? s.cpu + "%" : "-"], ["Memory", s.rss_mb ? s.rss_mb + " MB" : "-"],
     ["Bins", s.bins !== undefined ? s.bins : "-"],
-    // spots by the way they go out: telnet (CW, RTTY), and FT8 and FT4 by WSJT-X UDP when decoded (cdub89/SparkGap#72)
-    ["Spots:", s.spots === undefined ? "-" : `Telnet ${s.spots}` + (s.ft8_spots !== undefined ? ` / UDP ${s.ft8_spots}` : "")],
+    ["Spots:", s.spots === undefined ? "-" : spotsText(s)],
     ["Decoder", i && i.hello.decoder ? i.hello.decoder : "-"], ["Server Build", i && i.hello.build ? i.hello.build : "-"],
     ["Up", `${Math.floor(up / 3600)}h ${Math.floor(up % 3600 / 60)}m`]];
   $("statusbar").innerHTML = items.map(([k, v]) => `<span><span class="k">${k}</span><span class="v">${esc(String(v))}</span></span>`).join("");
@@ -1818,7 +1820,7 @@ function leftPaneHtml(pick) {
       if (i.receiver_list) return i.receiver_list.map(r => {  // an HPSDR radio: one card per receiver, one process
         const on = pick.k === k && pick.kind === "rx" && pick.name === i.name && (pick.rx || 1) === r.receiver;
         const run = i.state === "running", bins = run ? ((i.receivers || []).find(x => x.rx === r.receiver - 1) || {}).bins : null;
-        const st = i.busy ? `${i.busy}...` : i.state, spots = run && r.spots !== null && r.spots !== undefined ? ` · ${r.spots} spots` : "";
+        const st = i.busy ? `${i.busy}...` : i.state, spots = run && r.spots !== null && r.spots !== undefined ? ` · ${spotsText(r)}` : "";
         const open = bins !== null && bins !== undefined ? ` · ${bins} bins` : "";
         return `<button class="navrx${on ? " on" : ""}" data-act="pick" data-server="${k}" data-kind="rx" data-pick="${esc(i.name)}" data-rx="${r.receiver}">`
           + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(r.name)}</b><span class="rxband">${esc(r.band)}</span><span class="chev">›</span></span>`
@@ -1927,13 +1929,13 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const binsOf = r => ((i.receivers || []).find(x => x.rx === r.receiver - 1) || {}).bins;
   const total = key => list.some(r => (key === "bins" ? binsOf(r) : r[key]) != null) ? list.reduce((n, r) => n + (Number(key === "bins" ? binsOf(r) : r[key]) || 0), 0) : null;
   const sum = list ? { spots: total("spots"), calls: total("calls"), windows: total("windows"), bins: total("bins") } : {};
-  const facts = node ? statusTilesHtml({ ...shown, ...sum, spots_hour: undefined, bins_peak: undefined }) : rr ? statusTilesHtml({ ...shown, spots: rr.spots, calls: rr.calls, windows: rr.windows, bins: binsOf(rr), spots_hour: undefined, bins_peak: undefined },
+  const facts = node ? statusTilesHtml({ ...shown, ...sum, ft8_spots: undefined, spots_hour: undefined, bins_peak: undefined }) : rr ? statusTilesHtml({ ...shown, spots: rr.spots, ft8_spots: rr.ft8_spots, calls: rr.calls, windows: rr.windows, bins: binsOf(rr), spots_hour: undefined, bins_peak: undefined },
     { label: all, ...sum }) : statusTilesHtml(shown);
   const state = busy ? `${busy}...` : run ? `running${where ? ` · ${where}` : ""}` : "stopped";
   const err = !run && i.last_error ? `<div class="small err">${esc(i.last_error)}</div>` : "";
   // laid out by the Node pane; its status boxes open with Details, as they are the skimmer's, not the node's
   if (node) return { bar, err, rows, entries: entries.replace("<!--facts-->", facts), state: state.split(" · ")[0], dot: busy ? "busy" : i.state };
-  const head = rr ? `${state.split(" · ")[0]} · ${rr.band}${rr.centre_khz ? ` ${Number(rr.centre_khz).toFixed(1)} kHz` : ""}${run && rr.spots !== null ? ` · ${rr.spots} spots` : ""}` : state;
+  const head = rr ? `${state.split(" · ")[0]} · ${rr.band}${rr.centre_khz ? ` ${Number(rr.centre_khz).toFixed(1)} kHz` : ""}${run && rr.spots !== null ? ` · ${spotsText(rr)}` : ""}` : state;
   return `<div class="phead"><span class="ptitle">${esc(rr ? rr.name : i.name)}</span>${dot(busy ? "busy" : i.state)}<span class="muted">${esc(head)}</span></div>`
     + bar + facts + err + `<div class="form">${rows.join("")}</div><div class="fentries">${entries}</div>`
     + (node || !i.radio || (radioOf(sv, i).type !== "flex" && !rr) ? "" : `<div class="fremove"><button class="btn small${pend.remove ? " pend" : ""}" ${at} data-value="${esc(JSON.stringify(rr ? rr.name : true))}" data-key="remove"${busy ? " disabled" : ""}>`

@@ -220,7 +220,7 @@ def receiver_block(mine: list[dict[str, Any]], now: float, paint: Paint) -> list
         head = [*COLUMNS[:5], "calls", "windows", "bins", "telnet"]
         cells = [head, *([rr["name"], receiver_row(i, now, paint)[0][1], rr["band"],
                           f"{rr['centre_khz']:.1f}" if rr.get("centre_khz") and i["state"] == "running" else "",
-                          *(_cell(rr.get(k)) for k in ("spots", "calls", "windows")), _cell(_bins(i, rr)),
+                          _rx_spots(rr), *(_cell(rr.get(k)) for k in ("calls", "windows")), _cell(_bins(i, rr)),
                           _cell(i.get("telnet_port"))]
                          for i in mine for rr in i["receiver_list"])]
         return table(cells, [[paint(h, "34") for h in head],
@@ -266,6 +266,13 @@ def discover_settings(args: list[str]) -> dict[str, str]:
 
 def _cell(v: Any) -> str:
     return "" if v is None else str(v)
+
+
+def _rx_spots(rr: dict[str, Any]) -> str:
+    """An HPSDR receiver's spots: telnet, and UDP (FT8, FT4) when it decodes them: "134 / 2840" (cdub89/SparkGap#72)."""
+    if rr.get("spots") is None:
+        return ""
+    return f"{rr['spots']}" + (f" / {rr['ft8_spots']}" if rr.get("ft8_spots") is not None else "")
 
 
 def _bins(i: dict[str, Any], rr: dict[str, Any]) -> int | None:

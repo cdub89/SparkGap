@@ -298,3 +298,11 @@ def test_status_without_downloads_has_no_block() -> None:
 
 def test_a_download_with_no_copy_says_so() -> None:
     assert ctl.download_records({"records": None, "what": "patterns", "downloaded": None}) == "no copy"
+
+
+def test_an_hpsdr_receiver_shows_telnet_and_udp_spots() -> None:
+    """cdub89/SparkGap#72: with FT8 on, each receiver's spots cell is telnet / UDP; telnet alone without."""
+    rl = [{**PROC["receiver_list"][0], "ft8_spots": 840}, {**PROC["receiver_list"][1], "ft8_spots": 2840}]
+    lines = ctl.render({**HP_SNAP, "instances": [{**PROC, "receiver_list": rl}]})
+    rows = [x.split() for x in lines if x.lstrip().startswith("Web888-")]
+    assert [r[4:7] for r in rows] == [["3", "/", "840"], ["9", "/", "2840"]]

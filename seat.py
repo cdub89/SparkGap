@@ -107,6 +107,7 @@ class LogStats:
     partial: str = ""
     spots: Counter[str] = field(default_factory=Counter)
     ft8_spots: int = 0  # FT8 and FT4 spot lines, out of spots, spot_khz and spot_calls (cdub89/SparkGap#72)
+    ft8_khz: Counter[int] = field(default_factory=Counter)  # those by kHz: an HPSDR receiver's own
     spot_khz: Counter[int] = field(default_factory=Counter)  # spots by kHz: an HPSDR receiver's own
     spot_calls: set[tuple[int, str]] = field(default_factory=set)  # (kHz, call): its calls
     raw_khz: Counter[int] = field(default_factory=Counter)  # decoded windows by kHz: its windows
@@ -131,6 +132,8 @@ class LogStats:
         for line in lines:
             if SPOT_RE.search(line) and len(line.split()) > 8 and line.split()[8] in FT8_MODES:
                 self.ft8_spots += 1
+                with contextlib.suppress(ValueError):
+                    self.ft8_khz[int(float(line.split()[4]))] += 1
             elif SPOT_RE.search(line) and len(line.split()) > 5:
                 self.spots[line.split()[5]] += 1
                 with contextlib.suppress(ValueError):
@@ -1344,6 +1347,8 @@ class Seat:
             near = (lambda khz, c=centre: abs(khz - c) <= half) if centre is not None else None
             out.append({"name": f"{radio}-{n}", "receiver": n, "band": band, "centre_khz": centre,
                         "spots": sum(c for k, c in stats.spot_khz.items() if near(k)) if near else None,
+                        **({"ft8_spots": sum(c for k, c in stats.ft8_khz.items() if near(k)) if near else None}
+                           if cfg.get("enable_ft8", True) else {}),
                         "calls": len({c for k, c in stats.spot_calls if near(k)}) if near else None,
                         "windows": sum(c for k, c in stats.raw_khz.items() if near(k)) if near else None})
         return out
