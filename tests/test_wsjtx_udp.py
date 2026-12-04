@@ -168,3 +168,21 @@ def test_dial_fixed_under_ppm_offset(monkeypatch) -> None:
     sparkgap._ft8_cycle([("20m", 0, 14090.0, 14074, z, z, len(z), 1792605660.0)], sk)
     assert {d["dial_hz"] for d in sent} == {14074000}
     assert all(d["dial_hz"] + d["df_hz"] == d["freq_hz"] for d in sent)
+
+
+@pytest.mark.parametrize(("mode", "stream"), [("live", "all"), ("aggregator-cq-only-on", "local"),
+                                              ("aggregator-cq-only-off", "local")])
+def test_an_aggregator_gets_ft8_by_udp_not_its_telnet_port(monkeypatch, mode, stream) -> None:
+    """cdub89/SparkGap#72: in the Aggregator modes an FT8 spot goes to the local port only; MQTT (for
+    wsjtx_udp.py) has it whatever the mode."""
+    sent, spots = [], []
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda args, **kw: types.SimpleNamespace(
+        stdout="000000 +05.0 +0.80 1803 ~  CQ N4DWD EM86\n"))
+    pub = types.SimpleNamespace(publish=lambda topic, payload, qos=0: sent.append(topic))
+    monkeypatch.setattr(sparkgap, "_get_mqtt_publisher", lambda: pub)
+    sk = types.SimpleNamespace(cfg={"enable_ft8": True, "enable_rtty": False, "rbn_upload": mode}, spot_count=0,
+                               managers=[], _corrected_freq_khz=lambda f: f, broadcast=lambda **s: spots.append(s))
+    z = np.zeros(60 * 192000, dtype=np.float32)
+    sparkgap._ft8_cycle([("20m", 0, 14090.0, 14074, z, z, len(z), 1792605660.0)], sk)
+    assert spots and {s["stream"] for s in spots} == {stream} and "skimmer/ft8/raw" in sent

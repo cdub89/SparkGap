@@ -875,11 +875,18 @@ def _telnet_all_spots(cfg):
     return cfg.get('rbn_upload') == 'aggregator-cq-only-off'
 
 
+def _aggregator_feed(cfg):
+    """rbn_upload is an aggregator one: an Aggregator reads telnet_port and takes FT8 and FT4 by WSJT-X UDP
+    (wsjtx_udp.py), not from that port (cdub89/SparkGap#72)."""
+    return str(cfg.get('rbn_upload') or '').startswith('aggregator')
+
+
 def _telnet_cq_only(cfg, local=False):
     """Whether SETT says CQ, as CW Skimmer's with "Don't send spots not marked CQ" checked: the feed carries the
     Gated Rule's spots alone (no calls heard, FT8 or RTTY; local: telnet_local_port, no local_spot_rule)."""
     return bool(cfg.get('spot_rule_gates') and not _telnet_all_spots(cfg)
-                and not cfg.get('enable_ft8', True) and not cfg.get('enable_rtty', True)
+                and (not cfg.get('enable_ft8', True) or (_aggregator_feed(cfg) and not local))
+                and not cfg.get('enable_rtty', True)
                 and not (local and 'local_spot_rule' in cfg))
 
 
@@ -1202,7 +1209,9 @@ def _ft8_cycle(jobs, skimmer):
                         total_ft4 += 1
                     skimmer.spot_count += 1
                     rf_khz_corr = skimmer._corrected_freq_khz(rf_khz)
+                    # an Aggregator's port has no FT8 or FT4 lines: they reach it by WSJT-X UDP (cdub89/SparkGap#72)
                     skimmer.broadcast(
+                        stream='local' if _aggregator_feed(skimmer.cfg) else 'all',
                         freq_khz=rf_khz_corr, dx_call=ft8_call,
                         snr=snr, mode=mode,
                         comment=msg)
