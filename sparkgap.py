@@ -10430,8 +10430,8 @@ class SparkGap:
                         log.info("FT8 %s rx%d: swap n=%d (%.2f s) t_first=%.3f",
                                  bn, ri, n, n / fs, t_first.value)
                         if self._iq_rec is not None and n > 0:
-                            # fi/fq are fresh per swap and only sliced+copied
-                            # below, so the recorder can keep the references.
+                            # fi/fq are fresh per swap and only read below,
+                            # so the recorder can keep the references.
                             self._iq_rec.submit(int(ck), t_first.value, fi, fq, n)
                         if not ft8_khz:
                             continue
@@ -10445,8 +10445,10 @@ class SparkGap:
                         # was reset by the prior swap so this is automatically
                         # minute-aligned (within ~50 ms).
                         take = min(n, n60)
-                        fi_60 = fi[n - take:n].copy()
-                        fq_60 = fq[n - take:n].copy()
+                        # views, not copies: fi and fq are fresh each swap and only read from here
+                        # (a copy held a second minute per band, 280 MB on six at 96 kHz, cdub89/SparkGap#72)
+                        fi_60 = fi[n - take:n]
+                        fq_60 = fq[n - take:n]
                         # wall time of fi_60[0]: the swap's first sample plus what was cut
                         t0 = t_first.value + (n - take) / fs if t_first.value > 0 else 0.0
                         ft8_jobs.append((bn, ri, ck, ft8_khz,
