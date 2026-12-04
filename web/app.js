@@ -1830,11 +1830,11 @@ function leftPaneHtml(pick) {
           + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(r.name)}</b><span class="rxband">${esc(r.band)}</span><span class="rxstate">${esc(st)}</span><span class="chev">›</span></span>`
           + (sub ? `<span class="rxsub">${esc(sub)}</span>` : "") + `</button>`;
       }).join("");
-      const pend = app.pending[pendKey(sv, i.name)];
-      const band = (i.receivers && i.receivers.length ? i.receivers.map(r => r.band).join(", ") : String(i.band || ""));
       const fbins = (i.receivers || []).some(x => x.bins != null) ? (i.receivers || []).reduce((n, x) => n + (Number(x.bins) || 0), 0) : null;
       const fsub = i.state === "running" ? [fbins !== null ? `bins ${fbins}` : "", i.spots != null ? `spots: Telnet ${i.spots}`
         + (i.ft8_spots != null ? ` UDP ${i.ft8_spots}` : "") : ""].filter(Boolean).join(" · ") : "";
+      const pend = app.pending[pendKey(sv, i.name)];
+      const band = (i.receivers && i.receivers.length ? i.receivers.map(r => r.band).join(", ") : String(i.band || ""));
       return `<button class="navrx${is("rx", i.name) ? " on" : ""}" data-act="pick" data-server="${k}" data-kind="rx" data-pick="${esc(i.name)}">`
         + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(i.name)}</b><span class="rxband">${esc(band)}</span><span class="rxstate">${esc(i.busy ? `${i.busy}...` : i.state)}</span>${pend ? '<span class="pdot" title="change not applied"></span>' : ""}<span class="chev">›</span></span>`
         + (fsub ? `<span class="rxsub">${esc(fsub)}</span>` : "") + `</button>`;
