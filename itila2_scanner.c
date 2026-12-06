@@ -1138,9 +1138,13 @@ static double ad_snr500(const double *env_wide, int n) {   /* linear, 0 when unk
 }
 
 static void adapt_after(ScBin *b, const double *env_wide, int n, int wpm) {
-    if (n < 200 || wpm <= 0) return;
+    if (n < 200) return;
     double snr = ad_snr500(env_wide, n);
     if (!(snr > 0.0)) return;
+    double db = 10.0 * log10(snr);
+    if (db < SC_AD_SQRT_DB) b->ad_sqrt = 1;
+    else if (db > SC_AD_LIN_DB) b->ad_sqrt = 0;
+    if (wpm <= 0) return;      /* first window: the root decision only, before it is decoded */
     double dit_ms = 1200.0 / wpm;
     double ms = 200.0 / snr;
     if (ms < SC_AD_MIN_DIT * dit_ms) ms = SC_AD_MIN_DIT * dit_ms;
@@ -1149,9 +1153,6 @@ static void adapt_after(ScBin *b, const double *env_wide, int n, int wpm) {
     if (L < 1) L = 1;
     if (L > SC_AD_MAX - 1) L = SC_AD_MAX - 1;
     b->ad_len = L;
-    double db = 10.0 * log10(snr);
-    if (db < SC_AD_SQRT_DB) b->ad_sqrt = 1;
-    else if (db > SC_AD_LIN_DB) b->ad_sqrt = 0;
     if (getenv("ITILA2_AD_LOG")) { FILE *fp = fopen(getenv("ITILA2_AD_LOG"), "a");
         if (fp) { fprintf(fp, "adaptive %.1f Hz afc %+.1f snr %.1f dB wpm %d len %d sqrt %d\n", b->f_hz, b->afc_hz, 10.0 * log10(snr), wpm, L, b->ad_sqrt); fclose(fp); } }
 }

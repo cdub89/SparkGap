@@ -4867,6 +4867,14 @@ class _ItilaScanner:
         snr = self._sc._lib.itila_sc_get_snr(self._sc._h, _ct.c_double(f_hz))
         decoded = []
         adaptive = _adaptive and hasattr(self._sc._lib, 'itila_sc_adapt_bin')
+        if adaptive and 'ad_sqrt' not in st:     # first window: root it from its own SNR, so no refit drops the carry
+            self._sc._lib.itila_sc_adapt_bin.restype = _ct.c_int
+            self._sc._lib.itila_sc_adapt_bin.argtypes = [_ct.c_void_p, _ct.c_double, _ct.POINTER(_ct.c_double),
+                                                         _ct.c_int, _ct.c_int]
+            env_w = np.ascontiguousarray(env200[:n_drained], dtype=np.float64)
+            st['ad_sqrt'] = self._sc._lib.itila_sc_adapt_bin(self._sc._h, _ct.c_double(f_hz),
+                                                             env_w.ctypes.data_as(_ct.POINTER(_ct.c_double)),
+                                                             _ct.c_int(n_drained), _ct.c_int(0)) == 1
         if adaptive and st.get('ad_sqrt') and not os.environ.get('ITILA2_AD_NOSQRT'):   # SCREEN-ONLY toggle
             env100 = np.sqrt(np.maximum(env100, 0.0))
         for wide, h, env in ((0, st['h100'], env100), (1, st['h200'], env200)):
