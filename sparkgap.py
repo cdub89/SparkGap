@@ -866,7 +866,24 @@ def _wspr_decoder(cfg):
         os.makedirs(work, exist_ok=True)
         atexit.register(shutil.rmtree, work, True)     # wsprd's and jt9's files go with the process
     jt9 = (cfg.get('jt9_path') or 'jt9', _fst4w_depth(cfg)) if fst4w else None
-    return ((cfg.get('wsprd_path') or 'wsprd') if wspr else None, bool(cfg.get('wspr_deep', False)), work, jt9)
+    return ((cfg.get('wsprd_path') or 'wsprd') if wspr else None, bool(cfg.get('wspr_deep', False)), work, jt9,
+            _fst4w_long_dials(cfg) if fst4w else frozenset())
+
+
+FST4W_LONG_S = (300, 900, 1800)   # FST4W's long T/R periods, each on the UTC multiples of its length
+
+
+def _fst4w_long_dials(cfg):
+    """enable_fst4w: the WSPR dials (kHz) whose FST4W is also decoded at 300, 900 and 1800 s, where those periods
+    are used (160m and below). fst4w_long_dials_khz sets the list; [] none. Each keeps 30 min of audio (~86 MB)."""
+    v = cfg.get('fst4w_long_dials_khz')
+    if v is None:
+        return frozenset(d for d in WSPR_DIALS_KHZ if d < 2000)
+    try:
+        return frozenset(float(d) for d in v)
+    except (TypeError, ValueError):
+        log.warning("fst4w_long_dials_khz %r is not a list of kHz: no long FST4W periods", v)
+        return frozenset()
 
 
 def _telnet_all_spots(cfg):
@@ -912,6 +929,64 @@ def _wspr_keep(skimmer, bn, dial_khz, t0, x):
     return prev[0], dial_khz, np.concatenate([prev[2], x])
 
 
+def _usb_audio(x):
+    """12 kHz complex at the dial as USB audio: the negative frequencies dropped, the real part (float32)."""
+    spec = np.fft.fft(np.asarray(x, dtype=np.complex128))
+    spec[len(spec) // 2:] = 0
+    return (np.fft.ifft(spec).real * 2).astype(np.float32)
+
+
+def _fst4w_long_keep(skimmer, bn, dial_khz, t0, x, periods=FST4W_LONG_S):
+    """One band's minute for the long FST4W periods: each minute's audio is kept for the longest period; a minute
+    that ends a period (on the UTC multiples of its length) returns (band, first minute, dial, audio, period s)
+    for each period whose minutes are all here at one dial."""
+    minute = round(t0 / 60.0)
+    hist = skimmer.__dict__.setdefault('_fst4w_hist', {}).setdefault(bn, {})
+    hist[minute] = (dial_khz, _usb_audio(_wspr_minute(x, t0 - minute * 60.0)))
+    for m in [m for m in hist if m <= minute - max(periods) // 60]:
+        del hist[m]
+    out = []
+    for p in periods:
+        n = p // 60
+        if (minute + 1) % n:
+            continue
+        mins = range(minute - n + 1, minute + 1)
+        if all(m in hist and hist[m][0] == dial_khz for m in mins):
+            out.append((bn, mins[0], dial_khz, np.concatenate([hist[m][1] for m in mins]), p))
+    return out
+
+
+def _fst4w_long_decode(items, skimmer, wspr):
+    """Each (band, first minute, dial, audio, period) as FST4W at that period with jt9 -W, off the minute's thread."""
+    import wave
+    work, fst4w = wspr[2], wspr[3]
+    total = 0
+    try:
+        for bn, minute, dial_khz, audio, period in items:
+            d = os.path.join(work, 'long_' + re.sub(r'[^A-Za-z0-9]', '_', str(bn)))
+            os.makedirs(d, exist_ok=True)
+            peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+            a = audio / peak * 0.9 if peak > 0 else audio
+            t = time.gmtime(minute * 60)
+            fn = os.path.join(d, time.strftime('%y%m%d_%H%M.wav', t))
+            with wave.open(fn, 'wb') as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(12000)
+                wf.writeframes((a * 32767).astype(np.int16).tobytes())
+            try:
+                total += _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w, period)
+            finally:
+                for f in (fn, os.path.join(d, 'decoded.txt')):
+                    with contextlib.suppress(OSError):
+                        os.remove(f)
+        log.info("FST4W long periods done: %d spots (%s)", total,
+                 ", ".join(f"{bn} {p} s" for bn, _, _, _, p in items))
+    finally:
+        skimmer._fst4w_long_running = False
+    return total
+
+
 def _wspr_minute(x, late_s, fs=12000):
     """A minute's slice placed on the minute: exactly 60 s of samples, zeros where the snapshot started late_s
     after the minute (a live snapshot can be up to a second short) or ended early, so the second minute joins
@@ -935,9 +1010,7 @@ def _wspr_decode(items, skimmer, wspr):
         for bn, minute, dial_khz, x in items:
             d = os.path.join(work, re.sub(r'[^A-Za-z0-9]', '_', str(bn)))
             os.makedirs(d, exist_ok=True)
-            spec = np.fft.fft(x.astype(np.complex128))     # USB: drop the negative frequencies, take the real part
-            spec[len(spec) // 2:] = 0
-            audio = np.fft.ifft(spec).real * 2
+            audio = _usb_audio(x)
             peak = np.max(np.abs(audio))
             if peak > 0:
                 audio = audio / peak * 0.9
@@ -1017,12 +1090,13 @@ def _jt9_args(jt9, mode):
     return (['-8', '-p', '15'] if mode == 'FT8' else ['-5', '-p', '7']) + ['-d', str(depth), '-a', work, '-t', work]
 
 
-def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w):
-    """enable_fst4w: one band's 2-minute WAV decoded as FST4W-120 with jt9 -W (1400-1600 Hz, the WSPR sub-band, as
-    WSJT-X); each decode logged and published on skimmer/wspr/raw with mode "FST4W". Returns the decodes."""
+def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w, period=120):
+    """enable_fst4w: one band's WAV decoded as FST4W at its T/R period (120 s, or 300, 900, 1800 for the long
+    periods) with jt9 -W (1400-1600 Hz, the WSPR sub-band, as WSJT-X); each decode logged and published on
+    skimmer/wspr/raw with mode "FST4W" and tr_s the period. Returns the decodes."""
     prog, depth = fst4w
     try:
-        out = subprocess.run([prog, '-W', '-p', '120', '-f', '1500', '-F', '100', '-d', str(depth), '-a', d,
+        out = subprocess.run([prog, '-W', '-p', str(period), '-f', '1500', '-F', '100', '-d', str(depth), '-a', d,
                               '-t', d, fn], capture_output=True, text=True, timeout=110, cwd=d, check=False).stdout
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("FST4W %s: jt9 failed: %s", bn, e)
@@ -1033,14 +1107,14 @@ def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w):
         if not m:
             continue
         n += 1
-        log.info("FST4W %s: %s", bn, line.strip())
+        log.info("FST4W%s %s: %s", "" if period == 120 else "-%d" % period, bn, line.strip())
         pub = _get_mqtt_publisher()
         if pub is not None:
             try:
                 pub.publish('skimmer/wspr/raw', json.dumps({
                     'date': time.strftime('%y%m%d', t), 'time': m[1], 'snr': int(m[2]), 'dt': float(m[3]),
                     'freq_hz': round(dial_khz * 1000) + int(m[4]), 'drift': 0, 'msg': m[5],
-                    'dial_hz': round(dial_khz * 1000), 'ts': minute * 60, 'mode': 'FST4W', 'tr_s': 120,
+                    'dial_hz': round(dial_khz * 1000), 'ts': minute * 60, 'mode': 'FST4W', 'tr_s': period,
                 }), qos=0)
             except (OSError, ValueError) as e:
                 log.debug("FST4W MQTT publish failed: %s", e)
@@ -1072,6 +1146,7 @@ def _ft8_cycle(jobs, skimmer):
 
     wspr = _wspr_decoder(skimmer.cfg)     # enable_wspr / enable_fst4w: (wsprd, deep, work dir, jt9), else None
     wspr_items = []
+    fst4w_long_items = []
     import subprocess, wave
     from scipy.signal import resample_poly
     from numpy.fft import fft, ifft
@@ -1249,10 +1324,13 @@ def _ft8_cycle(jobs, skimmer):
                              rf_khz, ft8_call, snr, mode, msg)
         wspr_khz = wspr_dial_khz(ck, fs) if wspr else None
         if wspr_khz:                      # this minute's WSPR slice, from the same FFT when there is one
-            got = _wspr_keep(skimmer, bn, wspr_khz, t0,
-                             band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, fs=fs, z=z))
+            x12 = band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, fs=fs, z=z)
+            got = _wspr_keep(skimmer, bn, wspr_khz, t0, x12)
             if got:
                 wspr_items.append((bn,) + got)
+            if len(wspr) > 4 and wspr_khz in wspr[4]:      # enable_fst4w's long periods on this band (160m)
+                fst4w_long_items += _fst4w_long_keep(skimmer, bn, wspr_khz, t0, x12)
+            del x12
         # this band's RTTY now, from the same FFT, so the minute is
         # transformed once and its FFT freed before the next band
         if rtty_lib is not None and z is not None:
@@ -1268,6 +1346,14 @@ def _ft8_cycle(jobs, skimmer):
                  '' if med is None else ', median DT %+.2f s' % med)
         if warn:
             log.warning(warn)
+    if fst4w_long_items:                  # a completed long FST4W period: jt9 off the minute's thread
+        if getattr(skimmer, 'wspr_sync', False):
+            _fst4w_long_decode(fst4w_long_items, skimmer, wspr)
+        elif getattr(skimmer, '_fst4w_long_running', False):
+            log.info("FST4W: the last long period's decode is still running, this one skipped")
+        else:
+            skimmer._fst4w_long_running = True
+            threading.Thread(target=_fst4w_long_decode, args=(fst4w_long_items, skimmer, wspr), daemon=True).start()
     if wspr_items:                        # a completed WSPR cycle: wsprd off the minute's thread
         if getattr(skimmer, 'wspr_sync', False):
             _wspr_decode(wspr_items, skimmer, wspr)
@@ -2757,7 +2843,30 @@ def _select_snr_decoder(on):
         log.info("Spot SNR: the decoder's window")
     return _snr_decoder
 
+_itila2_opts = 0   # config itila2_half_edges, itila2_deep_gaps, itila2_despeckle_halfdit: itila2_set_opts bits on every decoder handle
+
+def _select_short_gaps(half_edges, deep_gaps, halfdit=False, one_speed=False, halfdit_strong=False):
+    """Config keys itila2_half_edges and itila2_deep_gaps (default off, cdub89/SparkGap#76): mark edges at half
+    the mark's height, not a third (gaps inside a character come out their length), and a short gap that reaches
+    the noise floor survives despeckle (bug dits, short-spaced fists).  itila2_despeckle_halfdit: despeckle's cutoff
+    in the dit timed at half height, edges unchanged.  itila2 only."""
+    global _itila2_opts
+    _itila2_opts = (1 if half_edges else 0) | (2 if deep_gaps else 0) | (4 if halfdit else 0) | (8 if one_speed else 0)
+    _itila2_opts |= 16 if halfdit_strong else 0
+    if half_edges:
+        log.info("itila2_half_edges: mark edges at half height")
+    if deep_gaps:
+        log.info("itila2_deep_gaps: a short gap that reaches the floor is kept")
+    if halfdit:
+        log.info("itila2_despeckle_halfdit: despeckle cutoff in the dit at half height")
+    if one_speed:
+        log.info("itila2_one_speed: one speed per window, no two-station split")
+    if halfdit_strong:
+        log.info("itila2_halfdit_strong: despeckle cutoff in the dit at half height on strong windows")
+    return _itila2_opts
+
 _afc = False   # config itila2_afc: each bin re-centres on the keyed tone
+_afc_wide = False   # config itila2_afc_wide: a bin spawned up to 50 Hz off its tone still pulls in
 
 def _select_afc(on):
     """Config key itila2_afc (default off): the itila2 scanner re-centres each bin's two envelope paths
@@ -2767,6 +2876,42 @@ def _select_afc(on):
     if _afc:
         log.info("ITILA scanner: bins follow the keyed tone (itila2_afc)")
     return _afc
+
+
+_adaptive = False   # config itila2_adaptive: one 100 Hz path whose window follows the bin's SNR and speed
+
+
+def _select_adaptive(on):
+    """Config key itila2_adaptive (default off, cdub89/SparkGap#76): the itila2 scanner's 100 Hz path takes a boxcar
+    sized from the bin's SNR and speed (0.2 to 0.7 dit), square-rooted under 15 dB, and is the only path reported."""
+    global _adaptive
+    _adaptive = bool(on)
+    if _adaptive:
+        log.info("ITILA scanner: one adaptive path (itila2_adaptive)")
+    return _adaptive
+
+
+_retune = False   # config itila2_retune: the adaptive path rebuilt each window on that window's own tone
+
+
+def _select_retune(on):
+    """Config key itila2_retune (default off, cdub89/SparkGap#76, needs itila2_adaptive): each drained window's
+    adaptive path is rebuilt from its wide-path baseband mixed to the window's periodogram peak."""
+    global _retune
+    _retune = bool(on)
+    if _retune:
+        log.info("ITILA scanner: adaptive path retuned per window (itila2_retune)")
+    return _retune
+
+
+def _select_afc_wide(on):
+    """Config key itila2_afc_wide (default off, cdub89/SparkGap#76): with itila2_afc, a bin spawned up to 50 Hz
+    off its tone still pulls in (capture 40 Hz otherwise)."""
+    global _afc_wide
+    _afc_wide = bool(on)
+    if _afc_wide:
+        log.info("ITILA scanner: AFC capture out to 50 Hz (itila2_afc_wide)")
+    return _afc_wide
 
 _fold_mask = False   # config itila2_fold_mask: the per-bin filters in the FFT mask, 2 kHz straight out
 
@@ -3293,6 +3438,9 @@ def _get_itila_lib():
                                                       _ct.c_double, _ct.c_double]
                 _itila_lib.itila_get_mark_power.restype  = _ct.c_double
                 _itila_lib.itila_get_mark_power.argtypes = [_ct.c_void_p]
+            if hasattr(_itila_lib, 'itila2_set_opts'):    # itila2 only (cdub89/SparkGap#76)
+                _itila_lib.itila2_set_opts.restype  = _ct.c_int
+                _itila_lib.itila2_set_opts.argtypes = [_ct.c_void_p, _ct.c_int]
             log.info("Loaded %s", _itila_lib_path)
         except OSError:
             log.warning("%s not found, ITILA decoder unavailable", _itila_lib_path)
@@ -4193,9 +4341,17 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             if hasattr(lib, 'itila_sc_set_afc'):
                 lib.itila_sc_set_afc.restype = _ct.c_int
                 lib.itila_sc_set_afc.argtypes = [_ct.c_void_p, _ct.c_int]
-                lib.itila_sc_set_afc(_ct.c_void_p(h), 1)
+                lib.itila_sc_set_afc(_ct.c_void_p(h), 2 if _afc_wide else 1)
             else:
                 log.warning("itila2_afc: %s has no itila_sc_set_afc; off", _scanner_lib_path)
+        if _adaptive and hasattr(lib, 'itila_sc_set_adaptive'):
+            lib.itila_sc_set_adaptive.restype = _ct.c_int
+            lib.itila_sc_set_adaptive.argtypes = [_ct.c_void_p, _ct.c_int]
+            lib.itila_sc_set_adaptive(_ct.c_void_p(h), 1)
+        if _retune and hasattr(lib, 'itila_sc_set_retune'):
+            lib.itila_sc_set_retune.restype = _ct.c_int
+            lib.itila_sc_set_retune.argtypes = [_ct.c_void_p, _ct.c_int]
+            lib.itila_sc_set_retune(_ct.c_void_p(h), 1)
         return _ItilaSc(lib, _ct.c_void_p(h))
     except OSError:
         log.warning("%s not found", _scanner_lib_path)
@@ -4394,6 +4550,9 @@ class _ItilaChannel:
         if lib:
             self._h100 = _ct.c_void_p(lib.itila_create(200, 100.0))
             self._h200 = _ct.c_void_p(lib.itila_create(200, 200.0))
+            if _itila2_opts and hasattr(lib, 'itila2_set_opts'):
+                lib.itila2_set_opts(self._h100, _itila2_opts)
+                lib.itila2_set_opts(self._h200, _itila2_opts)
         else:
             self._h100 = self._h200 = None
         self._lib = lib
@@ -4579,6 +4738,11 @@ class _ItilaScanner:
                 self._sc._lib.itila_sc_set_cost_fn(
                     self._sc._h,
                     _ct.cast(itila_lib.itila_get_last_cost, _ct.c_void_p))
+            if _itila2_opts and hasattr(self._sc._lib, 'itila_sc_set_dec_opts') and hasattr(itila_lib, 'itila2_set_opts'):
+                self._sc._lib.itila_sc_set_dec_opts.restype = None          # cdub89/SparkGap#76 on the scanner's handles
+                self._sc._lib.itila_sc_set_dec_opts.argtypes = [_ct.c_void_p, _ct.c_void_p, _ct.c_int]
+                self._sc._lib.itila_sc_set_dec_opts(self._sc._h, _ct.cast(itila_lib.itila2_set_opts, _ct.c_void_p),
+                                                    _itila2_opts)
             if _snr_decoder and hasattr(self._sc._lib, 'itila_sc_set_decoder_pow') and hasattr(itila_lib, 'itila_feed_pow'):
                 self._sc._lib.itila_sc_set_decoder_pow(      # itila2_snr_decoder on the C decode loop
                     self._sc._h,
@@ -4605,6 +4769,9 @@ class _ItilaScanner:
             rate = self._envelope_rate
             h100 = _ct.c_void_p(lib.itila_create(rate, 100.0))
             h200 = _ct.c_void_p(lib.itila_create(rate, 200.0))
+            if _itila2_opts and hasattr(lib, 'itila2_set_opts'):
+                lib.itila2_set_opts(h100, _itila2_opts)
+                lib.itila2_set_opts(h200, _itila2_opts)
         self._bins[f_hz] = {
             'h100': h100, 'h200': h200, 'pending': [], 'wpm': 0, 'snr': 0.0,
             'text_buf': '',       # rolling accumulated raw decode text
@@ -4710,8 +4877,19 @@ class _ItilaScanner:
         f_khz = f_hz / 1000.0
         snr = self._sc._lib.itila_sc_get_snr(self._sc._h, _ct.c_double(f_hz))
         decoded = []
+        adaptive = _adaptive and hasattr(self._sc._lib, 'itila_sc_adapt_bin')
+        if adaptive and 'ad_sqrt' not in st:     # first window: root it from its own SNR, so no refit drops the carry
+            self._sc._lib.itila_sc_adapt_bin.restype = _ct.c_int
+            self._sc._lib.itila_sc_adapt_bin.argtypes = [_ct.c_void_p, _ct.c_double, _ct.POINTER(_ct.c_double),
+                                                         _ct.c_int, _ct.c_int]
+            env_w = np.ascontiguousarray(env200[:n_drained], dtype=np.float64)
+            st['ad_sqrt'] = self._sc._lib.itila_sc_adapt_bin(self._sc._h, _ct.c_double(f_hz),
+                                                             env_w.ctypes.data_as(_ct.POINTER(_ct.c_double)),
+                                                             _ct.c_int(n_drained), _ct.c_int(0)) == 1
+        if adaptive and st.get('ad_sqrt') and not os.environ.get('ITILA2_AD_NOSQRT'):   # SCREEN-ONLY toggle
+            env100 = np.sqrt(np.maximum(env100, 0.0))
         for wide, h, env in ((0, st['h100'], env100), (1, st['h200'], env200)):
-            if h is None or h.value is None:
+            if h is None or h.value is None or (adaptive and wide and not os.environ.get('ITILA2_AD_BOTH')):
                 continue
             env_c = np.ascontiguousarray(env[:n_drained], dtype=np.float64)
             ptr = env_c.ctypes.data_as(_ct.POINTER(_ct.c_double))
@@ -4740,6 +4918,21 @@ class _ItilaScanner:
                         wdb = [self._sc._lib.itila_sc_snr_from_power(wp[i], n0, wide) for i in range(min(nw, WORD_SNR_MAX))]
                         wdb = [round(x) if np.isfinite(x) else None for x in wdb] if nw <= WORD_SNR_MAX else None
                 decoded.append((raw, lib.itila_get_last_cost(h), lib.itila_get_wpm(h), dsnr, wdb))
+        if adaptive and st['h100'] is not None and st['h100'].value is not None:
+            lib_sc = self._sc._lib
+            lib_sc.itila_sc_adapt_bin.restype = _ct.c_int
+            lib_sc.itila_sc_adapt_bin.argtypes = [_ct.c_void_p, _ct.c_double, _ct.POINTER(_ct.c_double), _ct.c_int,
+                                                   _ct.c_int]
+            env_w = np.ascontiguousarray(env200[:n_drained], dtype=np.float64)
+            sq = lib_sc.itila_sc_adapt_bin(self._sc._h, _ct.c_double(f_hz), env_w.ctypes.data_as(_ct.POINTER(_ct.c_double)),
+                                           _ct.c_int(n_drained), _ct.c_int(int(round(lib.itila_get_wpm(st['h100'])))))
+            if (sq == 1) != bool(st.get('ad_sqrt')):     # the envelope's scale changes: a fresh fit, not a warm start
+                h_new = _ct.c_void_p(lib.itila_create(self._envelope_rate, 100.0))
+                if _itila2_opts and hasattr(lib, 'itila2_set_opts'):
+                    lib.itila2_set_opts(h_new, _itila2_opts)
+                lib.itila_free(st['h100'])
+                st['h100'] = h_new
+            st['ad_sqrt'] = sq == 1
         if pows is not None:      # itila2_snr_decoder: a path without a reading takes the other path's
             other = next((d[3] for d in reversed(decoded) if d[3] is not None), None)
             decoded = [(r, c, w, d if d is not None else other, wd) for r, c, w, d, wd in decoded]
@@ -8948,7 +9141,13 @@ class SparkGap:
                              _spot_rule_name(self.cfg) == 'repeat')
         _select_decode_threads(self.cfg.get('itila_decode_threads', 1))
         _select_snr_decoder(_snr_decoder_on(self.cfg))
+        _select_short_gaps(self.cfg.get('itila2_half_edges', False), self.cfg.get('itila2_deep_gaps', False),
+                           self.cfg.get('itila2_despeckle_halfdit', False), self.cfg.get('itila2_one_speed', False),
+                           self.cfg.get('itila2_halfdit_strong', False))
         _select_afc(self.cfg.get('itila2_afc', False))
+        _select_afc_wide(self.cfg.get('itila2_afc_wide', False))
+        _select_adaptive(self.cfg.get('itila2_adaptive', False))
+        _select_retune(self.cfg.get('itila2_retune', False))
         _select_fold_mask(self.cfg.get('itila2_fold_mask', False))
         _select_tone_lock(self.cfg.get('itila2_tone_lock_hz', 0))
         _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
@@ -10670,7 +10869,7 @@ def _monitor_hub(config, tracker, forced=False):
     if not (config.get('live_monitor') or forced):
         return None
     from itila2_monitor import MonitorHub
-    hub = MonitorHub(_get_itila_lib())
+    hub = MonitorHub(_get_itila_lib(), _itila2_opts)
     known = set(tracker.valid_calls or ())
     if config.get('spot_validation_calls') in ('rbn', 'rbn+skcc') or config.get('itila_known_calls') == 'rbn':
         known |= _rbn_known(config, lambda c: c in tracker.valid_calls)
@@ -10728,7 +10927,13 @@ def run_file_mode(args, config):
                          _spot_rule_name(config) == 'repeat')
     _select_decode_threads(config.get('itila_decode_threads', 1))
     _select_snr_decoder(_snr_decoder_on(config))
+    _select_short_gaps(config.get('itila2_half_edges', False), config.get('itila2_deep_gaps', False),
+                       config.get('itila2_despeckle_halfdit', False), config.get('itila2_one_speed', False),
+                       config.get('itila2_halfdit_strong', False))
     _select_afc(config.get('itila2_afc', False))
+    _select_afc_wide(config.get('itila2_afc_wide', False))
+    _select_adaptive(config.get('itila2_adaptive', False))
+    _select_retune(config.get('itila2_retune', False))
     _select_fold_mask(config.get('itila2_fold_mask', False))
     _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
     _select_parallel_decode(config.get('itila2_parallel_decode', False))
