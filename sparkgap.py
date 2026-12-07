@@ -2968,6 +2968,7 @@ _bin_liveness = False   # config itila2_bin_liveness: a window that copies a kno
 
 
 _liveness_listed = None   # the seat's spot_validation_calls list (rbn, rbn+skcc): known calls for liveness too
+_liveness_spotted = set()   # calls the RBN spot rule spotted this run: known for liveness too (AA7FV, not in MASTER.SCP)
 _liveness_runner_signs = False   # spot_rule_runner_signs: a split runner's sign keeps its bin too (cdub89/SparkGap#37)
 
 
@@ -3004,11 +3005,13 @@ def _copies_known_runner(raw, valid_calls):
         from spot_rule import has_runner_sign
         if has_runner_sign(raw):
             return True
-    if not valid_calls and not _liveness_listed:
+    if not valid_calls and not _liveness_listed and not _liveness_spotted:
         return False
 
     def known(call):
         if valid_calls and (call in valid_calls or max(call.split('/'), key=len) in valid_calls):
+            return True
+        if call in _liveness_spotted:
             return True
         return bool(_liveness_listed and _liveness_listed(call))
 
@@ -8359,6 +8362,8 @@ class SpotTracker:
                 if call not in self.blacklist and intent is not None:
                     self._heard.append({'call': call, 'freq_khz': f, 'snr': intent.snr_db if snr is None else snr,
                                         'wpm': intent.wpm, 'stream': stream})
+        if _bin_liveness:
+            _liveness_spotted.update(x['call'] for x in spots if x['stream'] == 'rbn')
         return spots
 
     def flush_heard(self):
@@ -8413,6 +8418,8 @@ class SpotTracker:
                                                    **({'cost': intent.cost, 'word_snr': intent.word_snr}
                                                       if hasattr(rule, 'end_pass') else {}))
                           if call not in self.blacklist]
+            if _bin_liveness:
+                _liveness_spotted.update(x['call'] for x in spots if x['stream'] == 'rbn')
             return spots
         # gate_short_scp_exact: require a second sighting at the same freq
         # for ≤3-char SCP calls coming via the ITILA [exact] path.  The
