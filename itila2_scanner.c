@@ -656,10 +656,10 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             int64_t since_ev = sc->total_samples - sc->bins[b].last_evidence;
             int stale    = 0;
             int64_t since_pk = sc->total_samples - sc->bins[b].last_peak;
-            if (since_pk < SC_PEAK_HOLD_S * rate_12k) continue;   /* its signal still shows in the scan: a respawn would only lose state */
-            if (sc->bins[b].last_evidence == 0 && age > 300 * rate_12k) stale = 1;
+            if (sc_excluded(sc, sc->bins[b].f_hz)) { stale = 1; sc->excl_released++; }   /* a zone releases at once */
+            else if (since_pk < SC_PEAK_HOLD_S * rate_12k) continue;   /* its signal still shows in the scan: a respawn would only lose state */
+            else if (sc->bins[b].last_evidence == 0 && age > 300 * rate_12k) stale = 1;
             else if (sc->bins[b].last_evidence > 0 && since_ev > 300 * rate_12k) stale = 1;
-            if (!stale && sc_excluded(sc, sc->bins[b].f_hz)) { stale = 1; sc->excl_released++; }
             if (stale) {
                 bin_free_decoders(sc, &sc->bins[b]);
                 sc->bins[b].active = 0;
