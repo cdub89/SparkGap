@@ -1093,7 +1093,8 @@ class RepeatSpotRule:
             if owner is None and self.owner_listed and (glued or not (self.listed and self.listed(call))):
                 held = sum(1 for c in self._copies if c.call == call
                            and abs(c.freq_khz - freq_khz) <= NEAR_KHZ)
-                if glued or held + 1 < 2:
+                twice = any(a == b == call for a, b in zip(toks, toks[1:]))   # DE WD8KRV WD8KRV: two copies
+                if glued or held + 1 + twice < 2:
                     continue                      # owner_listed: one copy of an unlisted call owns nothing
             self._own(call, freq_khz, now)
         owner = self.owner(freq_khz, now)
