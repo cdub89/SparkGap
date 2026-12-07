@@ -61,3 +61,13 @@ def test_a_known_call_after_de_keeps_its_bin(raw: str, live: bool) -> None:
 @pytest.mark.usefixtures("listed")
 def test_a_listed_call_after_de_keeps_its_bin() -> None:
     assert sparkgap._copies_known_runner("W1AW DE N0RBN 559 TU", SCP)
+
+
+def test_a_call_the_rule_spotted_keeps_its_bin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """AA7FV, SSN 17m 12-06: not in MASTER.SCP, spotted, then evicted mid-over."""
+    raw = "N WX7V DE AA7FV =R FB CHRIS"
+    assert not sparkgap._copies_known_runner(raw, SCP)
+    monkeypatch.setattr(sparkgap, "_liveness_spotted", {"AA7FV"})
+    assert sparkgap._copies_known_runner(raw, SCP)
+    assert sparkgap._copies_known_runner("CQ SSN DE AA7FV K", set())
+    assert not sparkgap._copies_known_runner("N WX7V DE N9ZZZ K", SCP)
