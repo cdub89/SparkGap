@@ -285,6 +285,7 @@ typedef struct {
     /* itila2_adaptive: the boxcar's ring of 100 Hz path samples, its running sums, its length (0: the Hann) */
     double ad_i[SC_AD_MAX], ad_q[SC_AD_MAX], ad_si, ad_sq;
     int    ad_pos, ad_len, ad_cur, ad_sqrt;
+    int    ad_known;                  /* C decode loop: the root decided for this bin's first window */
     /* itila2_retune: the wide path at 400 Hz, two I/Q pairs per envelope sample (made at spawn), the pair being summed */
     float *rt;
     double rt_ai, rt_aq, rt_q[4];
@@ -2511,6 +2512,10 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
 
             int bin_evicted = 0;
             int wpm0 = 0;                     /* itila2_adaptive: the 100 Hz path's speed */
+            /* itila2_adaptive, as the Python path: root the first window from its own SNR (no refit drops the carry),
+             * and note the root so a flip after this window refits the 100 Hz decoder */
+            if (sc->adapt && !b->ad_known) { adapt_after(b, b->env200, window_samples, 0); b->ad_known = 1; }
+            int sqrt_before = b->ad_sqrt;
             int r_first = n_results;          /* this window's results, for the shared SNR below */
             double n0 = sc->n0;
             for (int p = 0; p < 2; p++) {
@@ -2521,7 +2526,16 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                  * thread will be writing to b->env100/env200 during the
                  * unlock window and we can't have dec_feed see torn data. */
                 double *src = (p == 0) ? b->env100 : b->env200;
-                memcpy(env_local, src, (size_t)window_samples * sizeof(double));
+                if (p == 0 && sc->adapt && sc->retune) retune_env(sc, b, window_samples, env_local);
+                else memcpy(env_local, src, (size_t)window_samples * sizeof(double));
+                if (p == 1 && sc->adapt) {    /* only the 100 Hz path is reported: the wide envelope sizes its boxcar */
+                    adapt_after(b, env_local, window_samples, wpm0);
+                    if (b->ad_sqrt != sqrt_before && sc->dec_free && b->h100) {   /* the scale changed: a fresh fit */
+                        sc->dec_free(b->h100);
+                        b->h100 = sc_dec_create(sc, 100.0);
+                    }
+                    continue;
+                }
                 if (p == 0 && sc->adapt && b->ad_sqrt)
                     for (int k = 0; k < window_samples; k++) env_local[k] = sqrt(fmax(env_local[k], 0.0));
                 if (pow_local)
@@ -2552,8 +2566,7 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                  * doesn't hurt). */
                 if (!b->active) { bin_evicted = 1; break; }
 
-                if (p == 1 && sc->adapt) adapt_after(b, env_local, window_samples, wpm0 > 0 ? wpm0 : wpm);
-                if (raw && raw[0] && !(p == 1 && sc->adapt)) {
+                if (raw && raw[0]) {
                     ScDecodeResult *r = &results[n_results];
                     r->f_hz = f_hz_local;
                     r->snr  = snr_local;
