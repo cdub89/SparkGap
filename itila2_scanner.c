@@ -71,7 +71,6 @@
 #define SC_CAND_HITS_REQUIRED  3
 #define SC_CAND_EXPIRY_SCANS   10
 #define SC_CAND_CLUSTER_HZ     150.0
-#define SC_CAND_AVG_HZ         25.0    /* hits averaged into the new bin's frequency */
 
 #include "itila_fir_coeffs.h"
 /* Hot loops built twice, AVX2/FMA and baseline, chosen at load time: portable builds keep
@@ -488,8 +487,7 @@ struct ItilaSc {
     int64_t  scan_counter;
     struct {
         double f_hz;
-        double f_first, f_sum;   /* interpolated peak: first hit, sum of hits near it */
-        int    n_avg;
+        double f_hit[SC_CAND_HITS_REQUIRED];   /* interpolated peak of each hit; the bin spawns at their median */
         int    hits;
         int64_t last_seen_scan;
         int    in_use;
@@ -520,6 +518,18 @@ static void retune_shift(ScBin *b, int n, int rem);
 
 /* ---- qsort comparator (file scope, not nested) ---- */
 typedef struct { double power; double f_hz; double snr; double f_exact; } ScPeak;
+/* Median of the candidate's hit frequencies (n small, odd). */
+static double median_hit(const double *f, int n)
+{
+    double v[SC_CAND_HITS_REQUIRED];
+    for (int i = 0; i < n; i++) {
+        int j = i;
+        for (; j > 0 && v[j-1] > f[i]; j--) v[j] = v[j-1];
+        v[j] = f[i];
+    }
+    return v[n / 2];
+}
+
 static int cmp_peak_desc(const void *a, const void *b)
 {
     double da = ((const ScPeak*)a)->power, db = ((const ScPeak*)b)->power;
@@ -747,16 +757,13 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             if (cand_idx < 0) cand_idx = oldest_idx;
             sc->cand[cand_idx].f_hz   = f_hz;
             sc->cand[cand_idx].hits   = 0;
-            sc->cand[cand_idx].f_first = peaks[i].f_exact;
-            sc->cand[cand_idx].f_sum  = 0.0;
-            sc->cand[cand_idx].n_avg  = 0;
             sc->cand[cand_idx].in_use = 1;
         }
+        if (sc->cand[cand_idx].hits > 0 && sc->cand[cand_idx].last_seen_scan == sc->scan_counter)
+            continue;   /* one hit per scan: two peaks of one scan are not two sightings */
+        if (sc->cand[cand_idx].hits < SC_CAND_HITS_REQUIRED)
+            sc->cand[cand_idx].f_hit[sc->cand[cand_idx].hits] = peaks[i].f_exact;
         sc->cand[cand_idx].hits++;
-        if (fabs(peaks[i].f_exact - sc->cand[cand_idx].f_first) <= SC_CAND_AVG_HZ) {
-            sc->cand[cand_idx].f_sum += peaks[i].f_exact;
-            sc->cand[cand_idx].n_avg++;
-        }
         sc->cand[cand_idx].last_seen_scan = sc->scan_counter;
         if (sc->cand[cand_idx].hits < SC_CAND_HITS_REQUIRED) {
             sc->spawn_gated++;
@@ -813,7 +820,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         bin->tl.sv100 = sv100; bin->tl.sv200 = sv200;
         bin->rt = rt ? rt : (sc->retune ? malloc(SC_ENV_CAP * 4 * sizeof(float)) : NULL);
         if (sc->pow) { memset(sc->pow[slot].dl3, 0, sizeof(sc->pow[slot].dl3)); sc->pow[slot].n = 0; }
-        bin->f_hz           = sc->cand[cand_idx].f_sum / sc->cand[cand_idx].n_avg;
+        bin->f_hz           = median_hit(sc->cand[cand_idx].f_hit, SC_CAND_HITS_REQUIRED);   /* one off-tone hit (a run's first scan) cannot place the bin */
         bin->created_sample = sc->total_samples;
         bin->active  = 1;
         bin->c_phase = 1.0;
