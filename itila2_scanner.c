@@ -727,6 +727,8 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             sc->cand[cand_idx].hits   = 0;
             sc->cand[cand_idx].in_use = 1;
         }
+        if (sc->cand[cand_idx].hits > 0 && sc->cand[cand_idx].last_seen_scan == sc->scan_counter)
+            continue;   /* one hit per scan: two peaks of one scan are not two sightings */
         if (sc->cand[cand_idx].hits < SC_CAND_HITS_REQUIRED)
             sc->cand[cand_idx].f_hit[sc->cand[cand_idx].hits] = peaks[i].f_exact;
         sc->cand[cand_idx].hits++;
