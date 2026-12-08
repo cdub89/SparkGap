@@ -4169,13 +4169,18 @@ class _ItilaSc:
             self._h, _ct.c_double(f_hz), p100, p200, _ct.c_int(max_n))
 
     def drain_env_pow(self, f_hz, env100, env200, pow100, pow200, max_n):
-        """drain_env plus each path's power and the noise density: (n, n0); n is -1 when off."""
+        """drain_env plus each path's power and the noise density: (n, n0, enbw); n is -1 when off.  enbw: the 100 Hz
+        path's noise bandwidth when itila2_retune rebuilt it and its power, else 0 (cdub89/SparkGap#76)."""
         import ctypes as _ct
         ptr = lambda a: a.ctypes.data_as(_ct.POINTER(_ct.c_double))
-        n0 = _ct.c_double(0.0)
-        n = self._lib.itila_sc_drain_env_pow(self._h, _ct.c_double(f_hz), ptr(env100), ptr(env200),
-                                             ptr(pow100), ptr(pow200), _ct.c_int(max_n), _ct.byref(n0))
-        return n, n0.value
+        n0, bw = _ct.c_double(0.0), _ct.c_double(0.0)
+        if hasattr(self._lib, 'itila_sc_drain_env_pow2'):
+            n = self._lib.itila_sc_drain_env_pow2(self._h, _ct.c_double(f_hz), ptr(env100), ptr(env200),
+                                                  ptr(pow100), ptr(pow200), _ct.c_int(max_n), _ct.byref(n0), _ct.byref(bw))
+        else:
+            n = self._lib.itila_sc_drain_env_pow(self._h, _ct.c_double(f_hz), ptr(env100), ptr(env200),
+                                                 ptr(pow100), ptr(pow200), _ct.c_int(max_n), _ct.byref(n0))
+        return n, n0.value, bw.value
 
     def peek_env(self, f_hz, env100, env200, max_n):
         import ctypes as _ct
@@ -4324,6 +4329,11 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
                 _ct.c_int, _ct.POINTER(_ct.c_double)]
             lib.itila_sc_snr_from_power.restype = _ct.c_double
             lib.itila_sc_snr_from_power.argtypes = [_ct.c_double, _ct.c_double, _ct.c_int]
+            if hasattr(lib, 'itila_sc_drain_env_pow2'):    # itila2_retune: the retuned power and its bandwidth
+                lib.itila_sc_drain_env_pow2.restype = _ct.c_int
+                lib.itila_sc_drain_env_pow2.argtypes = lib.itila_sc_drain_env_pow.argtypes + [_ct.POINTER(_ct.c_double)]
+                lib.itila_sc_snr_from_power_bw.restype = _ct.c_double
+                lib.itila_sc_snr_from_power_bw.argtypes = [_ct.c_double, _ct.c_double, _ct.c_double]
             if not lib.itila_sc_set_snr_marks(_ct.c_void_p(h), 1):
                 log.warning("ITILA scanner: no memory for the decoder SNR; spot SNR from the scanner")
         if _afc:
@@ -4853,9 +4863,10 @@ class _ItilaScanner:
         env100 = np.empty(self._window_samples, dtype=np.float64)
         env200 = np.empty(self._window_samples, dtype=np.float64)
         pows = None
+        rt_bw = 0.0       # itila2_retune: the 100 Hz path's power is the retuned tone's, of this noise bandwidth
         if _snr_decoder and hasattr(self._sc._lib, 'itila_sc_drain_env_pow') and hasattr(lib, 'itila_feed_pow'):
             pows = (np.empty(self._window_samples, dtype=np.float64), np.empty(self._window_samples, dtype=np.float64))
-            n_drained, n0 = self._sc.drain_env_pow(f_hz, env100, env200, pows[0], pows[1], self._window_samples)
+            n_drained, n0, rt_bw = self._sc.drain_env_pow(f_hz, env100, env200, pows[0], pows[1], self._window_samples)
             if n_drained < 0:
                 pows = None
         if pows is None:
@@ -4897,14 +4908,16 @@ class _ItilaScanner:
                 dsnr = None       # itila2_snr_decoder: this path's own reading
                 wdb = None        # each word's own SNR (itila2_get_word_pow), in the text's order
                 if pows is not None:
-                    dsnr = self._sc._lib.itila_sc_snr_from_power(lib.itila_get_mark_power(h), n0, wide)
+                    snr_of = ((lambda x: self._sc._lib.itila_sc_snr_from_power_bw(x, n0, rt_bw)) if rt_bw > 0 and not wide
+                              else (lambda x: self._sc._lib.itila_sc_snr_from_power(x, n0, wide)))
+                    dsnr = snr_of(lib.itila_get_mark_power(h))
                     dsnr = dsnr if np.isfinite(dsnr) else None
                     if hasattr(lib, 'itila2_get_word_pow'):
                         lib.itila2_get_word_pow.restype = _ct.c_int
                         lib.itila2_get_word_pow.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_double), _ct.c_int]
                         wp = (_ct.c_double * 64)()
                         nw = lib.itila2_get_word_pow(h, wp, 64)
-                        wdb = [self._sc._lib.itila_sc_snr_from_power(wp[i], n0, wide) for i in range(min(nw, WORD_SNR_MAX))]
+                        wdb = [snr_of(wp[i]) for i in range(min(nw, WORD_SNR_MAX))]
                         wdb = [round(x) if np.isfinite(x) else None for x in wdb] if nw <= WORD_SNR_MAX else None
                 decoded.append((raw, lib.itila_get_last_cost(h), lib.itila_get_wpm(h), dsnr, wdb))
         if adaptive and st['h100'] is not None and st['h100'].value is not None:

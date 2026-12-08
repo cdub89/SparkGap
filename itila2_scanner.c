@@ -97,6 +97,7 @@
  * baseband, mixed to its periodogram peak.  A boxcar T long nulls at 1/T Hz: 10 Hz off cost the prototype
  * 3.7 -> 51.6% (ARRL 10 WPM weak); the window's own peak (median error 0.0 Hz) gave back 3.7%. */
 #define SC_RT_DEC       5     /* 2 kHz -> 400 Hz (the wide path is cut 60 dB by 150 Hz) */
+#define SC_RT_LMAX      ((SC_AD_MAX + SC_RT_DEC) / SC_RT_DEC)   /* longest retune boxcar, 400 Hz samples */
 #define SC_RT_FS      400.0
 #define SC_RT_SPAN_HZ  60.0   /* peak search, either side of the bin */
 #define SC_RT_PEAK_X   30.0   /* peak over the span's median power, else no retune */
@@ -365,6 +366,7 @@ struct ItilaSc {
     double band_max_hz;
     double hann[SC_HANN_LEN];
     float  hannf[SC_HANN_LEN], s2_100f[FIR_S2_100_LEN], s2_200f[FIR_S2_200_LEN], widef[SC_WIDE_LEN];  /* float32 taps */
+    double rt_enbw[SC_RT_LMAX + 1];   /* itila2_retune: noise bandwidth (Hz) of the retuned path, by boxcar length */
     double *pre_i;             /* ring: last SC_PREROLL_SEC of IQ fed to the bins */
     double *pre_q;
     int     pre_len;
@@ -1725,7 +1727,8 @@ int itila_sc_set_snr_marks(ItilaSc *sc, int on)
 /* itila2_retune: the n envelope samples being drained, rebuilt from the bin's 400 Hz wide path mixed to the
  * window's periodogram peak (within SC_RT_SPAN_HZ), boxcar ad_len long; the peak also moves AFC.  Caller holds lock. */
 static int retune_core(const float *rt, const unsigned char *blank, int ad_len, const double *env200,
-                       int n, double f_hz, double *out, double *df_out)
+                       int n, double f_hz, double *out, double *df_out,
+                       const double *enbw_tab, double *pow_out, double *enbw_out)
 {
     int m = 2 * n, ok = 0;
     if (!rt || n < 200) return 0;
@@ -1768,14 +1771,19 @@ static int retune_core(const float *rt, const unsigned char *blank, int ad_len, 
     }
     int L = (L2k + SC_RT_DEC / 2) / SC_RT_DEC;
     if (L < 1) L = 1;
-    double si = 0.0, sq = 0.0, prev = 0.0;
+    if (L > SC_RT_LMAX) L = SC_RT_LMAX;
+    double si = 0.0, sq = 0.0, prev = 0.0, prev_p = 0.0;
     for (int k = 0; k < m; k++) {
         si += re[k]; sq += im[k];
         if (k >= L) { si -= re[k - L]; sq -= im[k - L]; }
-        double mag = sqrt(si * si + sq * sq) / (k + 1 < L ? k + 1 : L);
-        if (k & 1) out[k >> 1] = 0.5 * (prev + mag);
-        prev = mag;
+        double den = k + 1 < L ? k + 1 : L, pw = (si * si + sq * sq) / (den * den), mag = sqrt(pw);
+        if (k & 1) {
+            out[k >> 1] = 0.5 * (prev + mag);
+            if (pow_out) pow_out[k >> 1] = 0.5 * (prev_p + pw);   /* the decoded tone's power, for its SNR */
+        }
+        prev = mag; prev_p = pw;
     }
+    if (enbw_out) *enbw_out = enbw_tab ? enbw_tab[L] : 0.0;
     for (int j = 1; j < n; j++) if (blank[j]) out[j] = out[j - 1];   /* the tone lock's hold */
     *df_out = df;
     ok = 1;
@@ -1795,12 +1803,45 @@ static void retune_afc(ItilaSc *sc, ScBin *b, double df)
     if (b->afc_hz < -SC_AFC_MAX_HZ) b->afc_hz = -SC_AFC_MAX_HZ;
 }
 
-/* The serial loop's retune, under the lock; without one (no buffer, no memory) the 100 Hz envelope as is. */
-static void retune_env(ItilaSc *sc, ScBin *b, int n, double *out)
+/* The serial loop's retune, under the lock; without one (no buffer, no memory) the 100 Hz envelope as is.
+ * pow_out (may be NULL): the retuned power; returns its noise bandwidth, 0 when not retuned. */
+static double retune_env(ItilaSc *sc, ScBin *b, int n, double *out, double *pow_out)
 {
-    double df = 0.0;
-    if (retune_core(b->rt, b->blank, b->ad_len, b->env200, n, b->f_hz, out, &df)) retune_afc(sc, b, df);
+    double df = 0.0, enbw = 0.0;
+    if (retune_core(b->rt, b->blank, b->ad_len, b->env200, n, b->f_hz, out, &df, sc->rt_enbw, pow_out, &enbw))
+        retune_afc(sc, b, df);
     else memcpy(out, b->env100, (size_t)n * sizeof(double));
+    return enbw;
+}
+
+/* Noise bandwidth of the retuned path for each boxcar length L (400 Hz samples): FIR_S2_200 at 12 kHz, WIDE_TAPS at
+ * 2 kHz, the SC_RT_DEC average, then L.  ENBW = 12 kHz * sum(h^2) / sum(h)^2 of the whole chain at 12 kHz. */
+static int rt_enbw_init(double *tab)
+{
+    int lw = (SC_WIDE_LEN - 1) * SC_DEC2 + 1, la = (SC_RT_DEC - 1) * SC_DEC2 + 1;
+    int lg = FIR_S2_200_LEN + lw + la - 2, step = SC_RT_DEC * SC_DEC2;
+    double *g = calloc((size_t)lg, sizeof(double)), *t = calloc((size_t)(FIR_S2_200_LEN + lw - 1), sizeof(double));
+    if (!g || !t) { free(g); free(t); return 0; }
+    for (int i = 0; i < FIR_S2_200_LEN; i++)
+        for (int j = 0; j < SC_WIDE_LEN; j++) t[i + j * SC_DEC2] += FIR_S2_200[i] * WIDE_TAPS[j];
+    for (int i = 0; i < FIR_S2_200_LEN + lw - 1; i++)
+        for (int j = 0; j < SC_RT_DEC; j++) g[i + j * SC_DEC2] += t[i] / SC_RT_DEC;
+    double sg = 0.0;
+    for (int i = 0; i < lg; i++) sg += g[i];
+    tab[0] = 0.0;
+    for (int L = 1; L <= SC_RT_LMAX; L++) {     /* sum(h^2) = sum over lags d of (L - |d|) R_g(step d) / L^2 */
+        double s2 = 0.0;
+        for (int d = -(L - 1); d <= L - 1; d++) {
+            int lag = abs(d) * step;
+            if (lag >= lg) continue;
+            double r = 0.0;
+            for (int i = 0; i + lag < lg; i++) r += g[i] * g[i + lag];
+            s2 += (L - abs(d)) * r;
+        }
+        tab[L] = 12000.0 * s2 / ((double)L * L) / (sg * sg);
+    }
+    free(g); free(t);
+    return 1;
 }
 
 static void retune_shift(ScBin *b, int n, int rem)
@@ -1809,9 +1850,12 @@ static void retune_shift(ScBin *b, int n, int rem)
     if (b->rt) memmove(b->rt, b->rt + 4 * n, (size_t)rem * 4 * sizeof(float));
 }
 
-int itila_sc_drain_env_pow(ItilaSc *sc, double f_hz, double *env100_out, double *env200_out,
-                           double *p100_out, double *p200_out, int max_n, double *n0_out)
+/* itila_sc_drain_env_pow plus *enbw_out: the 100 Hz path's noise bandwidth when itila2_retune rebuilt it and its
+ * power (p100_out is then the retuned tone's), else 0 (SC_ENBW_100_HZ applies). */
+int itila_sc_drain_env_pow2(ItilaSc *sc, double f_hz, double *env100_out, double *env200_out,
+                            double *p100_out, double *p200_out, int max_n, double *n0_out, double *enbw_out)
 {
+    if (enbw_out) *enbw_out = 0.0;
     int n = 0;
     pthread_mutex_lock(&sc->lock);
     if (!sc->pow) { pthread_mutex_unlock(&sc->lock); return -1; }
@@ -1825,7 +1869,8 @@ int itila_sc_drain_env_pow(ItilaSc *sc, double f_hz, double *env100_out, double 
         memcpy(env200_out, b->env200, n * sizeof(double));
         pow_take(pw, 0, n, p100_out);
         pow_take(pw, 1, n, p200_out);
-        retune_env(sc, b, n, env100_out);
+        double bw = retune_env(sc, b, n, env100_out, p100_out);
+        if (enbw_out) *enbw_out = bw;
         int rem = b->env_n - n;
         memmove(b->env100, b->env100 + n, rem * sizeof(double));
         memmove(b->env200, b->env200 + n, rem * sizeof(double));
@@ -1838,13 +1883,31 @@ int itila_sc_drain_env_pow(ItilaSc *sc, double f_hz, double *env100_out, double 
     return n;
 }
 
+int itila_sc_drain_env_pow(ItilaSc *sc, double f_hz, double *env100_out, double *env200_out,
+                           double *p100_out, double *p200_out, int max_n, double *n0_out)
+{
+    return itila_sc_drain_env_pow2(sc, f_hz, env100_out, env200_out, p100_out, p200_out, max_n, n0_out, NULL);
+}
+
 /* itila2_snr_decoder: SNR in 500 Hz from a window's key-down power on one path (itila_get_mark_power)
  * and the noise density drained with it: signal = mark power less the noise in the path's bandwidth. */
-double itila_sc_snr_from_power(double mark_pow, double n0, int wide)
+/* itila2_retune's noise bandwidth (Hz) for a boxcar of len 400 Hz samples, 0 out of range (tests). */
+double itila_sc_retune_enbw(ItilaSc *sc, int len)
+{
+    return sc && len >= 1 && len <= SC_RT_LMAX ? sc->rt_enbw[len] : 0.0;
+}
+
+/* The same for a path of noise bandwidth enbw_hz (itila2_retune's, itila_sc_drain_env_pow2). */
+double itila_sc_snr_from_power_bw(double mark_pow, double n0, double enbw_hz)
 {
     if (!isfinite(mark_pow) || !isfinite(n0) || n0 <= 0.0) return NAN;
-    double s = mark_pow - n0 * (wide ? SC_ENBW_200_HZ : SC_ENBW_100_HZ);
+    double s = mark_pow - n0 * enbw_hz;
     return s > 0.0 ? 10.0 * log10(s / (SC_SNR_REF_HZ * n0)) : NAN;
+}
+
+double itila_sc_snr_from_power(double mark_pow, double n0, int wide)
+{
+    return itila_sc_snr_from_power_bw(mark_pow, n0, wide ? SC_ENBW_200_HZ : SC_ENBW_100_HZ);
 }
 
 /* Keep the last pre_len samples fed to the bins in a ring.  Copies only the new
@@ -2058,6 +2121,7 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
     for (int k = 0; k < FIR_S2_100_LEN; k++) sc->s2_100f[k] = (float)FIR_S2_100[k];
     for (int k = 0; k < FIR_S2_200_LEN; k++) sc->s2_200f[k] = (float)FIR_S2_200[k];
     for (int k = 0; k < SC_WIDE_LEN; k++) sc->widef[k] = (float)WIDE_TAPS[k];
+    if (!rt_enbw_init(sc->rt_enbw)) { itila_sc_free(sc); return NULL; }
 
     sc->scan_i = (double *)calloc(energy_win, sizeof(double));
     sc->scan_q = (double *)calloc(energy_win, sizeof(double));
@@ -2298,7 +2362,7 @@ int itila_sc_drain_env(ItilaSc *sc, double f_hz,
         n = b->env_n < max_n ? b->env_n : max_n;
         memcpy(env100_out, b->env100, n * sizeof(double));
         memcpy(env200_out, b->env200, n * sizeof(double));
-        retune_env(sc, b, n, env100_out);
+        retune_env(sc, b, n, env100_out, NULL);
         int rem = b->env_n - n;
         memmove(b->env100, b->env100 + n, rem * sizeof(double));
         memmove(b->env200, b->env200 + n, rem * sizeof(double));
@@ -2449,7 +2513,7 @@ void itila_sc_set_word_pow(ItilaSc *sc, int (*fn)(void *h, double *out, int max)
     pthread_mutex_unlock(&sc->lock);
 }
 
-static int word_db(ItilaSc *sc, void *h, double n0, int path, signed char *out)
+static int word_db(ItilaSc *sc, void *h, double n0, double enbw, signed char *out)
 {
     if (!sc->dec_get_word_pow) return 0;
     double wp[WDB_MAX];
@@ -2458,7 +2522,7 @@ static int word_db(ItilaSc *sc, void *h, double n0, int path, signed char *out)
     if (n > WDB_MAX) return 0;                 /* more words than the record holds: none */
     memcpy(wp, wp_all, sizeof(double) * (size_t)(n > 0 ? n : 0));
     for (int i = 0; i < n; i++) {
-        double d = itila_sc_snr_from_power(wp[i], n0, path);
+        double d = itila_sc_snr_from_power_bw(wp[i], n0, enbw);
         long v = isfinite(d) ? lround(d) : -128;
         out[i] = (signed char)(v > 127 ? 127 : v < -127 ? (isfinite(d) ? -127 : -128) : v);
     }
@@ -2542,8 +2606,12 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                  * thread will be writing to b->env100/env200 during the
                  * unlock window and we can't have dec_feed see torn data. */
                 double *src = (p == 0) ? b->env100 : b->env200;
-                if (p == 0 && sc->adapt && sc->retune) retune_env(sc, b, window_samples, env_local);
+                double enbw = p ? SC_ENBW_200_HZ : SC_ENBW_100_HZ, rt_bw = 0.0;
+                if (pow_local)
+                    pow_take(&sc->pow[bi], p, window_samples, pow_local);
+                if (p == 0 && sc->adapt && sc->retune) rt_bw = retune_env(sc, b, window_samples, env_local, pow_local);
                 else memcpy(env_local, src, (size_t)window_samples * sizeof(double));
+                if (rt_bw > 0.0 && pow_local) enbw = rt_bw;      /* the retuned tone's power and bandwidth */
                 if (p == 1 && sc->adapt) {    /* only the 100 Hz path is reported: the wide envelope sizes its boxcar */
                     adapt_after(b, env_local, window_samples, wpm0);
                     if (b->ad_sqrt != sqrt_before && sc->dec_free && b->h100) {   /* the scale changed: a fresh fit */
@@ -2554,8 +2622,6 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                 }
                 if (p == 0 && sc->adapt && b->ad_sqrt)
                     for (int k = 0; k < window_samples; k++) env_local[k] = sqrt(fmax(env_local[k], 0.0));
-                if (pow_local)
-                    pow_take(&sc->pow[bi], p, window_samples, pow_local);
 
                 /* Release scanner lock for the expensive dec_feed call.
                  * Pre-fix this was held across 400 bins x 2 paths x ~30ms
@@ -2567,9 +2633,9 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                     ? sc->dec_feed_pow(handles[p], env_local, pow_local, window_samples, f_khz, sc->ev_thresh)
                     : sc->dec_feed(handles[p], env_local, window_samples, f_khz, sc->ev_thresh);
                 double snr500 = pow_local
-                    ? itila_sc_snr_from_power(sc->dec_get_mark_pow(handles[p]), n0, p) : NAN;
+                    ? itila_sc_snr_from_power_bw(sc->dec_get_mark_pow(handles[p]), n0, enbw) : NAN;
                 signed char wdb[WDB_MAX];
-                int n_wdb = pow_local ? word_db(sc, handles[p], n0, p, wdb) : 0;
+                int n_wdb = pow_local ? word_db(sc, handles[p], n0, enbw, wdb) : 0;
                 double cost = sc->dec_get_last_cost
                               ? sc->dec_get_last_cost(handles[p])
                               : 999.0;
@@ -2643,7 +2709,7 @@ typedef struct ScDecJob {
     float  *rt;                 /* itila2_retune: the wide path's copy, its tone-lock holds and boxcar */
     unsigned char *blank;
     int     rt_on, ad_len, sq, sqrt_before;
-    double  df;
+    double  df, enbw;           /* enbw: the retuned path's noise bandwidth, 0 when not retuned */
     char    text[2][256];
     int     has[2], wpm[2];
     double  cost[2], snr500[2];
@@ -2661,8 +2727,10 @@ typedef struct ScDecRun {
 static void dec_job(const ScDecRun *r, ScDecJob *j)
 {
     ItilaSc *sc = r->sc;
-    if (j->rt_on && !retune_core(j->rt, j->blank, j->ad_len, j->env[1], r->win, j->f_hz, j->env[0], &j->df))
-        j->df = 0.0;
+    j->enbw = 0.0;
+    if (j->rt_on && !retune_core(j->rt, j->blank, j->ad_len, j->env[1], r->win, j->f_hz, j->env[0], &j->df,
+                                 sc->rt_enbw, r->use_pow ? j->pow[0] : NULL, &j->enbw))
+        j->df = j->enbw = 0.0;
     if (j->sq)
         for (int k = 0; k < r->win; k++) j->env[0][k] = sqrt(fmax(j->env[0][k], 0.0));
     for (int p = 0; p < 2; p++) {
@@ -2672,8 +2740,9 @@ static void dec_job(const ScDecRun *r, ScDecJob *j)
         const char *raw = r->use_pow
             ? sc->dec_feed_pow(j->h[p], j->env[p], j->pow[p], r->win, j->f_hz / 1000.0, r->ev_thresh)
             : sc->dec_feed(j->h[p], j->env[p], r->win, j->f_hz / 1000.0, r->ev_thresh);
-        j->snr500[p] = r->use_pow ? itila_sc_snr_from_power(sc->dec_get_mark_pow(j->h[p]), j->n0, p) : NAN;
-        j->n_wdb[p] = r->use_pow ? word_db(sc, j->h[p], j->n0, p, j->wdb[p]) : 0;
+        double bw = p ? SC_ENBW_200_HZ : j->enbw > 0.0 ? j->enbw : SC_ENBW_100_HZ;
+        j->snr500[p] = r->use_pow ? itila_sc_snr_from_power_bw(sc->dec_get_mark_pow(j->h[p]), j->n0, bw) : NAN;
+        j->n_wdb[p] = r->use_pow ? word_db(sc, j->h[p], j->n0, bw, j->wdb[p]) : 0;
         j->cost[p] = sc->dec_get_last_cost ? sc->dec_get_last_cost(j->h[p]) : 999.0;
         j->wpm[p] = (int)(sc->dec_get_wpm(j->h[p]) + 0.5);
         if (!raw || !raw[0]) continue;
@@ -3006,7 +3075,7 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
     pthread_mutex_unlock(&sc->lock);
     if (rt) {
         double df;
-        retune_core(rt, bl, ad_len, e2, n, f_hz, env100, &df);   /* on failure env100 is left as read */
+        retune_core(rt, bl, ad_len, e2, n, f_hz, env100, &df, NULL, NULL, NULL);   /* on failure env100 is left as read */
     }
     free(rt); free(bl); free(e2);
     return n;
