@@ -2855,7 +2855,7 @@ def _select_short_gaps(half_edges, deep_gaps, halfdit=False, one_speed=False, ha
     return _itila2_opts
 
 _afc = False   # config itila2_afc: each bin re-centres on the keyed tone
-_afc_wide = False   # config itila2_afc_wide: a bin spawned up to 50 Hz off its tone still pulls in
+_afc_wide = False   # itila2_weak_signal: a bin spawned up to 50 Hz off its tone still pulls in
 
 def _select_afc(on):
     """Config key itila2_afc (default off): the itila2 scanner re-centres each bin's two envelope paths
@@ -2867,11 +2867,11 @@ def _select_afc(on):
     return _afc
 
 
-_adaptive = False   # config itila2_adaptive: one 100 Hz path whose window follows the bin's SNR and speed
+_adaptive = False   # itila2_weak_signal: one 100 Hz path whose window follows the bin's SNR and speed
 
 
 def _select_adaptive(on):
-    """Config key itila2_adaptive (default off, cdub89/SparkGap#76): the itila2 scanner's 100 Hz path takes a boxcar
+    """Part of itila2_weak_signal (cdub89/SparkGap#76): the itila2 scanner's 100 Hz path takes a boxcar
     sized from the bin's SNR and speed (0.2 to 0.7 dit), square-rooted under 8 dB (linear again over 11), and is the only path reported."""
     global _adaptive
     _adaptive = bool(on)
@@ -2880,11 +2880,11 @@ def _select_adaptive(on):
     return _adaptive
 
 
-_retune = False   # config itila2_retune: the adaptive path rebuilt each window on that window's own tone
+_retune = False   # itila2_weak_signal: the adaptive path rebuilt each window on that window's own tone
 
 
 def _select_retune(on):
-    """Config key itila2_retune (default off, cdub89/SparkGap#76, needs itila2_adaptive): each drained window's
+    """Part of itila2_weak_signal (cdub89/SparkGap#76): each drained window's
     adaptive path is rebuilt from its wide-path baseband mixed to the window's periodogram peak."""
     global _retune
     _retune = bool(on)
@@ -2894,13 +2894,28 @@ def _select_retune(on):
 
 
 def _select_afc_wide(on):
-    """Config key itila2_afc_wide (default off, cdub89/SparkGap#76): with itila2_afc, a bin spawned up to 50 Hz
+    """Part of itila2_weak_signal (cdub89/SparkGap#76): with itila2_afc, a bin spawned up to 50 Hz
     off its tone still pulls in (capture 40 Hz otherwise)."""
     global _afc_wide
     _afc_wide = bool(on)
     if _afc_wide:
         log.info("ITILA scanner: AFC capture out to 50 Hz (itila2_afc_wide)")
     return _afc_wide
+
+def _select_weak_signal(config):
+    """Config key itila2_weak_signal (default off, cdub89/SparkGap#76): the weak-signal decoder, as measured, in one
+    key: itila2_afc with the wide capture, one speed per window, the strong-window half-dit despeckle, and the
+    adaptive 100 Hz path retuned per window.  Also sets the short-gap keys, which are read here."""
+    ws = bool(config.get('itila2_weak_signal', False))
+    if ws:
+        log.info("itila2_weak_signal: afc, afc_wide, one_speed, halfdit_strong, adaptive, retune")
+    _select_short_gaps(config.get('itila2_half_edges', False), config.get('itila2_deep_gaps', False),
+                       config.get('itila2_despeckle_halfdit', False), ws, ws)
+    _select_afc(config.get('itila2_afc', False) or ws)
+    _select_afc_wide(ws)
+    _select_adaptive(ws)
+    _select_retune(ws)
+    return ws
 
 _fold_mask = False   # config itila2_fold_mask: the per-bin filters in the FFT mask, 2 kHz straight out
 
@@ -9142,13 +9157,7 @@ class SparkGap:
                              _spot_rule_name(self.cfg) == 'repeat')
         _select_decode_threads(self.cfg.get('itila_decode_threads', 1))
         _select_snr_decoder(_snr_decoder_on(self.cfg))
-        _select_short_gaps(self.cfg.get('itila2_half_edges', False), self.cfg.get('itila2_deep_gaps', False),
-                           self.cfg.get('itila2_despeckle_halfdit', False), self.cfg.get('itila2_one_speed', False),
-                           self.cfg.get('itila2_halfdit_strong', False))
-        _select_afc(self.cfg.get('itila2_afc', False))
-        _select_afc_wide(self.cfg.get('itila2_afc_wide', False))
-        _select_adaptive(self.cfg.get('itila2_adaptive', False))
-        _select_retune(self.cfg.get('itila2_retune', False))
+        _select_weak_signal(self.cfg)
         _select_fold_mask(self.cfg.get('itila2_fold_mask', False))
         _select_tone_lock(self.cfg.get('itila2_tone_lock_hz', 0))
         _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
@@ -10918,13 +10927,7 @@ def run_file_mode(args, config):
                          _spot_rule_name(config) == 'repeat')
     _select_decode_threads(config.get('itila_decode_threads', 1))
     _select_snr_decoder(_snr_decoder_on(config))
-    _select_short_gaps(config.get('itila2_half_edges', False), config.get('itila2_deep_gaps', False),
-                       config.get('itila2_despeckle_halfdit', False), config.get('itila2_one_speed', False),
-                       config.get('itila2_halfdit_strong', False))
-    _select_afc(config.get('itila2_afc', False))
-    _select_afc_wide(config.get('itila2_afc_wide', False))
-    _select_adaptive(config.get('itila2_adaptive', False))
-    _select_retune(config.get('itila2_retune', False))
+    _select_weak_signal(config)
     _select_fold_mask(config.get('itila2_fold_mask', False))
     _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
     _select_parallel_decode(config.get('itila2_parallel_decode', False))
