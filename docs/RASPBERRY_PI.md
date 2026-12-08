@@ -139,3 +139,7 @@ The headroom is modest: more bands, or more receivers, need a faster machine.
 - **Too hot:** `vcgencmd measure_temp`. Above 75 C, vent the case.
 - **Spots with the wrong time after a power cut:** step 2,
   `systemd-time-wait-sync`.
+
+---
+
+[Back to README](../README.md)

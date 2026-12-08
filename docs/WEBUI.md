@@ -236,3 +236,7 @@ DAX-IQ channel.
 Installing SparkGap and its server, addresses, join codes and remote access are
 in [SERVER_SETUP.md](SERVER_SETUP.md). Sending spots to RBN:
 [sending-spots.md](sending-spots.md).
+
+---
+
+[Back to README](../README.md)

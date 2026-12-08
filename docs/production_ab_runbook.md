@@ -67,3 +67,7 @@ gap (36 spots/min recorded vs ~5/min live — feedback_decoder_vs_delivery).
   3-source: recall, precision, slash-tolerance, band filter, A/B delta all correct).
 - Passive mode — **ready for the next CWT**, zero new code.
 - Replay mode — blocked on the raw-IQ capture+format bridge above.
+
+---
+
+[Back to README](../README.md)
