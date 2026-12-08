@@ -200,3 +200,7 @@ start: [sending-spots.md](sending-spots.md).
 
 What the server and the feeds send: [SERVER_PROTOCOL.md](SERVER_PROTOCOL.md) and
 [GUI_FEED_PROTOCOL.md](GUI_FEED_PROTOCOL.md).
+
+---
+
+[Back to README](../README.md)

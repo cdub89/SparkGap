@@ -160,3 +160,7 @@ receiver with no radio file. A change restarts the receivers that share the opti
 | MASTER.SCP as a gate | Measured: no gain. A list only adds a read (gate 3) |
 | UP as a keyword | Spots callers in split pileups |
 | Non-CQ spots | The Aggregator logs them as NCQ and does not post them (see [Reference settings](#reference-settings)). The gate rule never sends them |
+
+---
+
+[Back to README](../README.md)

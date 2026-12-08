@@ -396,3 +396,7 @@ New fields and new message types are added without changing the version, so
 clients must ignore fields and types they do not know. Removing or renaming a
 field, or changing what one means, raises the feed version and the protocol
 name (`sparkgap.v2`).
+
+---
+
+[Back to README](../README.md)

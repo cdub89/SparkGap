@@ -99,3 +99,7 @@ hand.
   the feeder reads them itself.
 - **Messages:** the feeder's warnings and errors, including those above, show in
   the server's log; its own log is `logs/rbn2_<radio>_<UTC>.log`.
+
+---
+
+[Back to README](../README.md)

@@ -164,3 +164,7 @@ result is passed).
   classes, not blocked by this refactor.
 - Replacing `valid_calls` global with a per-tracker handle — works fine
   as a set.
+
+---
+
+[Back to README](../README.md)

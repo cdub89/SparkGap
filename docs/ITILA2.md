@@ -184,3 +184,7 @@ Order: a single band from the Web-888 first, scored the same way as the Flex run
 - Hand-keyed fists (bugs, sideswipers, straight keys): dah lengths vary, and a net puts several fists in one 60 s window. Next candidate: fit the timing per transmission instead of per window.
 - A CQ at the end of one window with `DE call` at the start of the next is not linked by the spot rule (NV4H on 40m).
 - `itila_feed_online` has the level reference but is not used by SparkGap.
+
+---
+
+[Back to README](../README.md)

@@ -52,3 +52,7 @@ Run:
 5. A failed post is not retried: its spots are dropped.
 
 No hash value or sign-in string is ever logged.
+
+---
+
+[Back to README](../README.md)

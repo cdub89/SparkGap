@@ -114,3 +114,7 @@ spotted as CQ.
 
 From a different receiver the same weekend looks different: WX7V-1's log (11-28 03:37-12:20Z, 80 to 10 m)
 judged K3LR 0.57% callers and WF8Z-1 1.49%. Run it from where you listen.
+
+---
+
+[Back to README](../README.md)

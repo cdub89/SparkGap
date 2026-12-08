@@ -72,10 +72,18 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   CW/data segment (2000, 3600, 7125, 10150, 14150, 18110, 21200, 24930, 28300) as far as the receiver's span
   reaches, with the FT8 and JS8 frequencies inside it skipped (and FT4 where CW doesn't go);
   `"cw_whole_segment": false` stops each band below FT8 as before.
-- **Spotting the runner, not the caller.** The repeat spot rule (`spot_rule.py`) follows what
-  RBN asks of a skimmer node: only the station calling CQ or TEST is spotted, after 2, 3 or 4
-  copies by RBN's call pattern file (`patt3ch.lst`), with lock-on (who owns the frequency) and
-  CQ qualifiers (`CQ PA`, `CQ FD`). Callers are never spotted on purpose.
+- **Spotting the runner, not the caller.**
+  - **Repeat Rule** (`spot_rule.py`, default): follows what RBN asks of a skimmer node: only the
+    station calling CQ or TEST is spotted, after 2, 3 or 4 copies by RBN's call pattern file
+    (`patt3ch.lst`), with lock-on (who owns the frequency) and CQ qualifiers (`CQ PA`, `CQ FD`).
+    Callers are never spotted on purpose.
+  - **Gated Rule** (`spot_rule2.py`, optional): a call spots only when it passes the ordered
+    validation and spot-decision gates in sequence, and the log names the gate that stopped it.
+    Turn it on in SparkGap Web under Spot Rule ([docs/WEBUI.md](docs/WEBUI.md)) or with
+    `"spot_rule_gates": true`. Key starting options: Bad Calls (`spot_rule_bad_calls`), Notched
+    Freqs (`spot_rule_notched_freqs`), MASTER.SCP Filter (`spot_rule_scp`), call validation level
+    (`spot_validation`), and known call list (`spot_validation_calls`). See
+    [docs/SPOT_RULES.md](docs/SPOT_RULES.md) for every gate and key.
 - **RTTY.** RTTY signals are found in each band's RTTY segment and decoded once a minute, with
   the same repeat rule. `"rtty_decoder": "frtty"` decodes with FRTTY (`frtty.c`) in place of
   `rtty_core.c`: it models the whole character frame and the sender's cadence, over by over, so
@@ -488,3 +496,13 @@ file retains its original headers and license.
 
 - Everyone who's run a CW skimmer for the last 15 years and kept the
   RBN ecosystem alive.
+
+## Documentation
+
+Every guide and reference in `docs/` links back to this README:
+
+- **Setup & Operations:** [docs/SERVER_SETUP.md](docs/SERVER_SETUP.md), [docs/RASPBERRY_PI.md](docs/RASPBERRY_PI.md), [docs/RADIOS.md](docs/RADIOS.md), [docs/WEBUI.md](docs/WEBUI.md)
+- **Web-888:** [docs/WEB888_GETTING_STARTED.md](docs/WEB888_GETTING_STARTED.md), [docs/WEB888_DESIGN.md](docs/WEB888_DESIGN.md)
+- **Spot Rules & RBN Feeding:** [docs/SPOT_RULES.md](docs/SPOT_RULES.md), [docs/sending-spots.md](docs/sending-spots.md), [docs/rbn-feeding.md](docs/rbn-feeding.md), [docs/rbn-auth-library.md](docs/rbn-auth-library.md)
+- **Decoder, Evaluation & History:** [docs/ITILA2.md](docs/ITILA2.md), [docs/REFEREE.md](docs/REFEREE.md), [docs/production_ab_runbook.md](docs/production_ab_runbook.md), [docs/HISTORY.md](docs/HISTORY.md)
+- **Protocols & Internals:** [docs/SERVER_PROTOCOL.md](docs/SERVER_PROTOCOL.md), [docs/GUI_FEED_PROTOCOL.md](docs/GUI_FEED_PROTOCOL.md), [docs/scanner_tracker_ipc_refactor.md](docs/scanner_tracker_ipc_refactor.md)

@@ -188,3 +188,7 @@ minutes against another skimmer on the same antenna, or against RBN.
 To have the server discover the radio and run its receivers, add a back end to `radios.py`:
 `discover(seconds, address)` returning `Found` radios, and its `Capabilities`; see Flex and
 Hpsdr there, and the stages above.
+
+---
+
+[Back to README](../README.md)
