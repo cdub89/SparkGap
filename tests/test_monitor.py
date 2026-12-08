@@ -81,13 +81,42 @@ def test_monitor_read_open_close() -> None:
     lib.itila_sc_free(h)
 
 
-def test_monitor_commits_each_word_once() -> None:
+def _adaptive(lib: ct.CDLL, h: int, on: bool, retune: bool = False) -> None:
+    if not hasattr(lib, "itila_sc_monitor_adapt"):
+        pytest.skip("libitila2_scanner.so has no adaptive monitor")
+    lib.itila_sc_set_adaptive.restype = ct.c_int
+    lib.itila_sc_set_adaptive.argtypes = [ct.c_void_p, ct.c_int]
+    lib.itila_sc_monitor_adapt.restype = ct.c_int
+    lib.itila_sc_monitor_adapt.argtypes = [ct.c_void_p, P, ct.c_int, ct.c_int]
+    lib.itila_sc_set_adaptive(h, int(on))
+    lib.itila_sc_set_retune.restype = ct.c_int
+    lib.itila_sc_set_retune.argtypes = [ct.c_void_p, ct.c_int]
+    lib.itila_sc_set_retune(h, int(retune))
+
+
+def test_the_monitor_adapts_only_with_the_adaptive_path() -> None:
+    lib, h = _scanner(False)
+    lib = _monitor_lib(lib)
+    _adaptive(lib, h, False)
+    env = np.ones(400)
+    assert lib.itila_sc_monitor_adapt(h, env.ctypes.data_as(P), 400, 22) == -1     # no monitor
+    assert lib.itila_sc_monitor_open(h, TONE_HZ) == 1
+    assert lib.itila_sc_monitor_adapt(h, env.ctypes.data_as(P), 400, 22) == -1     # adaptive off
+    _adaptive(lib, h, True)
+    assert lib.itila_sc_monitor_adapt(h, env.ctypes.data_as(P), 400, 22) in (0, 1)
+    lib.itila_sc_free(h)
+
+
+@pytest.mark.parametrize("adaptive, retune", [(False, False), (True, False), (True, True)])
+def test_monitor_commits_each_word_once(adaptive: bool, retune: bool) -> None:
     """40 s of "RN" at 22 WPM: the words come out one commit each, in under 2 s."""
     dec_path = ROOT / "libitila2.so"
     if not dec_path.exists():
         pytest.skip("libitila2.so not built")
     lib, h = _scanner(False)
     lib = _monitor_lib(lib)
+    if adaptive:
+        _adaptive(lib, h, True, retune)      # before the open: the monitor bin's retune buffer
     dec = ct.CDLL(str(dec_path))
     if not hasattr(dec, "itila2_stream_step"):
         pytest.skip("libitila2.so has no itila2_stream_step")
@@ -105,6 +134,8 @@ def test_monitor_commits_each_word_once() -> None:
     assert all(w.kept for w in mon.words)
     delays = sorted(w.commit_utc - w.end_utc for w in mon.words)
     assert delays[len(delays) // 2] < 2.0
+    assert (mon._sqrt is not None) == adaptive
+    assert all(w.arm == ("narrow" if adaptive else "wide") for w in mon.words)   # adaptive: narrow alone
     mon.close()
     lib.itila_sc_free(h)
 

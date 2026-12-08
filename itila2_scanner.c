@@ -2100,7 +2100,7 @@ void itila_sc_free(ItilaSc *sc)
         if (sc->bins[i].active) bin_free_decoders(sc, &sc->bins[i]);
         free(sc->bins[i].tl.sv100); free(sc->bins[i].tl.sv200); free(sc->bins[i].rt);
     }
-    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon->tl.sv200); free(sc->mon); sc->mon = NULL; }
+    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon->tl.sv200); free(sc->mon->rt); free(sc->mon); sc->mon = NULL; }
     pthread_mutex_unlock(&sc->lock);
     pthread_mutex_destroy(&sc->lock);
     pthread_mutex_destroy(&sc->pool_lock);
@@ -2911,8 +2911,12 @@ static void monitor_seed(ItilaSc *sc, ScBin *m)
     if (n <= 0) return;
     memcpy(m->env100, best->env100 + keep - n, (size_t)n * sizeof(double));
     memcpy(m->env200, best->env200 + keep - n, (size_t)n * sizeof(double));
+    memcpy(m->blank, best->blank + keep - n, (size_t)n);
+    if (m->rt && best->rt) memcpy(m->rt, best->rt + 4 * (keep - n), (size_t)n * 4 * sizeof(float));
     m->env_n = n;
     m->env_tot = n;
+    m->ad_len = best->ad_len;      /* itila2_adaptive: the seed is the bin's boxcar, and so is what follows */
+    m->ad_sqrt = best->ad_sqrt;
 }
 
 int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
@@ -2923,9 +2927,10 @@ int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
     if (ok && !sc->mon) sc->mon = calloc(1, sizeof(ScBin));
     if (ok && sc->mon) {
         ScBin *b = sc->mon;
-        float *sv100 = b->tl.sv100, *sv200 = b->tl.sv200;
+        float *sv100 = b->tl.sv100, *sv200 = b->tl.sv200, *rt = b->rt;
         memset(b, 0, sizeof(ScBin));
         b->tl.sv100 = sv100; b->tl.sv200 = sv200;
+        b->rt = rt ? rt : (sc->retune ? malloc(SC_ENV_CAP * 4 * sizeof(float)) : NULL);   /* NULL: no retune */
         b->f_hz = f_hz;
         b->created_sample = sc->total_samples;
         b->active = 1;
@@ -2944,16 +2949,34 @@ void itila_sc_monitor_close(ItilaSc *sc)
 {
     if (!sc) return;
     pthread_mutex_lock(&sc->lock);
-    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon->tl.sv200); free(sc->mon); sc->mon = NULL; }
+    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon->tl.sv200); free(sc->mon->rt); free(sc->mon); sc->mon = NULL; }
     pthread_mutex_unlock(&sc->lock);
 }
 
+/* itila2_adaptive for the monitor, as itila_sc_adapt_bin: size its boxcar from its wide envelope and the
+ * narrow arm's speed (0: the root only).  Returns 1 when its narrow envelope is to be square-rooted, 0 when
+ * not, -1 for no monitor or adaptive off. */
+int itila_sc_monitor_adapt(ItilaSc *sc, const double *env_wide, int n, int wpm)
+{
+    if (!sc) return -1;
+    int r = -1;
+    pthread_mutex_lock(&sc->lock);
+    if (sc->mon && sc->adapt) { adapt_after(sc->mon, env_wide, n, wpm); r = sc->mon->ad_sqrt; }
+    pthread_mutex_unlock(&sc->lock);
+    return r;
+}
+
 /* The newest samples (up to max) of both paths; *end_sample = samples ever made, *afc_hz the
- * AFC offset.  -1 when no monitor is open (a scanner made since the open: a band change). */
+ * AFC offset.  -1 when no monitor is open (a scanner made since the open: a band change).
+ * itila2_retune: env100 rebuilt on these samples' own tone, as a drained window's, off the lock;
+ * AFC is not moved (each step re-reads the same seconds). */
 int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
                           long long *end_sample, double *afc_hz)
 {
-    int n = -1;
+    int n = -1, ad_len = 0;
+    float *rt = NULL;
+    unsigned char *bl = NULL;
+    double *e2 = NULL, f_hz = 0.0;
     if (!sc || max <= 0) return 0;
     pthread_mutex_lock(&sc->lock);
     ScBin *b = sc->mon;
@@ -2964,7 +2987,27 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
         if (env200) memcpy(env200, b->env200 + at, n * sizeof(double));
         if (end_sample) *end_sample = b->env_tot;
         if (afc_hz) *afc_hz = b->afc_hz;
+        if (env100 && sc->adapt && sc->retune && b->rt && n >= 200) {
+            rt = malloc((size_t)n * 4 * sizeof(float));
+            bl = malloc((size_t)n);
+            e2 = malloc((size_t)n * sizeof(double));
+            if (rt && bl && e2) {
+                memcpy(rt, b->rt + 4 * at, (size_t)n * 4 * sizeof(float));
+                memcpy(bl, b->blank + at, (size_t)n);
+                memcpy(e2, b->env200 + at, (size_t)n * sizeof(double));
+                ad_len = b->ad_len;
+                f_hz = b->f_hz;
+            } else {
+                free(rt); free(bl); free(e2);
+                rt = NULL; bl = NULL; e2 = NULL;
+            }
+        }
     }
     pthread_mutex_unlock(&sc->lock);
+    if (rt) {
+        double df;
+        retune_core(rt, bl, ad_len, e2, n, f_hz, env100, &df);   /* on failure env100 is left as read */
+    }
+    free(rt); free(bl); free(e2);
     return n;
 }

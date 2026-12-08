@@ -60,6 +60,9 @@ def _bind(sc_lib: ct.CDLL, dec_lib: ct.CDLL) -> bool:
     sc_lib.itila_sc_monitor_read.restype = ct.c_int
     sc_lib.itila_sc_monitor_read.argtypes = [ct.c_void_p, P, P, ct.c_int,
                                              ct.POINTER(ct.c_longlong), P]
+    if hasattr(sc_lib, 'itila_sc_monitor_adapt'):   # itila2_adaptive, cdub89/SparkGap#76
+        sc_lib.itila_sc_monitor_adapt.restype = ct.c_int
+        sc_lib.itila_sc_monitor_adapt.argtypes = [ct.c_void_p, P, ct.c_int, ct.c_int]
     dec_lib.itila_create.restype = ct.c_void_p
     dec_lib.itila_create.argtypes = [ct.c_int, ct.c_double]
     dec_lib.itila_free.restype = None
@@ -107,21 +110,30 @@ class _Arm:
 
     def __init__(self, dec_lib: ct.CDLL, lpf_hz: float, opts: int = 0) -> None:
         self._lib = dec_lib
-        self.h: int | None = dec_lib.itila_create(RATE_HZ, lpf_hz)
-        if self.h and opts and hasattr(dec_lib, 'itila2_set_opts'):
-            dec_lib.itila2_set_opts.argtypes = [ct.c_void_p, ct.c_int]
-            dec_lib.itila2_set_opts(self.h, opts)     # cdub89/SparkGap#76, as the windows' handles
+        self._lpf_hz, self._opts = lpf_hz, opts
+        self._heard: tuple[str, ...] = ()
+        self.h: int | None = None
         self.env = np.zeros(int(WINDOW_S * RATE_HZ))
         self._stable = ct.create_string_buffer(TEXT_LEN)
         self._live = ct.create_string_buffer(TEXT_LEN)
         self._last = ct.c_int(-1)
         self._ev = ct.c_double(0.0)
-        self.words(())
+        self.refit()
+
+    def refit(self) -> None:
+        """A fresh decoder: no fits carried over (the envelope's scale changed)."""
+        self.free()
+        self.h = self._lib.itila_create(RATE_HZ, self._lpf_hz)
+        if self.h and self._opts and hasattr(self._lib, 'itila2_set_opts'):
+            self._lib.itila2_set_opts.argtypes = [ct.c_void_p, ct.c_int]
+            self._lib.itila2_set_opts(self.h, self._opts)     # cdub89/SparkGap#76, as the windows' handles
+        self.words(self._heard)
 
     def words(self, heard: Iterable[str]) -> None:
         """Time each over on its own; the calls heard in this QSO and the prosigns earn a prior."""
+        self._heard = tuple(heard)
         if self.h:
-            text = "\n".join(sorted(set(heard) | set(QSO_PROSIGNS)))
+            text = "\n".join(sorted(set(self._heard) | set(QSO_PROSIGNS)))
             self._lib.itila2_set_monitor(self.h, 1, text.encode(), HEARD_BONUS)
 
     def step(self, n: int, commit_from: int, ev_thresh: float,
@@ -171,6 +183,8 @@ class Monitor:
         self._commit = 0            # samples since the monitor opened, up to the last cut
         self._next_step = 0.0
         self._passes = 0            # steps in a row the window passed the evidence test
+        self._sqrt: bool | None = None   # itila2_adaptive: the narrow envelope is square-rooted
+        self._wpm = 0               # the narrow arm's speed, for its boxcar
 
     def open(self, khz: float) -> bool:
         self.close()
@@ -181,6 +195,7 @@ class Monitor:
             self.close(scanner_gone=False, opened=True)
             return False
         self.khz, self.live, self._commit, self._next_step, self._passes = khz, "", 0, 0.0, 0
+        self._sqrt, self._wpm = None, 0
         end = ct.c_longlong(0)
         self.seeded_s = self._sc_lib.itila_sc_monitor_read(self._sc, None, None, 1 << 30,
                                                            ct.byref(end), None) / RATE_HZ
@@ -217,9 +232,11 @@ class Monitor:
             return []
         if n < RATE_HZ:
             return []
+        self._adapt(narrow, wide, n)
+        lead = narrow if self._sqrt is not None else wide   # itila2_adaptive: the narrow arm alone, as the windows
         start = end.value - n
         commit_from = max(0, self._commit - start)
-        w = wide.step(n, commit_from, self._ev)
+        w = lead.step(n, commit_from, self._ev)
         if w is None:
             self._passes, self.live = 0, ""
             self._commit = max(self._commit, end.value - int(HOLD_BACK_S * RATE_HZ))
@@ -227,10 +244,15 @@ class Monitor:
         self._passes += 1
         if self._passes < HOLD_STEPS:
             return []               # the commit waits: the first word comes once it holds
-        nr = narrow.step(n, commit_from, self._ev, force_cut=w.cut)   # the same stretch
-        best, other, arm = w, nr, ARMS[0][0]
-        if nr is not None and narrow_wins(w.text, w.cost, nr.text, nr.cost, self.known):
-            best, other, arm = nr, w, ARMS[1][0]
+        if lead is narrow:
+            nr, best, other, arm = w, w, None, ARMS[1][0]
+        else:
+            nr = narrow.step(n, commit_from, self._ev, force_cut=w.cut)   # the same stretch
+            best, other, arm = w, nr, ARMS[0][0]
+            if nr is not None and narrow_wins(w.text, w.cost, nr.text, nr.cost, self.known):
+                best, other, arm = nr, w, ARMS[1][0]
+        if nr is not None and nr.wpm:
+            self._wpm = round(nr.wpm)
         self._commit = start + w.cut
         self.live = best.live
         if not best.text:
@@ -239,6 +261,20 @@ class Monitor:
                     shown(best.text, best.ev), arm, other.text if other else "")
         self.words.append(word)
         return [word]
+
+    def _adapt(self, narrow: _Arm, wide: _Arm, n: int) -> None:
+        """itila2_adaptive, as the windows: the narrow arm's boxcar follows the signal, rooted when weak.
+        The wide envelope only sizes it: with itila2_adaptive the wide arm is not decoded."""
+        if not hasattr(self._sc_lib, 'itila_sc_monitor_adapt'):
+            return
+        sq = self._sc_lib.itila_sc_monitor_adapt(self._sc, wide.env.ctypes.data_as(P), n, self._wpm)
+        if sq < 0:
+            return
+        if self._sqrt is not None and self._sqrt != (sq == 1):
+            narrow.refit()          # the scale changed: a fresh fit, not a warm start
+        self._sqrt = sq == 1
+        if self._sqrt:
+            np.sqrt(np.maximum(narrow.env[:n], 0.0), out=narrow.env[:n])
 
 
 @dataclass
