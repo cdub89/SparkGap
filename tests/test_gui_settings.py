@@ -81,6 +81,23 @@ def test_the_gated_rule_takes_6_db_at_gate_9_unless_set() -> None:
     tracker = type("T", (), {"_matches_patt3ch": lambda self, c: "active"})()
     assert _make_spot_rule({"spot_rule_gates": True}, tracker).stronger_db == 6.0
     assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_strongest_db": 10}, tracker).stronger_db == 10.0
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).fuzzy_rival is True    # on by default
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_fuzzy_rival": False}, tracker).fuzzy_rival is False
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).apart_db == 6.0       # spot_rule_word_snr_db: on, 6 dB
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_word_snr_db": 8}, tracker).apart_db == 8.0
+    for off in (False, None, 0):
+        assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_word_snr_db": off}, tracker).apart_db is None
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).busted_copy is True     # on by default
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).freq_owner is True      # on by default
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_freq_owner": False}, tracker).freq_owner is False
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).clip_windows is True      # on by default
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).clip_known is True
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_clip_windows": False, "spot_rule_clip_known": False}, tracker).clip_known is False
+    assert _make_spot_rule({"spot_rule_gates": True}, tracker).signoff_min == 2       # spot_rule_qso_signoffs: on, 2
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_qso_signoffs": 3}, tracker).signoff_min == 3
+    for off in (False, None, 0):
+        assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_qso_signoffs": off}, tracker).signoff_min is None
+    assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_busted_copy": False}, tracker).busted_copy is False
     for off in (None, 0):
         assert _make_spot_rule({"spot_rule_gates": True, "spot_rule_strongest_db": off}, tracker).stronger_db is None
 

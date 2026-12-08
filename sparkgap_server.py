@@ -70,7 +70,9 @@ from feed_server import (
     valid_code,
 )
 from process_link import PROCESS_PATH, PROCESS_PROTOCOL
-from seat import RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, station_view
+import details
+from seat import CODE as SEAT_CODE
+from seat import RBN_ALL_SPOTS, RBN_MODES, RX_SETTINGS, Instance, Seat, SeatError, station_view
 
 log = logging.getLogger("sparkgap.server")
 # a station's state in the server log, in the words the status bar uses
@@ -99,6 +101,7 @@ FEED_STOP_S = 30.0
 FEED_RELINK_S = 12.0  # a running feeder links again within its RECONNECT_S after a server restart
 COMMANDS = ("start", "stop", "restart", "set", "add", "remove")
 RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads")  # not tied to one instance
+PAUSE_MAX_S = 900.0  # a Pause left on plays again: a stop gap for one transmission, not a stop
 BY_RE = re.compile(r"[^A-Za-z0-9 ._-]")  # what a client may call itself in the log
 
 
@@ -213,6 +216,7 @@ class Proc:
 class Server:
     def __init__(self, root: Path, cfg: dict[str, Any]) -> None:
         self.seat = Seat(root)
+        self.paused_at: float | None = None  # monotonic time of the Pause; None while playing
         self.log_ring = LogRing()
         logging.getLogger("sparkgap.server").addHandler(self.log_ring)
         logging.getLogger("sparkgap.server").setLevel(logging.INFO)  # what the console shows
@@ -239,6 +243,7 @@ class Server:
         self.listener: asyncio.Server | None = None
         self.local_listener: asyncio.Server | None = None  # loopback, for a network bind
         self.radio_logs: dict[str, tuple[float, list[str]]] = {}  # radio -> (read at, its newest lines)
+        self.details_busy = False  # a details report being gathered (cdub89/SparkGap#73)
         self.busy: dict[str, str] = {}  # instance -> operation in progress or queued
         self.procs: dict[tuple[str, str], Proc] = {}  # (role, name) -> its link to the hub
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -307,6 +312,9 @@ class Server:
                     self.state = {}  # nobody watching: no reads, nothing stale for the next one
             except Exception:
                 log.exception("Server: state")
+            if self.paused_at is not None and time.monotonic() - self.paused_at > PAUSE_MAX_S:
+                log.info("Server: paused %d min, new bins open again", PAUSE_MAX_S // 60)
+                self._pause(False)
             try:
                 await self._reap()
             except Exception:
@@ -332,7 +340,8 @@ class Server:
             p = self.procs.get(("feeder", r["name"]))
             r["feeder"] = p.status if p else None
         procs = [p.view() for p in list(self.procs.values())]
-        return {"type": "seat", "utc": time.time(), **snap, "processes": procs}
+        return {"type": "seat", "utc": time.time(), **snap, "processes": procs,
+                "paused": self.paused_at is not None}
 
     # ---- connections ----
 
@@ -499,6 +508,8 @@ class Server:
             old.writer.close()
         self.procs[(p.role, p.name)] = p
         log.info("Server: %s %s linked (pid %s)", p.role, p.name, p.pid)
+        if p.role == "skimmer":  # the server decides, also for a copy that missed a Play while unlinked
+            self._send_pause(p, self.paused_at is not None)
         try:
             while True:
                 fin, op, data = await read_frame(reader)
@@ -623,12 +634,22 @@ class Server:
             log.warning("Server: %s %s refused: %s", cmd, name, text)
             result(False, text)
 
+        if cmd == "details":  # read only (cdub89/SparkGap#73): the setup and health report, to who asked
+            self._details(c, rid, requester(msg.get("by"), c.peer), settings.get("color") is True)
+            return None
         if cmd == "radiolog":  # read only: a radio's link log for its pane, not queued or logged
             radio = settings.get("radio") if isinstance(settings, dict) else None
             if not isinstance(radio, str) or not radios.NAME_RE.match(radio):
                 return result(False, "unknown radio")
             self._radio_log(c, rid, radio)
             return None
+        if cmd == "pause":  # the operator is about to transmit: now, not queued
+            on = settings.get("on") if isinstance(settings, dict) else None
+            if not isinstance(on, bool):
+                return refuse("pause: on must be true or false")
+            text = self._pause(on)
+            log.info("Server: %s by %s", text, requester(msg.get("by"), c.peer))
+            return result(True, text)
         if cmd in RADIO_COMMANDS:
             name = cmd   # busy and queued like an instance, under its own name
         elif cmd not in COMMANDS or not isinstance(name, str) or not NAME_RE.match(name):
@@ -660,6 +681,40 @@ class Server:
 
         fut.add_done_callback(done)
         return None
+
+    def _details(self, c: Client, rid: Any, who: str, color: bool = False) -> None:
+        """The details report (cdub89/SparkGap#73) from this snapshot, built off the event loop: sent to
+        who asked, and written to the server log and logs/diagnostics_<UTC time>.txt. One at a time:
+        a second request while one is gathered is told so."""
+        def refused(text: str) -> None:
+            self._send_json(c, {"type": "server_result", "id": rid, "ok": False, "error": text})
+
+        if self.details_busy:
+            return refused("details are being gathered: ask again in a moment")
+        try:
+            snap = self._snapshot()
+        except Exception as e:  # the requester always gets an answer
+            log.warning("Server: details by %s failed: %s", who, e)
+            return refused("details could not be gathered: see the server log")
+        self.details_busy = True
+
+        def build() -> str:
+            configs = {i.name: self.seat.config(i) for i in self.seat.instances()}
+            m = details.machine(SEAT_CODE, configs.values(), Seat.build(SEAT_CODE), self.port, self.bind)
+            text = details.report(snap, configs, m, self.seat.logs)
+            path = details.write(text, self.seat.logs)
+            log.info("Server: diagnostics by %s:\n%s", who, text.rstrip())
+            log.info("Server: diagnostics by %s in %s", who, path.name)  # the footer shows the newest line
+            return details.report(snap, configs, m, self.seat.logs, color=True) if color else text
+
+        def done(f: asyncio.Future[str]) -> None:
+            self.details_busy = False
+            if err := f.exception():
+                log.warning("Server: details by %s failed: %s", who, err)
+                return refused("details could not be gathered: see the server log")
+            self._send_json(c, {"type": "server_result", "id": rid, "ok": True, "message": f.result()})
+
+        asyncio.get_running_loop().run_in_executor(None, build).add_done_callback(done)
 
     def _radio_log(self, c: Client, rid: Any, radio: str) -> None:
         """A radio's newest log lines, read off the event loop and shared by every pane asking."""
@@ -735,8 +790,29 @@ class Server:
             return self._with(down, self.seat.restart(name), self._feeder_up(name))
         if cmd == "set" and set(settings) == {"rbn_upload"}:
             return self._set_upload(name, settings["rbn_upload"])
+        if cmd == "set" and "telnet_port" in settings:  # its feeder reads the new port
+            said = self.seat.change(name, settings)
+            if self.seat.radio_file(self.seat.instance(name)) is None:  # read at start only: restarted
+                return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
+            return self._with(said, self._feeder_up(name))
         return self.seat.change(name, settings, live=self._live_band, live_rx=self._live_rx,
                                 live_record=self._live_record)
+
+    def _pause(self, on: bool) -> str:
+        """New bins paused (on) or resumed on every running receiver, at once (not queued behind a
+        start); receivers that link later are told.  A server restart plays."""
+        self.paused_at = time.monotonic() if on else None
+        names = []
+        for (role, n), p in list(self.procs.items()):
+            if role == "skimmer":
+                self._send_pause(p, on)
+                names.append(n)
+        return f"new bins {'paused' if on else 'resumed'} on {len(names)} receivers"
+
+    @staticmethod
+    def _send_pause(p: Proc, on: bool) -> None:
+        msg = {"type": "command", "id": secrets.token_hex(8), "cmd": "pause", "args": {"on": on}}
+        p.writer.write(encode_frame(OP_TEXT, json.dumps(msg).encode()))
 
     # ---- the RBN feeder, through its link to the hub ----
 
@@ -774,6 +850,10 @@ class Server:
             if not self._wait_link(fname, True, FEED_RELINK_S):
                 pid = self.seat.feeder_pid(fname)
                 return f"rbn feeder {fname} runs (pid {pid}) but has not linked"
+        if self.seat.aggregator_mode(i):      # a feeder started before the mode was set goes
+            return self._feeder_down(name, all_receivers=True)
+        if self.seat.node(i).get("rbn_mode") == "aggregator":  # the feeder refuses (cdub89/SparkGap#69)
+            return self._feeder_down(name, all_receivers=True) or "rbn feeder not started: rbn_mode is aggregator"
         if ("feeder", fname) in self.procs:
             return self._tell_receivers(i) or "rbn feeder already running"
         log_path = self.seat.spawn_feeder(i, self._feeds(i))
@@ -811,17 +891,37 @@ class Server:
         raise SeatError(f"{name}: rbn feeder still running (pid {p.pid})")
 
     def _set_upload(self, name: str, mode: Any) -> str:
-        """rbn_upload off, dry or live, for the radio's node (all its receivers) or the instance:
-        only the feeder follows it; the copies keep running."""
+        """rbn_upload (RBN_MODES), for the radio's node (all its receivers) or the instance: only the
+        feeder follows it and the copies keep running, except into or out of RBN_ALL_SPOTS, which a
+        copy takes at start: they stop before it is written and start after, and only then a feeder
+        may, so a copy never feeds one calls heard."""
         if mode not in RBN_MODES:
             raise SeatError(f"rbn_upload must be one of: {', '.join(RBN_MODES)}")
         i = self.seat.instance(name)
+        fname = self.seat.feeder_name(i)
+        if (("feeder", fname) not in self.procs and (pid := self.seat.feeder_pid(fname))
+                and not self._wait_link(fname, True, FEED_RELINK_S)):
+            raise SeatError(f"{name}: rbn feeder {fname} runs (pid {pid}) but has not linked: "
+                            "rbn upload not changed")
         down = self._feeder_down(name, all_receivers=True)
+        was = self.seat.upload_mode(i)
+        again = self._feeds(i) if was != mode and RBN_ALL_SPOTS in (was, mode) else []
+        for n in again:
+            self.seat.stop(n)
         self.seat.set_upload(i, None if mode == "off" else mode)
-        who = f"{self.seat.feeder_name(i)} (all its receivers)" if self.seat.radio_file(i) else name
+        who = f"{fname} (all its receivers)" if self.seat.radio_file(i) else name
+        started, failed = [], []
+        for n in again:
+            try:
+                started.append(self.seat.start(n))
+            except SeatError as e:
+                failed.append(str(e))
+        if failed:
+            raise SeatError(self._with(f"{who}: rbn upload {mode}", *started, *failed,
+                                       "no rbn feeder started"))
         feeds = self._feeds(i)
         up = self._feeder_up(feeds[0]) if feeds else ""
-        return self._with(f"{who}: rbn upload {mode}", down, up)
+        return self._with(f"{who}: rbn upload {mode}", down, *started, up)
 
     def _radios_running(self) -> set[str]:
         return {r for i in self.seat.instances()
@@ -838,7 +938,7 @@ class Server:
                     break
                 if not feeds.get(name):
                     log.info("Server: nothing feeds rbn feeder %s (its copies stopped by "
-                             "themselves): stopping it", name)
+                             "themselves, or its node is in aggregator mode): stopping it", name)
                     await self.command("feeder", name, "stop", wait_s=5.0)
         stations = [name for role, name in list(self.procs) if role == "station"]
         if stations and not self.busy:  # a start or stop under way may be bringing its copy up
@@ -851,10 +951,11 @@ class Server:
                     await self.command("station", name, "stop", wait_s=5.0)
 
     def _feeding(self) -> dict[str, list[str]]:
-        """Each feeder's running instances."""
+        """Each feeder's running instances; none for a node in aggregator mode, which no feeder uploads."""
         out: dict[str, list[str]] = {}
         for i in self.seat.instances():
-            if self._running(i.name):
+            if (self._running(i.name) and not self.seat.aggregator_mode(i)
+                    and self.seat.node(i).get("rbn_mode") != "aggregator"):  # cdub89/SparkGap#69
                 out.setdefault(self.seat.feeder_name(i), []).append(i.name)
         return out
 

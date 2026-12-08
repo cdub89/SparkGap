@@ -1,7 +1,7 @@
 """Gate spot rule (spot_rule2.py): one pass and one fail case per requirement."""
 
 from spot_rule import tokens
-from spot_rule2 import GateSpotRule, keyword_calls, said
+from spot_rule2 import GateSpotRule, fuller_copy, keyword_calls, rival_reads, said
 
 RARE = {"KX9QQ"}          # unflagged patt3ch pattern: 3 reads
 NONE = {"TT5T"}           # no pattern: 5 reads
@@ -433,6 +433,44 @@ def test_portable_form_and_base_call_are_one_spot() -> None:
     assert _feed(r, "CQ CQ DE VE2PID /W1 K", t=60.0, w=2) == []                 # gate 10: spotted
 
 
+def test_a_portable_call_read_whole_then_split_is_not_re_spotted_early() -> None:
+    # WX7V-1, 12-02: KE4TWI/B read whole at 02:10:30Z, then as KE4TWI /B; it spotted again 6 minutes later
+    r = _rule()
+    assert _feed(r, "CQ DE KE4TWI/B KE4TWI/B EM66", t=0.0, w=0, f=28204.9) == ["KE4TWI/B"]
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=330.0, w=1, f=28204.9) == []     # gate 10: spotted
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=360.0, w=2, f=28204.9) == []
+    assert _feed(r, "CQ DE KE4TWI /B EM66 KE4TWI /B", t=700.0, w=3, f=28204.9) == ["KE4TWI/B"]
+
+
+def test_a_base_call_spotted_then_read_with_its_portable_form_is_not_re_spotted_early() -> None:
+    # WX7V-1, 12-02: N1KON spotted at 16:00:16Z, then N1KON /B read in two windows: not N1KON/B 9 minutes later
+    r = _rule()
+    assert _feed(r, "CQ DE N1KON N1KON", t=0.0, w=0, f=28272.9) == ["N1KON"]
+    assert _feed(r, "CQ DE N1KON /B N1KON /B", t=480.0, w=1, f=28272.9) == []
+    assert _feed(r, "CQ DE N1KON /B N1KON /B", t=540.0, w=2, f=28272.9) == []          # gate 10: spotted as N1KON
+
+
+def test_two_portable_forms_in_as_many_windows_go_by_reads() -> None:
+    # the base call KW5CW with KW5CW/PAR and KW5CW/P each in both windows: the form read more often goes out
+    r = _rule()
+    _feed(r, "CQ CQ DE KW5CW KW5CW/P KW5CW/PAR KW5CW/PAR K", t=0.0, w=0)
+    assert _feed(r, "CQ CQ DE KW5CW KW5CW/P KW5CW/PAR K", t=30.0, w=1) == ["KW5CW/PAR"]
+
+
+def test_two_portable_forms_tied_go_by_the_first_read_in_every_run() -> None:
+    # a full tie went by set order, which PYTHONHASHSEED changes (KW5CW/P or KW5CW/PAR on 11-20)
+    import os, subprocess, sys
+    code = ("from tests.test_spot_rule2 import _rule, _feed\n"
+            "r = _rule()\n"
+            "_feed(r, 'CQ CQ DE KW5CW KW5CW/P KW5CW/PAR K', t=0.0, w=0)\n"
+            "print(_feed(r, 'CQ CQ DE KW5CW KW5CW/P KW5CW/PAR K', t=30.0, w=1))")
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    outs = {subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True,
+                           env={**os.environ, "PYTHONHASHSEED": str(seed)}, check=True).stdout.strip()
+            for seed in range(8)}
+    assert outs == {"['KW5CW/P']"}
+
+
 def test_a_report_after_a_stray_slash_is_no_portable_form() -> None:
     r = _rule()
     _feed(r, "CQ DE K1ABC / 5NN K1ABC", t=0.0, w=0)
@@ -512,3 +550,342 @@ def test_s_the_spot_carries_the_kept_copy_s_speed() -> None:
     tracker.process_intent(copy("CQ K1ABC K1ABC K", 20, 0.2))
     tracker.process_intent(copy("CQ K1ABC E K1AB", 38, 9.5))
     assert [(s["call"], s["wpm"]) for s in tracker.flush_pass()] == [("K1ABC", 20)]
+
+
+def test_a_station_working_cq80bh_is_no_cq() -> None:
+    # CQ80BH is a Portuguese call (CQ and a digit), not CQ run into 80BH
+    r = _rule()
+    assert _feed(r, "? TU CQ80BH N5TJ 5NN R", t=0.0, w=0) == []
+    assert _feed(r, "TU CQ80BH N5TJ 5NN", t=30.0, w=1) == []
+    assert _feed(r, "CQ CQ80BH CQ80BH K", t=60.0, w=2) == ["CQ80BH"]
+
+
+def test_rival_reads_counts_the_reads_one_character_off_a_rival() -> None:
+    from collections import Counter
+    n = Counter({"WS7I": 4, "KH6LC": 1, "KH6LW": 1, "MH6LC": 1, "CH6LC": 1, "AS7I": 1})
+    assert rival_reads(n, "WS7I", "KH6LC") == 4      # KH6LC and its three garbles
+    assert rival_reads(n, "KH6LC", "WS7I") == 5      # judging KH6LC: WS7I and AS7I, its garble
+    bust = Counter({"N2KAF": 1, "N2KMF": 3})
+    assert rival_reads(bust, "N2KMF", "N2KAF") == 1  # a bust never borrows the call it busts
+
+
+WS7I_OVER_KH6LC = ["CQ TEST KH6LC 5NN", "KH6LW 5NN 3 TU", "MH6LC TU", "WS7I WS7I", "KH6LG CH6LC 5NN",
+                   "WS7I 5NN 31 N T CQ TEST TH WS7I"]   # 21026.5, CQWW 2026-11-29 18:36Z, KH6LC read garbled
+
+
+def test_a_strong_caller_over_a_runner_read_garbled_is_no_cq_with_fuzzy_rival() -> None:
+    for fuzzy, spotted in ((False, ["WS7I"]), (True, [])):
+        r = _rule(fuzzy_rival=fuzzy)
+        out = [c for i, w in enumerate(WS7I_OVER_KH6LC) for c in _feed(r, w, t=30.0 * i, w=i)]
+        assert out == spotted
+    assert _why(r, "WS7I") == 4
+
+
+def test_fuzzy_rival_acts_only_where_test_is_sent() -> None:
+    # the same buffer with CQ for TEST, as on a normal day: gate 4 as without the option, WS7I spots
+    plain = [w.replace("CQ TEST", "CQ CQ") for w in WS7I_OVER_KH6LC]
+    r = _rule(fuzzy_rival=True)
+    assert [c for i, w in enumerate(plain) for c in _feed(r, w, t=30.0 * i, w=i)] == ["WS7I"]
+
+
+def test_fuzzy_rival_still_spots_a_runner_read_cleanly() -> None:
+    r = _rule(fuzzy_rival=True)
+    out = []
+    for i, w in enumerate(["CQ TEST K3LR K3LR", "N2WQ 5NN 5", "TU K3LR TEST", "N2WQ N2WQ", "CQ TEST K3LR"]):
+        out += _feed(r, w, t=30.0 * i, w=i)
+    assert out == ["K3LR"]
+
+
+def _feed_w(rule: GateSpotRule, text: str, word_snr, t: float = 0.0, f: float = 14025.0, w: int = 0) -> list[str]:
+    win = rule.window_id(round(f * 10), w, t)
+    rule.feed(win, f, text, t, None, word_snr=word_snr)
+    return [c for c, _ in rule.end_pass()]
+
+
+def test_level_gaps_pairs_each_call_with_the_cq_before_it() -> None:
+    from spot_rule2 import level_gaps
+    assert level_gaps("CQ TEST K1ABC K1ABC", [30, 29, 31, 12]) == {"K1ABC": [(1.0, 31), (17.0, 12)]}
+    assert level_gaps("CQ TEST UW1U", [15, 8, 20]) == {"UW1U": [(5.0, 20)]}      # the nearest: TEST read low
+    assert level_gaps("CQ SS DE N7KFL", [-1, 2, 5, 7]) == {"N7KFL": [(2.0, 7)]}  # fading in: DE beside the call
+    assert level_gaps("QRZ DE K1ABC", [30, 30, 10]) == {}                  # no CQ or TEST: nothing
+    assert level_gaps("CQ K1ABC", [30, None]) == {}
+    assert level_gaps("CQ K1ABC", [30]) == {}                 # a count that does not match: nothing
+    assert level_gaps("K1ABC CQ", [10, 30]) == {}             # the CQ must come before the call
+
+
+def test_7_a_caller_on_the_runners_cq_at_another_level_is_not_tied() -> None:
+    # CQWW 2026: the runner's CQ TEST at 30 dB, a caller zero-beat on him at 14 dB, read as one text
+    r = _rule()
+    assert _feed_w(r, "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == [] and _why(r, "K1ABC") == 7
+
+
+def test_7_a_runner_at_one_level_stays_tied() -> None:
+    r = _rule()
+    assert _feed_w(r, "CQ TEST K1ABC K1ABC", [30, 30, 27, 28]) == ["K1ABC"]
+
+
+def test_7_one_reading_at_one_level_keeps_the_tie() -> None:
+    r = _rule()
+    _feed_w(r, "CQ TEST K1ABC", [30, 30, 14], t=0.0, w=0)
+    assert _feed_w(r, "CQ TEST K1ABC", [20, 20, 19], t=30.0, w=1) == ["K1ABC"]
+
+
+def test_7_no_word_levels_or_off_ties_as_before() -> None:
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", None) == ["K1ABC"]
+    assert _feed_w(_rule(apart_db=None), "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == ["K1ABC"]
+
+
+def test_fuller_copy_is_a_corrected_or_longer_reading_never_a_shorter_one() -> None:
+    assert fuller_copy("NR4D", "NR4M") and fuller_copy("K3LH", "K3LR")      # one letter different
+    assert fuller_copy("YV4AB", "YV4ABR") and fuller_copy("K1V", "K1VUT")   # cut off a longer call
+    assert fuller_copy("N4M", "NR4M")                                        # a letter missing inside
+    assert not fuller_copy("VU2REC", "VU2RE")      # a call never loses to its own cut-off reads
+    assert not fuller_copy("VU2REC", "VU2RECE")    # nor to a noise letter added
+    assert not fuller_copy("K3LR", "W1AW")
+
+
+def test_a_busted_copy_read_in_one_bin_is_held_when_the_station_was_read_more() -> None:
+    # CQWW 2026-11-29 21:29Z, 7072: bins on 7072.1 and 7072.2, K1SX read 20 times, K1SK spotted from one bin
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"), (7072.2, "CQ K1SX TEST"),
+               (7072.1, "CQ TEST K1SK K1SK"), (7072.1, "CQ TEST K1SK")]
+    for busted, spotted in ((False, ["K1SX", "K1SK"]), (True, ["K1SX"])):
+        r = _rule(busted_copy=busted)
+        assert [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)] == spotted
+    assert _why(r, "K1SK") == 4
+
+
+def test_a_runner_is_not_held_by_his_own_cut_off_reads() -> None:
+    r = _rule(busted_copy=True)
+    out = [c for i, w in enumerate(["CQ TEST VU2RE VU2RE", "CQ TEST VU2RE", "CQ TEST VU2REC VU2REC",
+                                    "TEST VU2REC", "CQ TEST VU2REC"])
+           for c in _feed(r, w, t=30.0 * i, f=21048.2, w=i)]
+    assert "VU2REC" in out
+
+
+def test_reads_older_than_five_minutes_do_not_count() -> None:
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"), (7072.2, "CQ K1SX TEST")]
+    r = _rule(busted_copy=True)
+    for i, (f, w) in enumerate(windows):
+        _feed(r, w, t=30.0 * i, f=f, w=i)
+    later = [c for i, w in enumerate(["CQ TEST K1SK K1SK", "CQ TEST K1SK"])
+             for c in _feed(r, w, t=900.0 + 30.0 * i, f=7072.1, w=10 + i)]
+    assert later == ["K1SK"]
+
+
+def test_a_call_glued_to_its_cq_counts_as_read() -> None:
+    # cdub89 on #214: BW2DON read once, then CQDEW2DON in four windows; W2DON spots, never "a busted copy"
+    r = _rule(busted_copy=True)
+    out = _feed(r, "BW2DON", t=0.0, f=14068.2, w=0)
+    for i in range(1, 5):
+        out += _feed(r, "CQ CQ CQDEW2DON CQDEW2DON", t=30.0 * i, f=14068.0, w=i)
+    assert "W2DON" in out
+
+
+def test_a_fuller_copy_read_in_two_windows_holds_nothing() -> None:
+    windows = [(7072.2, "CQ TEST K1SX K1SX"), (7072.2, "TEST K1SX"),
+               (7072.1, "CQ TEST K1SK K1SK")]
+    r = _rule(busted_copy=True)
+    assert "K1SK" in [c for i, (f, w) in enumerate(windows) for c in _feed(r, w, t=30.0 * i, f=f, w=i)]
+
+
+def test_a_frequency_no_longer_fed_keeps_no_old_reads(monkeypatch) -> None:
+    import spot_rule2
+    monkeypatch.setattr(spot_rule2, "BUSTED_SWEEP", 5)
+    r = _rule(busted_copy=True)
+    _feed(r, "CQ TEST K1SX", t=0.0, f=7072.2, w=0)
+    for i in range(1, 6):
+        _feed(r, "CQ TEST N4ZZ", t=1000.0 + i, f=14020.0, w=i)
+    assert round(7072.2 * 10) not in r._heard
+
+
+def test_a_beacon_read_with_its_b_apart_is_not_held() -> None:
+    # cdub89 on #214: KI6MTV /B is a /B beacon (gate 12); a garble one letter off, read in more windows,
+    # holds nothing
+    ws = ["KI6MTJ KI6MTJ", "KI6MTJ", "KI6MTJ", "BIBLE? DE KI6MTV /B", "BIBLE? DE KI6MTV /B KI6MTV /B"]
+    r = _rule(busted_copy=True)
+    assert [c for i, w in enumerate(ws) for c in _feed(r, w, t=30.0 * i, f=28263.0, w=i)] == ["KI6MTV/B"]
+
+
+def _feed_many(r: GateSpotRule, texts, f: float, t0: float = 0.0, step: float = 30.0, w0: int = 0,
+               bin_id: int | None = None) -> list[str]:
+    """Windows of one bin (default: the frequency's); a second station on the frequency has a bin of its own."""
+    out = []
+    for i, x in enumerate(texts):
+        t = t0 + step * i
+        win = r.window_id(round(f * 10) if bin_id is None else bin_id, w0 + i, t)
+        r.feed(win, f, x, t, None)
+        out += [c for c, _ in r.end_pass()]
+    return out
+
+
+IB9T_RUN = ["CQ IB9T IB9T TEST", "RU3DX 5NN 15 TU IB9T TEST", "CQ IB9T IB9T TEST", "K1ZZ 5NN 15 TU IB9T TEST",
+            "CQ IB9T IB9T TEST"]
+
+
+def test_13_a_caller_on_a_runners_frequency_is_held() -> None:
+    # CQWW 11-28 7032.5: AA9D read beside IB9T's CQ TEST while IB9T runs the frequency
+    r = _rule()
+    _feed_many(r, IB9T_RUN, f=7032.5)
+    out = _feed_many(r, ["CQ IB9T TEST AA9D AA9D", "TEST AA9D AA9D"], f=7032.5, t0=150.0, w0=10, bin_id=1)
+    assert "AA9D" not in out and _why(r, "AA9D") == 13
+
+
+def test_13_the_runner_himself_is_spotted() -> None:
+    r = _rule()
+    assert "IB9T" in _feed_many(r, IB9T_RUN, f=7032.5)
+
+
+def test_13_a_new_runner_gets_the_frequency_once_the_old_one_has_gone_quiet() -> None:
+    # CQWW 11-28 21060.2: OM8A ran until 15:27:42, DL7AU CQ'd there at 15:30
+    run = ["CQ OM8A TEST", "K1AJ 5NN 5 TU OM8A TEST"] * 4        # 16 signs over 140 s
+    for quiet, held in ((60.0, True), (110.0, False)):
+        r = _rule()
+        _feed_many(r, run, f=21060.2, step=20.0)
+        out = _feed_many(r, ["CQ TEST DL7AU DL7AU"], f=21060.2, t0=140.0 + quiet, w0=10, bin_id=1)
+        assert ("DL7AU" not in out) == held, quiet          # held while OM8A is active, spotted once he is quiet
+
+
+def test_13_a_copy_of_the_call_signing_there_is_held() -> None:
+    # CQWW 11-28 28041.5: "TU EC4C C4C": C4C is EC4C cut off
+    run = ["CQ EC4C EC4C TEST", "K1ZZ 5NN 14 TU EC4C TEST", "CQ EC4C TEST", "W1AW 5NN 14 TU EC4C TEST",
+           "CQ EC4C TEST"]
+    r = _rule()
+    _feed_many(r, run, f=28041.5)
+    out = _feed_many(r, ["CQ TEST C4C C4C", "TEST C4C C4C"], f=28041.5, t0=150.0, w0=10, bin_id=1)
+    assert "C4C" not in out and _why(r, "C4C") == 13
+
+
+def test_13_a_call_is_never_a_copy_of_its_own_cut_off_form() -> None:
+    # CQWW 11-29: RA0LQ, read cut off as RA0L, is not a copy of RA0L
+    from spot_rule2 import near_copy
+    assert near_copy("RA0L", "RA0LQ")
+    run = ["CQ TEST RA0L RA0L", "K1ZZ 5NN 18 TU RA0L TEST", "CQ TEST RA0L", "CQ TEST RA0LQ RA0LQ",
+           "CQ TEST RA0LQ RA0LQ", "TU RA0LQ TEST"]
+    r = _rule()
+    assert "RA0LQ" in _feed_many(r, run, f=7010.0)
+
+
+def test_13_off_spots_as_before() -> None:
+    r = _rule(freq_owner=False)
+    _feed_many(r, IB9T_RUN, f=7032.5)
+    assert "AA9D" in _feed_many(r, ["CQ IB9T TEST AA9D AA9D", "TEST AA9D AA9D"], f=7032.5, t0=150.0, w0=10, bin_id=1)
+
+
+def test_13_a_stations_portable_form_is_no_other_station() -> None:
+    # 11-24 7013.1: S57C signing as TK/S57C; S57C read alone is the same station, not a copy of another
+    run = ["CQ TK/S57C TEST", "K1ZZ 5NN TU TK/S57C TEST", "CQ TK/S57C TEST", "W1AW 5NN TU TK/S57C TEST"]
+    r = _rule()
+    _feed_many(r, run, f=7013.1)
+    _feed_many(r, ["CQ TEST S57C S57C", "CQ TEST S57C S57C"], f=7013.1, t0=120.0, w0=10, bin_id=1)
+    assert not [x for x in r.trace if x[2] == "S57C" and x[3] == 13]
+
+
+def test_signoffs_counts_qsos_signed_after_a_report() -> None:
+    from spot_rule2 import signoffs
+    lv = [20] * 10
+    assert signoffs("K1AB 5NN 14 TU VO2AC W1XY 5NN 05 TU VO2AC", lv, apart_db=6.0) == {"VO2AC": 2}
+    assert signoffs("TU VO2AC TU VO2AC", lv[:4], apart_db=6.0) == {}          # no report before TU: no QSO signed
+    assert signoffs("K1AB 5NN 14 TU VO2AC W1XY 5NN 05 TU VO2AC") == {}         # no word levels: none counted
+    assert signoffs("5NN 14 TU W1XY", [20, 20, 20, 6], apart_db=6.0) == {}   # the next caller, at his own level
+    assert signoffs("5NN 14 TU VO2AC", [20, 20, 20, 19], apart_db=6.0) == {"VO2AC": 1}
+
+
+def test_7_a_runner_signing_two_qsos_is_tied_without_cq_or_test() -> None:
+    # CQWW 2026, 21031.5: VO2AC signs QSO after QSO in a pileup and is never read with CQ or TEST
+    texts = ["K1AB 5NN 2 TU VO2AC", "W1XY 5NN 5 TU VO2AC", "N2AA 5NN 5 TU VO2AC"]
+    lv = [18, 25, 24, 24, 23]
+    r = _rule()
+    out = [c for i, t in enumerate(texts) for c in _feed_w(r, t, lv, t=30.0 * i, f=21031.5, w=i)]
+    assert "VO2AC" in out
+    for r in (_rule(signoff_min=None), _rule()):        # off, or no word levels (cw_decoder: itila)
+        out = [c for i, t in enumerate(texts) for c in _feed(r, t, t=30.0 * i, f=21031.5, w=i)]
+        assert "VO2AC" not in out and _why(r, "VO2AC") == 5
+
+
+def test_7_one_signoff_is_not_enough() -> None:
+    r = _rule()
+    assert "VO2AC" not in _feed(r, "K1AB 5NN 2 TU VO2AC", f=21031.5)
+
+
+def test_7_a_weak_runner_read_wide_keeps_his_tie() -> None:
+    # cdub89 on #215: K1AJ at about 8 dB, his CQ read 11 dB and his call after it 2 dB in one window
+    from spot_rule2 import weak_allowance
+    assert weak_allowance(2) == 5.0 and weak_allowance(14) == 0.0 and weak_allowance(-4) == 5.0     # capped
+    assert _feed_w(_rule(), "CQ CWT K1AJ K1AJ", [11, 11, 2, 3]) == ["K1AJ"]
+
+
+def test_7_a_strong_caller_is_still_untied() -> None:
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 14, 15]) == []      # 16 dB apart, no allowance
+
+
+def test_7_a_weak_caller_beside_a_much_stronger_runner_is_still_untied() -> None:
+    # cdub89 on #217: with no cap a call read at -4 dB got 8 dB extra, and kept a tie 14 dB from the CQ
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [10, 10, -4, -3]) == []
+    assert _feed_w(_rule(), "CQ TEST K1ABC K1ABC", [30, 30, 4, 4]) == []
+
+
+def _w8r(r: GateSpotRule) -> list[str]:
+    # 12-03 7064.0: a window whose other copy reads W8RNB whole and whose kept copy cuts it off (the whole
+    # reads 5 minutes before have left the buffer)
+    r.feed(r.window_id(70640, 1, 30.0), 7064.0, "CQ POTA DE W8RNB K", 30.0, None)
+    r.feed(r.window_id(70640, 1, 30.0), 7064.0, "CQ POTA DE W8R W8R W8R K CQ POTA DE W8R W8R K", 30.0, None)
+    return [c for c, _ in r.end_pass()]
+
+
+def test_clip_windows_holds_a_call_read_cut_off_only_where_read_whole() -> None:
+    off, on = _rule(clip_windows=False), _rule()
+    assert "W8R" in _w8r(off)
+    _w8r(on)
+    assert _why(on, "W8R") == 4
+
+
+def test_clip_known_joins_a_split_call_to_the_known_call() -> None:
+    # 12-03 14053.0: "CQ POTA DE N2V GA" in every window, N2VGA never read whole; other skimmers spotted N2VGA
+    listed = {"N2VGA"}.__contains__
+    text = "CQ POTA DE N2V GA CQ POTA DE N2V GA CQ POTA DE N2V GA"
+    off, on = _rule(listed=listed, clip_known=False), _rule(listed=listed)
+    _feed(off, text, f=14053.0)
+    _feed(on, text, f=14053.0)
+    assert [rq for _, _, c, rq, _ in off.trace if c == "N2V"][-1] != 4
+    assert _why(on, "N2V") == 4
+    # a call that is known is never joined to a longer one (K1AB GA where K1AB is known)
+    both = _rule(listed={"K1AB", "K1ABGA"}.__contains__)
+    _feed(both, "CQ DE K1AB GA CQ DE K1AB GA CQ DE K1AB GA", f=14053.0)
+    assert [rq for _, _, c, rq, _ in both.trace if c == "K1AB"][-1] != 4
+
+
+def test_clip_busts_holds_a_call_cut_off_from_one_rbn_knows_better() -> None:
+    # 12-03 14008.4: EA1E spotted; EA1EYL (62 skimmers) decoded there minutes before
+    strength = {"EA1EYL": 62, "EA1E": 3}.get
+    def run(r: GateSpotRule) -> list[str]:
+        _feed(r, "CQ CQ DE EA1EYL EA1EYL PSE K", t=0.0, f=14008.4, w=0)
+        # a bin of its own, whose buffer never held EA1EYL (the station's later windows)
+        return _feed_many(r, ["CQ CQ DE EA1E EA1E EA1E K"], f=14008.4, t0=400.0, w0=1, bin_id=1)
+    assert "EA1E" in run(_rule(clip_windows=False))
+    r = _rule(clip_windows=False, clip_strength=lambda c: strength(c) or 0)
+    assert "EA1E" not in run(r) and _why(r, "EA1E") == 4
+    # a call MASTER.SCP vouches for is a station of its own (SP3H beside SP3HRN)
+    r = _rule(clip_windows=False, clip_strength=lambda c: strength(c) or 0, clip_keep={"EA1E"}.__contains__)
+    assert "EA1E" in run(r)
+
+
+def test_clip_known_never_joins_a_runners_call_after_cq_or_the_next_words_start() -> None:
+    # cdub89 on #224, WX7V-1 CQWW 21083.1: "CQ C4W W" (the W cut at the window's edge), C4WW known, C4W
+    # (61 skimmers) held 7 min; "C4W W UY2U", "TU C4W WL F4W": the letters start the next word
+    listed = {"C4WW", "C4WWL"}.__contains__
+    for text in ("CQ C4W W CQ C4W W CQ C4W W TEST", "CQ TEST C4W W W6YA CQ TEST C4W W W6YA C4W"):
+        r = _rule(listed=listed, clip_windows=False)
+        _feed(r, text, f=21083.1)
+        assert [rq for _, _, c, rq, _ in r.trace if c == "C4W"][-1] != 4, text
+
+
+def test_13_holds_are_logged_at_info(caplog) -> None:
+    # gate 13 is new: each hold is logged at INFO, so what it holds live can be watched
+    import spot_rule2
+    run = ["CQ EC4C EC4C TEST", "K1ZZ 5NN 14 TU EC4C TEST", "CQ EC4C TEST", "W1AW 5NN 14 TU EC4C TEST",
+           "CQ EC4C TEST"]
+    r = _rule()
+    _feed_many(r, run, f=28041.5)
+    with caplog.at_level("INFO", logger=spot_rule2.log.name):
+        _feed_many(r, ["CQ TEST C4C C4C", "TEST C4C C4C"], f=28041.5, t0=150.0, w0=10, bin_id=1)
+    assert any("C4C" in m and "gate 13" in m for m in (x.getMessage() for x in caplog.records if x.levelname == "INFO"))

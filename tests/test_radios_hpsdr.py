@@ -11,6 +11,14 @@ import pytest
 
 import radios
 
+
+@pytest.fixture(autouse=True)
+def _auth_lib(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A machine with the RBN auth library: a new node is direct unless a test says otherwise."""
+    lib = tmp_path_factory.mktemp("run") / "librbn2_auth.so"
+    lib.write_bytes(b"")
+    monkeypatch.setattr(radios, "_auth_lib", lambda: lib)
+
 # what our Web-888 answered on 2026-11-06 (hpsdr_receiver.discover's fields)
 WEB888 = {"ip": "192.0.2.120", "port": 1024, "mac": "64:69:73:74:72:6f", "status": 2,
           "board_id": 6, "gateware": 73, "receivers": 6}
@@ -100,7 +108,7 @@ def test_discover_asks_only_the_type_given(tmp_path: Path, monkeypatch: pytest.M
     fakes = {"flex": Fake("flex", []), "hpsdr": Fake("hpsdr", [web])}
     monkeypatch.setattr(radios, "BACKENDS", fakes)
     line = radios.discover(tmp_path, 1.0, None, "hpsdr")
-    assert line == "Web888: Web-888 at 192.0.2.120, new (in use by another client)"
+    assert line == "Web888: Web-888 at 192.0.2.120, new, rbn mode aggregator (in use by another client)"
     assert asked == ["hpsdr None"]
     assert json.loads((tmp_path / "Web888.radio.json").read_text())["type"] == "hpsdr"
     radios.discover(tmp_path, 1.0, "192.0.2.150")  # no type: a FlexRadio, as before

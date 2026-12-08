@@ -113,7 +113,7 @@ def _gui_settings(cfg, sample_rate):
         'spot_rule_owner_cell': repeat and bool(cfg.get('spot_rule_owner_cell', False)),
         'spot_rule_owned_two_windows': repeat and bool(cfg.get('spot_rule_owned_two_windows', False)),
         'spot_rule_clean_cq': repeat and bool(validation) and bool(cfg.get('spot_rule_clean_cq', False)),
-        'spot_rule_clip_busts': repeat and calls in ('rbn', 'rbn+skcc') and bool(cfg.get('spot_rule_clip_busts', False)),
+        'spot_rule_clip_busts': calls in ('rbn', 'rbn+skcc') and cfg.get('spot_rule_clip_busts') is not False,   # both rules
         'spot_rule_lead_dits': repeat and bool(cfg.get('spot_rule_lead_dits', False)),
         'itila_window_sec': float(cfg.get('itila_window_sec', 60.0)),
         'itila_max_bins': int(cfg.get('itila_max_bins', 200)),
@@ -176,6 +176,12 @@ def _start_link(skimmer, receivers):
         if cmd == 'note':    # who asked the server for what is about to happen to this copy
             log.info("Server: %s", str(args.get('text', ''))[:200])
             return True, "noted"
+        if cmd == 'pause':   # SparkGap Web's Pause and Play: no new bins while the operator transmits
+            on = args.get('on')
+            if not isinstance(on, bool):
+                return False, "pause: on must be true or false"
+            skimmer._pause_ask = on   # the state run() keeps the scanners at: they are freed and made there
+            return True, "paused" if on else "playing"
         if cmd != 'stop':
             return False, f"unknown command {cmd}"
         log.info("Stop asked by the server: shutting down...")
@@ -860,7 +866,38 @@ def _wspr_decoder(cfg):
         os.makedirs(work, exist_ok=True)
         atexit.register(shutil.rmtree, work, True)     # wsprd's and jt9's files go with the process
     jt9 = (cfg.get('jt9_path') or 'jt9', _fst4w_depth(cfg)) if fst4w else None
-    return ((cfg.get('wsprd_path') or 'wsprd') if wspr else None, bool(cfg.get('wspr_deep', False)), work, jt9)
+    return ((cfg.get('wsprd_path') or 'wsprd') if wspr else None, bool(cfg.get('wspr_deep', False)), work, jt9,
+            _fst4w_long_dials(cfg) if fst4w else frozenset())
+
+
+FST4W_LONG_S = (300, 900, 1800)   # FST4W's long T/R periods, each on the UTC multiples of its length
+
+
+def _fst4w_long_dials(cfg):
+    """enable_fst4w: the WSPR dials (kHz) whose FST4W is also decoded at 300, 900 and 1800 s, where those periods
+    are used (160m and below). fst4w_long_dials_khz sets the list; [] none. Each keeps 30 min of audio (~86 MB)."""
+    v = cfg.get('fst4w_long_dials_khz')
+    if v is None:
+        return frozenset(d for d in WSPR_DIALS_KHZ if d < 2000)
+    try:
+        return frozenset(float(d) for d in v)
+    except (TypeError, ValueError):
+        log.warning("fst4w_long_dials_khz %r is not a list of kHz: no long FST4W periods", v)
+        return frozenset()
+
+
+def _telnet_all_spots(cfg):
+    """rbn_upload 'aggregator-cq-only-off': an Aggregator uploads the node, no feeder runs, and the telnet feed also
+    carries calls heard, tagged DE. Never with off, dry or live: the feeder's feed is CQ spots only."""
+    return cfg.get('rbn_upload') == 'aggregator-cq-only-off'
+
+
+def _telnet_cq_only(cfg, local=False):
+    """Whether SETT says CQ, as CW Skimmer's with "Don't send spots not marked CQ" checked: the feed carries the
+    Gated Rule's spots alone (no calls heard, FT8 or RTTY; local: telnet_local_port, no local_spot_rule)."""
+    return bool(cfg.get('spot_rule_gates') and not _telnet_all_spots(cfg)
+                and not cfg.get('enable_ft8', True) and not cfg.get('enable_rtty', True)
+                and not (local and 'local_spot_rule' in cfg))
 
 
 def _minute_modes(cfg):
@@ -883,6 +920,64 @@ def _wspr_keep(skimmer, bn, dial_khz, t0, x):
     if prev is None or prev[0] != minute - 1 or prev[1] != dial_khz:
         return None
     return prev[0], dial_khz, np.concatenate([prev[2], x])
+
+
+def _usb_audio(x):
+    """12 kHz complex at the dial as USB audio: the negative frequencies dropped, the real part (float32)."""
+    spec = np.fft.fft(np.asarray(x, dtype=np.complex128))
+    spec[len(spec) // 2:] = 0
+    return (np.fft.ifft(spec).real * 2).astype(np.float32)
+
+
+def _fst4w_long_keep(skimmer, bn, dial_khz, t0, x, periods=FST4W_LONG_S):
+    """One band's minute for the long FST4W periods: each minute's audio is kept for the longest period; a minute
+    that ends a period (on the UTC multiples of its length) returns (band, first minute, dial, audio, period s)
+    for each period whose minutes are all here at one dial."""
+    minute = round(t0 / 60.0)
+    hist = skimmer.__dict__.setdefault('_fst4w_hist', {}).setdefault(bn, {})
+    hist[minute] = (dial_khz, _usb_audio(_wspr_minute(x, t0 - minute * 60.0)))
+    for m in [m for m in hist if m <= minute - max(periods) // 60]:
+        del hist[m]
+    out = []
+    for p in periods:
+        n = p // 60
+        if (minute + 1) % n:
+            continue
+        mins = range(minute - n + 1, minute + 1)
+        if all(m in hist and hist[m][0] == dial_khz for m in mins):
+            out.append((bn, mins[0], dial_khz, np.concatenate([hist[m][1] for m in mins]), p))
+    return out
+
+
+def _fst4w_long_decode(items, skimmer, wspr):
+    """Each (band, first minute, dial, audio, period) as FST4W at that period with jt9 -W, off the minute's thread."""
+    import wave
+    work, fst4w = wspr[2], wspr[3]
+    total = 0
+    try:
+        for bn, minute, dial_khz, audio, period in items:
+            d = os.path.join(work, 'long_' + re.sub(r'[^A-Za-z0-9]', '_', str(bn)))
+            os.makedirs(d, exist_ok=True)
+            peak = float(np.max(np.abs(audio))) if len(audio) else 0.0
+            a = audio / peak * 0.9 if peak > 0 else audio
+            t = time.gmtime(minute * 60)
+            fn = os.path.join(d, time.strftime('%y%m%d_%H%M.wav', t))
+            with wave.open(fn, 'wb') as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(12000)
+                wf.writeframes((a * 32767).astype(np.int16).tobytes())
+            try:
+                total += _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w, period)
+            finally:
+                for f in (fn, os.path.join(d, 'decoded.txt')):
+                    with contextlib.suppress(OSError):
+                        os.remove(f)
+        log.info("FST4W long periods done: %d spots (%s)", total,
+                 ", ".join(f"{bn} {p} s" for bn, _, _, _, p in items))
+    finally:
+        skimmer._fst4w_long_running = False
+    return total
 
 
 def _wspr_minute(x, late_s, fs=12000):
@@ -908,9 +1003,7 @@ def _wspr_decode(items, skimmer, wspr):
         for bn, minute, dial_khz, x in items:
             d = os.path.join(work, re.sub(r'[^A-Za-z0-9]', '_', str(bn)))
             os.makedirs(d, exist_ok=True)
-            spec = np.fft.fft(x.astype(np.complex128))     # USB: drop the negative frequencies, take the real part
-            spec[len(spec) // 2:] = 0
-            audio = np.fft.ifft(spec).real * 2
+            audio = _usb_audio(x)
             peak = np.max(np.abs(audio))
             if peak > 0:
                 audio = audio / peak * 0.9
@@ -990,12 +1083,13 @@ def _jt9_args(jt9, mode):
     return (['-8', '-p', '15'] if mode == 'FT8' else ['-5', '-p', '7']) + ['-d', str(depth), '-a', work, '-t', work]
 
 
-def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w):
-    """enable_fst4w: one band's 2-minute WAV decoded as FST4W-120 with jt9 -W (1400-1600 Hz, the WSPR sub-band, as
-    WSJT-X); each decode logged and published on skimmer/wspr/raw with mode "FST4W". Returns the decodes."""
+def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w, period=120):
+    """enable_fst4w: one band's WAV decoded as FST4W at its T/R period (120 s, or 300, 900, 1800 for the long
+    periods) with jt9 -W (1400-1600 Hz, the WSPR sub-band, as WSJT-X); each decode logged and published on
+    skimmer/wspr/raw with mode "FST4W" and tr_s the period. Returns the decodes."""
     prog, depth = fst4w
     try:
-        out = subprocess.run([prog, '-W', '-p', '120', '-f', '1500', '-F', '100', '-d', str(depth), '-a', d,
+        out = subprocess.run([prog, '-W', '-p', str(period), '-f', '1500', '-F', '100', '-d', str(depth), '-a', d,
                               '-t', d, fn], capture_output=True, text=True, timeout=110, cwd=d, check=False).stdout
     except (OSError, subprocess.SubprocessError) as e:
         log.warning("FST4W %s: jt9 failed: %s", bn, e)
@@ -1006,14 +1100,14 @@ def _fst4w_decode(bn, fn, d, t, minute, dial_khz, fst4w):
         if not m:
             continue
         n += 1
-        log.info("FST4W %s: %s", bn, line.strip())
+        log.info("FST4W%s %s: %s", "" if period == 120 else "-%d" % period, bn, line.strip())
         pub = _get_mqtt_publisher()
         if pub is not None:
             try:
                 pub.publish('skimmer/wspr/raw', json.dumps({
                     'date': time.strftime('%y%m%d', t), 'time': m[1], 'snr': int(m[2]), 'dt': float(m[3]),
                     'freq_hz': round(dial_khz * 1000) + int(m[4]), 'drift': 0, 'msg': m[5],
-                    'dial_hz': round(dial_khz * 1000), 'ts': minute * 60, 'mode': 'FST4W', 'tr_s': 120,
+                    'dial_hz': round(dial_khz * 1000), 'ts': minute * 60, 'mode': 'FST4W', 'tr_s': period,
                 }), qos=0)
             except (OSError, ValueError) as e:
                 log.debug("FST4W MQTT publish failed: %s", e)
@@ -1044,6 +1138,7 @@ def _ft8_cycle(jobs, skimmer):
 
     wspr = _wspr_decoder(skimmer.cfg)     # enable_wspr / enable_fst4w: (wsprd, deep, work dir, jt9), else None
     wspr_items = []
+    fst4w_long_items = []
     import subprocess, wave
     from scipy.signal import resample_poly
     from numpy.fft import fft, ifft
@@ -1218,10 +1313,13 @@ def _ft8_cycle(jobs, skimmer):
                              rf_khz, ft8_call, snr, mode, msg)
         wspr_khz = wspr_dial_khz(ck) if wspr else None
         if wspr_khz:                      # this minute's WSPR slice, from the same FFT when there is one
-            got = _wspr_keep(skimmer, bn, wspr_khz, t0,
-                             band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, z=z))
+            x12 = band_slice_12k(fi[:n], fq[:n], (wspr_khz - ck) * 1000, z=z)
+            got = _wspr_keep(skimmer, bn, wspr_khz, t0, x12)
             if got:
                 wspr_items.append((bn,) + got)
+            if len(wspr) > 4 and wspr_khz in wspr[4]:      # enable_fst4w's long periods on this band (160m)
+                fst4w_long_items += _fst4w_long_keep(skimmer, bn, wspr_khz, t0, x12)
+            del x12
         # this band's RTTY now, from the same FFT, so the minute is
         # transformed once and its FFT freed before the next band
         if rtty_lib is not None and z is not None:
@@ -1237,6 +1335,14 @@ def _ft8_cycle(jobs, skimmer):
                  '' if med is None else ', median DT %+.2f s' % med)
         if warn:
             log.warning(warn)
+    if fst4w_long_items:                  # a completed long FST4W period: jt9 off the minute's thread
+        if getattr(skimmer, 'wspr_sync', False):
+            _fst4w_long_decode(fst4w_long_items, skimmer, wspr)
+        elif getattr(skimmer, '_fst4w_long_running', False):
+            log.info("FST4W: the last long period's decode is still running, this one skipped")
+        else:
+            skimmer._fst4w_long_running = True
+            threading.Thread(target=_fst4w_long_decode, args=(fst4w_long_items, skimmer, wspr), daemon=True).start()
     if wspr_items:                        # a completed WSPR cycle: wsprd off the minute's thread
         if getattr(skimmer, 'wspr_sync', False):
             _wspr_decode(wspr_items, skimmer, wspr)
@@ -2598,11 +2704,12 @@ def _scp_lookup(config):
     return scp.__contains__
 
 
-def _set_known_calls(config):
+def _set_known_calls(config, rbn_calls=None):
     """Config itila_known_calls and itila_known_bonus (log units, 0 = off): itila2 favours calls heard
     on the air lately over callsign-shaped pieces of them. itila_known_calls is a file (one call per
     line), or 'rbn': the calls RBN heard lately, the list spot_validation_calls 'rbn' reads
-    (rbn_known_dir, rbn_known_days)."""
+    (rbn_known_dir, rbn_known_days). rbn_calls: that 'rbn' list already built (the list refresh builds it
+    on its worker thread, so the run loop never fetches an archive day)."""
     bonus = float(config.get('itila_known_bonus', 0) or 0)
     path = config.get('itila_known_calls')
     if bonus <= 0 or not path:
@@ -2616,7 +2723,8 @@ def _set_known_calls(config):
     lib.itila_set_known_calls.argtypes = [_ct.c_char_p, _ct.c_int, _ct.c_double]
     try:
         if path == 'rbn':
-            calls = _rbn_known(config, _scp_lookup(config) if config.get('rbn_known_drop_busts') else None)
+            calls = (rbn_calls if rbn_calls is not None else
+                     _rbn_known(config, _scp_lookup(config) if config.get('rbn_known_drop_busts') else None))
         else:
             with open(path) as f:
                 calls = [l for l in f if not l.startswith('#')]
@@ -2660,6 +2768,42 @@ def _select_parallel_decode(on):
     if _parallel_decode:
         log.info("ITILA C decode: bins in parallel on the decode threads (itila2_parallel_decode)")
     return _parallel_decode
+
+
+def _signoff_min(config):
+    """spot_rule_qso_signoffs: gate 7's QSO sign-offs that tie a call, SIGNOFF_MIN unless set; false, null or 0 off.
+    Sign-offs count only with word levels, so spot_rule_word_snr_db false or 0 turns them off too."""
+    from spot_rule2 import SIGNOFF_MIN
+    v = config.get('spot_rule_qso_signoffs', SIGNOFF_MIN)
+    return int(v) if v else None
+
+
+def _word_snr_db(config):
+    """spot_rule_word_snr_db: gate 7's level margin in dB, APART_DB unless set; false, null or 0 turn it off."""
+    from spot_rule2 import APART_DB
+    v = config.get('spot_rule_word_snr_db', APART_DB)
+    return float(v) if v else None
+
+
+# ScDecodeResult (itila_scanner.c, itila2_scanner.c, RESULT_SIZE in hpsdr_fast.c): f_hz 0, snr 8, wpm 16,
+# snr500 20, text 24..279, cost 280, n_words 288, word_snr 289..303 (one signed dB a word, -128 none)
+RESULT_SIZE = 304
+WORD_SNR_MAX = 15
+
+
+def _result_words(buf, off):
+    """The per-word SNRs (dB) of a scanner result at off, in its text's word order (None: a word too
+    short to measure), or None when the scanner gave none."""
+    n = buf[off + 288] if isinstance(buf[off + 288], int) else ord(buf[off + 288])
+    if not 0 < n <= WORD_SNR_MAX:
+        return None
+    vals = [(b if isinstance(b, int) else ord(b)) for b in buf[off + 289:off + 289 + n]]
+    return [None if v == 128 else (v - 256 if v > 127 else v) for v in vals]
+
+
+def _raw_wdb(words):
+    """A raw line's per-word SNRs, " wdb=31,30,-,29", or "" when none."""
+    return " wdb=" + ",".join("-" if w is None else "%.0f" % w for w in words) if words else ""
 
 
 def _raw_snr(snr, rep):
@@ -2735,6 +2879,20 @@ def _select_tone_lock(hz):
         log.info("ITILA scanner: tone lock, overs more than %.1f Hz off the lock blanked (itila2_tone_lock_hz)",
                  _tone_lock_hz)
     return _tone_lock_hz
+
+_bins_paused = False   # Pause in SparkGap Web: no new bins on any band while the operator transmits
+
+
+def _pause_scanner(sc, on):
+    """New bins paused (on) or resumed on one band's scanner; False when its library has no pause."""
+    import ctypes as _ct
+    lib = sc._lib
+    if not hasattr(lib, 'itila_sc_set_pause'):
+        return False
+    lib.itila_sc_set_pause.restype = _ct.c_int
+    lib.itila_sc_set_pause.argtypes = [_ct.c_void_p, _ct.c_int]
+    lib.itila_sc_set_pause(sc._h, 1 if on else 0)
+    return True
 
 _bin_liveness = False   # config itila2_bin_liveness: a window that copies a known runner keeps its bin
 
@@ -2846,6 +3004,72 @@ def _spot_rule_name(config):
     chain), "off" with itila."""
     return config.get('spot_rule') or ('repeat' if config.get('cw_decoder', 'itila2') == 'itila2' else 'off')
 
+def _known_set(config, calls, keep):
+    """The known calls of spot_validation_calls 'rbn' or 'rbn+skcc' (RBN's last days, plus the SKCC roster)."""
+    from pathlib import Path
+    known = set(_rbn_known(config, keep))
+    if calls == 'rbn+skcc':
+        import skcc_roster
+        known |= skcc_roster.refresh(Path(config.get('rbn_known_dir', 'rbn_known')))
+    return known
+
+
+LISTS_REFRESH_MIN = 90   # the daily list refresh from 01:30Z, once RBN's archive for the day before is out
+
+
+def _lists_refresh_day(now, last_day):
+    """The UTC day (YYYY-MM-DD) whose list refresh is due at now (epoch s), else None: once a day, from 01:30Z."""
+    t = time.gmtime(now)
+    day = time.strftime('%Y-%m-%d', t)
+    return day if day != last_day and t.tm_hour * 60 + t.tm_min >= LISTS_REFRESH_MIN else None
+
+
+def _fetch_lists(config, add_path, known_names):
+    """The slow half of a list refresh, on a worker thread: MASTER.SCP and patt3ch.lst downloaded when RBN has
+    newer ones (at most once a day each), the RBN known calls brought up to the day before. Reads files and
+    the network only; _apply_lists changes the running station. RBN's beacon list is not reloaded: the rule
+    and the feeder read it once a run so they always agree on a beacon."""
+    path = _master_scp(config)
+    if not os.path.exists(path):                 # a file being replaced by hand: keep the lists in use
+        raise OSError("%s is not there" % path)
+    calls, blacklist, add_calls = load_callsign_db(path, add_path, config.get('blacklist', 'blacklist.txt'))
+    if not calls - add_calls:
+        raise OSError("%s holds no calls" % path)
+    got = {'scp': (calls, blacklist, add_calls), 'patt3ch': _fetch_rbn_files(config),
+           'known': {name: _known_set(config, name, calls.__contains__) for name in known_names}}
+    if config.get('itila_known_calls') == 'rbn' and float(config.get('itila_known_bonus', 0) or 0) > 0:
+        got['prior'] = _rbn_known(config, calls.__contains__ if config.get('rbn_known_drop_busts') else None)
+    return got
+
+
+def _apply_lists(tracker, got):
+    """Swap a refresh's lists into the running station, in place: the spot rules, the local port's rule and the
+    bin liveness hold these same sets. Returns the log line."""
+    calls, blacklist, add_calls = got['scp']
+    if len(calls) < len(tracker.valid_calls) // 2:     # a truncated or wrong file: keep the lists in use
+        return "Lists not refreshed: MASTER.SCP has %d calls, %d in use" % (len(calls), len(tracker.valid_calls))
+    added, removed = len(calls - tracker.valid_calls), len(tracker.valid_calls - calls)
+    tracker.valid_calls.clear()
+    tracker.valid_calls.update(calls)
+    tracker.blacklist.clear()
+    tracker.blacklist.update(blacklist)
+    tracker.add_calls = add_calls
+    tracker._scp_by_len.clear()
+    for call in calls:
+        tracker._scp_by_len[len(call)].append(call)
+    tracker._patt3ch_by_len_active.clear()
+    tracker._patt3ch_by_len_rare.clear()
+    tracker._load_patt3ch(got['patt3ch'])
+    parts = ["MASTER.SCP %d calls (+%d -%d)" % (len(calls), added, removed)]
+    for name, new in got['known'].items():
+        known = tracker.__dict__.get('_known_sets', {}).get(name)
+        if known is not None:
+            parts.append("%s known calls %d (+%d -%d)" % (name, len(new), len(new - known), len(known - new)))
+            known.clear()
+            known.update(new)
+    return "Lists refreshed: " + ", ".join(parts)
+
+
 def _validation_list(config, tracker, calls):
     """The call list of spot_validation_calls as a predicate, else None. Built once per list
     and kept on the tracker, so the RBN port and the local port share one download."""
@@ -2858,12 +3082,10 @@ def _validation_list(config, tracker, calls):
         listed = lambda c: c in tracker.valid_calls or max(c.split('/'), key=len) in tracker.valid_calls
     elif calls in ('rbn', 'rbn+skcc'):
         import rbn_known
-        from pathlib import Path
-        d = Path(config.get('rbn_known_dir', 'rbn_known'))
-        known = _rbn_known(config, lambda c: c in tracker.valid_calls)
-        if calls == 'rbn+skcc':
-            import skcc_roster
-            known = known | skcc_roster.refresh(d)
+        known = _known_set(config, calls, lambda c: c in tracker.valid_calls)
+        # the daily list refresh (_apply_lists) updates this set in place: the rule, the local port and the
+        # bin liveness all hold this one set
+        tracker.__dict__.setdefault('_known_sets', {})[calls] = known
         listed = lambda c: rbn_known.base_call(c) in known
     else:
         raise ValueError("spot_validation_calls must be scp, rbn or rbn+skcc, got %r" % calls)
@@ -3018,7 +3240,29 @@ def _make_spot_rule(config, tracker, local=None):
             scp=scp,
             beacons=_listed_beacons(config),
             qualifiers=config.get('spot_rule_qualifiers', ()),
-            stronger_db=float(stronger) if stronger else None)
+            stronger_db=float(stronger) if stronger else None,
+            # spot_rule_fuzzy_rival (on unless false): where TEST is sent, gate 4 counts a rival's reads one character off it
+            fuzzy_rival=config.get('spot_rule_fuzzy_rival') is not False,
+            # spot_rule_word_snr_db (6 unless set; false, null or 0 off): gate 7 drops a CQ/TEST tie when the
+            # keyword and the call, by their own words' SNR, are further apart than this
+            apart_db=_word_snr_db(config),
+            # spot_rule_busted_copy (on unless false): gate 4 holds a busted copy of a call read more nearby
+            busted_copy=config.get('spot_rule_busted_copy') is not False,
+            # spot_rule_freq_owner (on unless false): gate 13 holds a call where another call runs the frequency
+            freq_owner=config.get('spot_rule_freq_owner') is not False,
+            # spot_rule_clip_windows (on unless false): gate 4 holds a cut-off call (W8R) read only in windows that read it whole (W8RNB)
+            clip_windows=config.get('spot_rule_clip_windows') is not False,
+            # spot_rule_clip_known (on unless false): gate 4 holds a call read split by a gap (N2V GA) from a known call (N2VGA)
+            clip_known=config.get('spot_rule_clip_known') is not False,
+            # spot_rule_clip_busts (on unless false, needs the rbn call list): gate 4 holds a clip of a call RBN knows much better
+            clip_strength=_clip_strength(config, calls, tracker),
+            clip_keep=lambda c: c in tracker.valid_calls,
+            # spot_rule_qso_signoffs (2 unless set; false, null or 0 off): gate 7 ties a call that signs this
+            # many QSOs in its buffer (5NN 14 TU CALL) as a runner, with no CQ or TEST read
+            signoff_min=_signoff_min(config),
+            all_spots=_telnet_all_spots(config))
+    if _telnet_all_spots(config) and local is None:
+        log.warning("rbn_upload is aggregator-cq-only-off but spot_rule_gates is off: calls heard need the gate rule")
     if config.get('spot_rule_scp') and local is None:
         log.warning("spot_rule_scp is on but spot_rule_gates is off: the MASTER.SCP filter acts only with the gate rule")
     # spot_validation (off by default): permissive / normal / aggressive confidence score in
@@ -3077,12 +3321,13 @@ def _make_spot_rule(config, tracker, local=None):
 
 
 def _clip_strength(config, calls, tracker):
-    """spot_rule_clip_busts (off by default): each call's RBN skimmers on its best recent day (rbn_known
-    cache), for spot_rule.clip_of; None when off, or without the rbn / rbn+skcc call list it reads."""
-    if not config.get('spot_rule_clip_busts'):
+    """spot_rule_clip_busts (on unless false, with the rbn / rbn+skcc call list it reads): each call's RBN
+    skimmers on its best recent day (rbn_known cache), for spot_rule.clip_of; None when off or without it."""
+    if config.get('spot_rule_clip_busts') is False:
         return None
     if calls not in ('rbn', 'rbn+skcc'):
-        log.warning("spot_rule_clip_busts: needs spot_validation_calls rbn or rbn+skcc (the RBN skimmer counts); off")
+        if config.get('spot_rule_clip_busts'):
+            log.warning("spot_rule_clip_busts: needs spot_validation_calls rbn or rbn+skcc (the RBN skimmer counts); off")
         return None
     cache = tracker.__dict__.setdefault('_validation_lists', {})
     if 'clip_strength' not in cache:
@@ -4067,6 +4312,7 @@ class _PFBLibShim:
         'itila_sc_env_drops':     'pfb_sc_env_drops',
         'itila_sc_bins_peak':     'pfb_sc_bins_peak',
         'itila_sc_free':          'pfb_sc_free',
+        'itila_sc_set_pause':     'pfb_sc_set_pause',
     }
 
     def __init__(self, lib):
@@ -4413,10 +4659,13 @@ class _ItilaScanner:
                     self._sc._h,
                     _ct.cast(itila_lib.itila_feed_pow, _ct.c_void_p),
                     _ct.cast(itila_lib.itila_get_mark_power, _ct.c_void_p))
+                if hasattr(self._sc._lib, 'itila_sc_set_word_pow') and hasattr(itila_lib, 'itila2_get_word_pow'):
+                    self._sc._lib.itila_sc_set_word_pow.restype = None     # each word's own SNR (gate 7's levels)
+                    self._sc._lib.itila_sc_set_word_pow.argtypes = [_ct.c_void_p, _ct.c_void_p]
+                    self._sc._lib.itila_sc_set_word_pow(self._sc._h, _ct.cast(itila_lib.itila2_get_word_pow, _ct.c_void_p))
             self._c_decode = True
             # Pre-allocate result buffer for C decode loop
-            # NOTE: ScDecodeResult is now 288 bytes (added 8-byte trailing cost field).
-            self._decode_results = (_ct.c_char * (288 * 128))()
+            self._decode_results = (_ct.c_char * (RESULT_SIZE * 128))()   # ScDecodeResult, see RESULT_SIZE
         else:
             self._c_decode = False
 
@@ -4551,16 +4800,24 @@ class _ItilaScanner:
                                         _ct.c_double(self.ev_thresh))
             raw = result.decode('ascii', errors='replace').strip() if result else ''
             if not raw:
-                decoded.append(('', None, None, None))   # the GUI shows this path decoded nothing
+                decoded.append(('', None, None, None, None))   # the GUI shows this path decoded nothing
             else:
                 dsnr = None       # itila2_snr_decoder: this path's own reading
+                wdb = None        # each word's own SNR (itila2_get_word_pow), in the text's order
                 if pows is not None:
                     dsnr = self._sc._lib.itila_sc_snr_from_power(lib.itila_get_mark_power(h), n0, wide)
                     dsnr = dsnr if np.isfinite(dsnr) else None
-                decoded.append((raw, lib.itila_get_last_cost(h), lib.itila_get_wpm(h), dsnr))
+                    if hasattr(lib, 'itila2_get_word_pow'):
+                        lib.itila2_get_word_pow.restype = _ct.c_int
+                        lib.itila2_get_word_pow.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_double), _ct.c_int]
+                        wp = (_ct.c_double * 64)()
+                        nw = lib.itila2_get_word_pow(h, wp, 64)
+                        wdb = [self._sc._lib.itila_sc_snr_from_power(wp[i], n0, wide) for i in range(min(nw, WORD_SNR_MAX))]
+                        wdb = [round(x) if np.isfinite(x) else None for x in wdb] if nw <= WORD_SNR_MAX else None
+                decoded.append((raw, lib.itila_get_last_cost(h), lib.itila_get_wpm(h), dsnr, wdb))
         if pows is not None:      # itila2_snr_decoder: a path without a reading takes the other path's
             other = next((d[3] for d in reversed(decoded) if d[3] is not None), None)
-            decoded = [(r, c, w, d if d is not None else other) for r, c, w, d in decoded]
+            decoded = [(r, c, w, d if d is not None else other, wd) for r, c, w, d, wd in decoded]
         return snr, decoded
 
     def _decode_post(self, f_hz, st, win):
@@ -4573,16 +4830,17 @@ class _ItilaScanner:
         now = time.time()
         window_key = next(_window_seq)
 
-        texts = any(r for r, _, _, _ in decoded)
-        for raw, cost, wpm_est, dsnr in decoded:
+        texts = any(r for r, _, _, _, _ in decoded)
+        for raw, cost, wpm_est, dsnr, wdb in decoded:
             if not raw:   # a path with nothing decoded: the GUI's line for it, when the other path has text
                 if _gui_feed and texts:
                     _gui_feed.publish_window(f_khz, '', None, None, None)
                 continue
             if _snr_decoder:
                 st['snr500'] = dsnr      # reported by the spot; st['snr'] (the scanner's) ranks the copies
-            log.info("ITILA raw %.1f kHz cost=%.2f%s: %r", f_khz, cost,
-                     _raw_snr(st.get('snr', snr), st.get('snr500') if _snr_decoder else None), raw[:400])
+            log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost,
+                     _raw_snr(st.get('snr', snr), st.get('snr500') if _snr_decoder else None),
+                     _raw_wdb(wdb), raw[:400])
             if _gui_feed:
                 _gui_feed.publish_window(f_khz, raw, wpm_est, dsnr if _snr_decoder else snr, cost)
             # Timing-cost gate (off by default).  Drops the whole decode
@@ -4607,7 +4865,7 @@ class _ItilaScanner:
             if _spot_rule_on:
                 if _bin_liveness and self._sc and _copies_known_runner(raw, self.valid_calls):
                     self._sc._lib.itila_sc_mark_evidence(self._sc._h, _ct.c_double(f_hz))
-                _emit_window(st, f_khz, raw, wpm, window_key, cost)
+                _emit_window(st, f_khz, raw, wpm, window_key, cost, wdb)
                 continue
 
             # Path 1: direct extraction from this window (standard)
@@ -4655,10 +4913,8 @@ class _ItilaScanner:
         import ctypes as _ct
         if not self._sc or not getattr(self, '_c_decode', False):
             return
-        # ScDecodeResult: {double f_hz(8), double snr(8), int wpm(4), pad(4),
-        # char text[256], double cost(8)} — 288 bytes per result.
         max_results = 128
-        result_size = 8 + 8 + 4 + 4 + 256 + 8  # 288 bytes
+        result_size = RESULT_SIZE      # ScDecodeResult
         buf = _ct.create_string_buffer(result_size * max_results)
         n = self._sc._lib.itila_sc_decode_ready(
             self._sc._h, _ct.c_int(self._window_samples),
@@ -4674,11 +4930,13 @@ class _ItilaScanner:
             # text occupies bytes 24..279; cost is the trailing double at 280.
             raw = buf[offset + 24:offset + 280].split(b'\0')[0].decode('ascii', errors='replace')
             cost = _ct.c_double.from_buffer(buf, offset + 280).value
+            words = _result_words(buf, offset)
 
             if not raw:
                 continue
             f_khz = f_hz / 1000.0
-            log.info("ITILA raw %.1f kHz cost=%.2f%s: %r", f_khz, cost, _raw_snr(snr, None), raw[:400])
+            log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost, _raw_snr(snr, None), _raw_wdb(words),
+                     raw[:400])
             if _gui_feed:
                 _gui_feed.publish_window(f_khz, raw, wpm, snr, cost)
             if self.gate_timing_cost and cost > self.timing_cost_max:
@@ -4706,7 +4964,7 @@ class _ItilaScanner:
             if _spot_rule_on:
                 if _bin_liveness and self._sc and _copies_known_runner(raw, self.valid_calls):
                     self._sc._lib.itila_sc_mark_evidence(self._sc._h, _ct.c_double(f_hz))
-                _emit_window(st, f_khz, raw, wpm, self._c_batch, cost)
+                _emit_window(st, f_khz, raw, wpm, self._c_batch, cost, words)
                 continue
 
             # Path 1: direct CQ extraction
@@ -6463,6 +6721,8 @@ class InstanceManager:
                     gate_timing_cost=getattr(self, 'gate_timing_cost', False),
                     timing_cost_max=getattr(self, 'timing_cost_max', 30.0))
                 sc = getattr(self._itila_scanner, '_sc', None)
+                if _bins_paused and sc is not None:
+                    _pause_scanner(sc, True)
                 for lo, hi in skips:
                     if sc is None or not sc.exclude(lo * 1000.0, hi * 1000.0, CW_SKIP_HOLD_SEC):
                         log.warning("CW window: cannot skip %.1f-%.1f kHz (no exclusion zones in this scanner)", lo, hi)
@@ -6986,6 +7246,7 @@ class SpotIntent:
     bin_seq: int = 0       # spot_rule_gates: the bin's never-reused id
     closed: bool = False   # spot_rule_gates: the bin closed; its buffer goes
     cost: float = None     # spot_rule_gates: the decode's cost; a window keeps its lower-cost copy
+    word_snr: list = None  # spot_rule_gates: each word's own SNR, in window_text's word order (gate 7's levels)
 
 
 def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
@@ -7006,7 +7267,7 @@ def _emit_intent(st, f_khz, call, wpm, is_runner, raw_text=''):
     st['pending'].append(intent)
 
 
-def _emit_window(st, f_khz, raw, wpm, window_key, cost=None):
+def _emit_window(st, f_khz, raw, wpm, window_key, cost=None, words=None):
     """spot_rule "repeat": queue one decoded text of a window for RepeatSpotRule.
     Both LPF paths of a window share window_key, so they count as one sighting."""
     if _DUMP_WINDOWS and st.get('logged_window') != window_key:     # one line per window: replays rebuild bins exactly
@@ -7016,7 +7277,7 @@ def _emit_window(st, f_khz, raw, wpm, window_key, cost=None):
     st['pending'].append(SpotIntent(
         call='', freq_khz=f_khz, snr_db=st['snr'], wpm=wpm, is_runner=True,
         window_id=window_key, bin_id=id(st), window_text=raw, snr500=st.get('snr500'),
-        bin_seq=st.get('bin_seq', 0), cost=cost))
+        bin_seq=st.get('bin_seq', 0), cost=cost, word_snr=words))
 
 
 class SpotTracker:
@@ -7061,6 +7322,7 @@ class SpotTracker:
         self.respot_interval = respot_interval
         self.spot_rule = None      # spot_rule.RepeatSpotRule when config spot_rule is "repeat"
         self.local_rule = None     # the local telnet port's rule (telnet_local_port), else None
+        self._heard = []           # aggregator-cq-only-off: calls heard this pass, taken by flush_heard()
         self._pass_intents = {}    # spot_rule_gates: id(rule) -> {kHz: SpotIntent} of the current pass
         self.clock = time.time     # spot_rule's clock; file mode sets it to audio time
         self.fuzzy_min_cycles = fuzzy_min_cycles
@@ -7974,7 +8236,20 @@ class SpotTracker:
                     continue
                 spots.append({'call': call, 'freq_khz': f, 'snr': rule.spot_snr.get(call, intent.snr_db),
                               'wpm': intent.wpm, 'method': 'repeat', 'stream': stream, 'why': why})
+            for call, f, snr in rule.end_heard():
+                intent = seen.get(f)
+                if call not in self.blacklist and intent is not None:
+                    self._heard.append({'call': call, 'freq_khz': f, 'snr': intent.snr_db if snr is None else snr,
+                                        'wpm': intent.wpm, 'stream': stream})
         return spots
+
+    def flush_heard(self):
+        """aggregator-cq-only-off: the calls heard, not spotted, in the pass flush_pass() ended: for the telnet
+        feed, tagged DE. Never a spot: not for RBN, the log's SPOT lines or the GUI."""
+        heard, self._heard = self._heard, []
+        for h in heard:
+            log.info("HEARD: %.2f kHz %s %d dB %d WPM", h['freq_khz'], h['call'], h['snr'], h['wpm'])
+        return heard
 
     def process_intent(self, intent):
         """Consume a structured SpotIntent from _ItilaScanner.
@@ -8017,7 +8292,8 @@ class SpotTracker:
                            'wpm': intent.wpm, 'method': 'repeat', 'stream': stream}
                           for call, f in rule.feed(w, intent.freq_khz, intent.window_text, now,
                                                    intent.snr_db, intent.snr500,
-                                                   **({'cost': intent.cost} if hasattr(rule, 'end_pass') else {}))
+                                                   **({'cost': intent.cost, 'word_snr': intent.word_snr}
+                                                      if hasattr(rule, 'end_pass') else {}))
                           if call not in self.blacklist]
             return spots
         # gate_short_scp_exact: require a second sighting at the same freq
@@ -8599,6 +8875,7 @@ class SparkGap:
         # rx_index=0 is the only key (same as before).
         self._band_bufs = {}   # rx_index → {'iq': (n, 2) array, 'i': [], 'q': []}
         self._controls = []    # (change, reply) live changes from the GUI feed, run by run()
+        self._pause_ask = False   # the server's pause (True) or play (False), applied by run()
         # Software frequency calibration. ppm_offset > 0 means our
         # uncorrected reports run high; we subtract it before emitting.
         # Replaces a hardware GPSDO until/unless we add the R25/R26
@@ -8720,6 +8997,14 @@ class SparkGap:
         )
         self._add_calls_mtime = (os.path.getmtime(self._add_calls_path)
                                  if os.path.exists(self._add_calls_path) else 0)
+        # the daily list refresh (MASTER.SCP, patt3ch.lst, RBN known calls) without a restart, and MASTER.SCP
+        # reloaded whenever its file changes (a manual or pre-contest update dropped in)
+        self._scp_path = _master_scp(self.cfg)
+        self._scp_mtime = os.path.getmtime(self._scp_path) if os.path.exists(self._scp_path) else 0
+        self._lists_day = (time.strftime('%Y-%m-%d', time.gmtime()) if _lists_refresh_day(time.time(), None)
+                           else time.strftime('%Y-%m-%d', time.gmtime(time.time() - 86400)))
+        self._lists_job = None
+        self._lists_got = None
         # Build gate_config from any of the gate_* / enable_* keys in cfg.
         # SpotTracker fills in any missing keys from GATE_DEFAULTS (ship-it
         # mode = all gates off, caller-spotting on).
@@ -8762,7 +9047,7 @@ class SparkGap:
             qth=self.cfg.get('qth', ''),
             grid=self.cfg.get('grid', ''),
             validation_level=self.cfg.get('validation_level', 'Normal'),
-            skimsrv_version=self.cfg.get('skimsrv_version', '1.6.0.145'),
+            cq_only=_telnet_cq_only(self.cfg),
         )
         await self.telnet.start()
         # telnet_local_port: a second port for local users, with its own spot rule
@@ -8779,7 +9064,7 @@ class SparkGap:
                 qth=self.cfg.get('qth', ''),
                 grid=self.cfg.get('grid', ''),
                 validation_level=self.cfg.get('validation_level', 'Normal'),
-                skimsrv_version=self.cfg.get('skimsrv_version', '1.6.0.145'),
+                cq_only=_telnet_cq_only(self.cfg, local=True),
             )
             await self.telnet_local.start()
             if self.tracker.spot_rule is not None and 'local_spot_rule' in self.cfg:
@@ -8995,6 +9280,7 @@ class SparkGap:
         if _gui_feed is not None:   # the rule of the spots the feed shows
             _gui_feed.on_why = lambda call, khz: _why_answer(
                 self.tracker.spot_rule if self._feed_takes('rbn') else self.tracker.local_rule, call, khz)
+        self._monitor = _monitor_hub(self.cfg, self.tracker) if _gui_feed is not None else None
 
         self.receiver.start()
         self.running = True
@@ -9200,7 +9486,8 @@ class SparkGap:
                 'telnet': {'port': self.cfg.get('telnet_port', 7300),
                            'clients': self.telnet.client_count if self.telnet else 0},
                 'iq_trimmed_s': round(self._iq_trimmed / rate, 1) if rate else 0.0,
-                'recording': rec}
+                'recording': rec,
+                'paused': _bins_paused}
 
     async def stop(self):
         self.running = False
@@ -9281,6 +9568,53 @@ class SparkGap:
             self._wav_record = None
             _wav_drop_cache(self._wav_path)
             log.info("Recording IQ stopped: %s", self._wav_path)
+
+    def _pause_bins(self, on):
+        """No new bins on any band while paused; open bins keep decoding."""
+        global _bins_paused
+        _bins_paused = on
+        n = 0
+        for mgr in self.managers:
+            sc = getattr(getattr(mgr, '_itila_scanner', None), '_sc', None)
+            if sc is not None and sc._h:
+                if not _pause_scanner(sc, on):
+                    log.warning("Pause: %s has no itila_sc_set_pause; new bins not paused", _scanner_lib_path)
+                    return
+                n += 1
+        log.info("New bins %s on %d band(s)", "paused" if on else "resumed", n)
+
+    def _refresh_lists(self, now):
+        """The daily list refresh (01:30Z), or a MASTER.SCP whose file changed: fetched on a worker thread, so
+        the downloads never hold up the audio, then swapped in here between scans."""
+        if self._lists_got is not None:
+            got, self._lists_got, self._lists_job = self._lists_got, None, None
+            if isinstance(got, Exception):
+                log.warning("Lists not refreshed: %s", got)
+            else:
+                line = _apply_lists(self.tracker, got)
+                log.info("%s", line)
+                if 'prior' in got and not line.startswith("Lists not"):
+                    _set_known_calls(self.cfg, got['prior'])      # built on the worker: no download here
+            self._scp_mtime = os.path.getmtime(self._scp_path) if os.path.exists(self._scp_path) else 0
+            return
+        if self._lists_job is not None or getattr(self, '_file_mode', False):
+            return
+        day = _lists_refresh_day(now, self._lists_day)
+        mtime = os.path.getmtime(self._scp_path) if os.path.exists(self._scp_path) else 0
+        if day is None and mtime == self._scp_mtime:
+            return
+        if day is not None:
+            self._lists_day = day
+        log.info("Refreshing lists (%s)", "daily" if day is not None else "MASTER.SCP changed")
+        names = list(self.tracker.__dict__.get('_known_sets', {}))
+
+        def work():
+            try:
+                self._lists_got = _fetch_lists(self.cfg, self._add_calls_path, names)
+            except Exception as e:          # a bad download keeps the lists in use
+                self._lists_got = e
+        self._lists_job = threading.Thread(target=work, name='list-refresh', daemon=True)
+        self._lists_job.start()
 
     def _live_record(self, record_wav, reply):
         """{"record": <record_wav file name> | null}: the single-band recording opened or closed in place
@@ -9496,6 +9830,8 @@ class SparkGap:
                     await self._live_change(*self._controls[0])
                 finally:
                     self._controls.pop(0)
+            if self._pause_ask != _bins_paused:   # one value, never cleared: no ask is lost between threads
+                self._pause_bins(self._pause_ask)
             # ----------------------------------------------------------------
             # Per-band: drain IQ and push to decoders
             # ----------------------------------------------------------------
@@ -9623,6 +9959,8 @@ class SparkGap:
                     self._worker_started = True
                     log.info("C worker thread started (%d bands, CW+FT8)",
                              scanners_ready)
+            if getattr(self, '_monitor', None) is not None:
+                _monitor_step(self._monitor, self.managers, time.time())
             # PFB scanners' C worker only feeds; decode runs in Python.
             # Drain ready windows and route through the scanner's normal
             # _process_ready (Python decode + spotting path).
@@ -9633,11 +9971,11 @@ class SparkGap:
                         sc._process_ready(parallel=False)   # C worker feeds concurrently
 
             # Process decode results — poll from C worker's result buffer.
-            # ScDecodeResult is 288 bytes (text 24..279, cost 280..287); must
-            # match RESULT_SIZE in hpsdr_fast.c and ScDecodeResult in itila_scanner.c.
+            # ScDecodeResult is RESULT_SIZE bytes; must match RESULT_SIZE in hpsdr_fast.c and
+            # ScDecodeResult in itila_scanner.c and itila2_scanner.c.
             if use_c and getattr(self, '_worker_started', False):
                 import ctypes as _ct
-                result_size = 288
+                result_size = RESULT_SIZE
                 max_poll = 256    # the whole result ring (RESULT_MAX): a window's two paths are never split across polls
                 if not hasattr(self, '_poll_buf'):
                     self._poll_buf = _ct.create_string_buffer(result_size * max_poll)
@@ -9656,10 +9994,12 @@ class SparkGap:
                               and snr500 == snr500 else None)   # NaN != NaN; itila's scanner leaves 0 there
                     raw = poll_buf[off+24:off+280].split(b'\0')[0].decode('ascii', errors='replace')
                     cost = _ct.c_double.from_buffer(poll_buf, off + 280).value
+                    words = _result_words(poll_buf, off)
                     if not raw:
                         continue
                     f_khz = f_hz / 1000.0
-                    log.info("ITILA raw %.1f kHz cost=%.2f%s: %r", f_khz, cost, _raw_snr(snr, snr500), raw[:400])
+                    log.info("ITILA raw %.1f kHz cost=%.2f%s%s: %r", f_khz, cost, _raw_snr(snr, snr500),
+                             _raw_wdb(words), raw[:400])
                     if _gui_feed:
                         _gui_feed.publish_window(f_khz, raw, wpm, snr500 if _snr_decoder else snr, cost)
                     # Find or create bin state for ticker tape
@@ -9701,7 +10041,7 @@ class SparkGap:
                                 isc = m._itila_scanner
                                 if isc and isc._sc:
                                     isc._sc._lib.itila_sc_mark_evidence(isc._sc._h, _ct.c_double(f_hz))
-                        _emit_window(st, f_khz, raw, wpm, self._poll_batch, cost)
+                        _emit_window(st, f_khz, raw, wpm, self._poll_batch, cost, words)
                         continue
                     call = _itila_extract_cq_call(raw, self.tracker.valid_calls)
                     if call and call not in st['spotted']:
@@ -9746,6 +10086,8 @@ class SparkGap:
                             self.tracker._scp_by_len[len(call)].append(call)
                         if added or removed:
                             log.info("add_calls reloaded: +%d -%d calls", len(added), len(removed))
+
+                self._refresh_lists(now)
 
                 # In C receiver mode, scanner has its own FFT scan — skip Python FFT
                 if not use_c:
@@ -9817,6 +10159,9 @@ class SparkGap:
                     # branches end up with a `spots` list handled uniformly.
                     if result is _PASS_END:
                         spots = self.tracker.flush_pass()
+                        for h in self.tracker.flush_heard():
+                            self.broadcast(h['stream'], freq_khz=self._corrected_freq_khz(h['freq_khz']),
+                                           dx_call=h['call'], snr=h['snr'], wpm=h['wpm'], comment='DE')
                     elif isinstance(result, SpotIntent):
                         if max_spot_wpm and result.wpm > max_spot_wpm:
                             log.debug("WPM cap: %.1f kHz %d WPM > %d, skipped",
@@ -10227,6 +10572,9 @@ def load_config(path):
             node = {}
         if node.get('callsign') and node.get('grid'):
             defaults.update(callsign=node['callsign'], grid=node['grid'], skimmer_suffix='')
+        defaults['rbn_upload'] = node.get('rbn_upload')      # the node's own, whatever the receiver's config says
+        if node.get('op_name'):
+            defaults['op_name'] = node['op_name']
         if node.get('type') == 'hpsdr' and node.get('address'):  # an HPSDR radio is known by its address
             defaults['sdr_ip'] = node['address']
     return defaults
@@ -10379,6 +10727,42 @@ class _FileDigital:
                      self._first + (n - len(fi)) / fs)], self)
 
 
+def _monitor_hub(config, tracker, forced=False):
+    """Live Monitor (cdub89/SparkGap#63): the process's one monitor; the GUI feed's picks open it.
+    Split calls join into the tracker's calls and, where the config reads them, the RBN known calls.
+    None unless live_monitor is on (default off) or a replay asks for it (--monitor-khz)."""
+    if not (config.get('live_monitor') or forced):
+        return None
+    from itila2_monitor import MonitorHub
+    hub = MonitorHub(_get_itila_lib())
+    known = set(tracker.valid_calls or ())
+    if config.get('spot_validation_calls') in ('rbn', 'rbn+skcc') or config.get('itila_known_calls') == 'rbn':
+        known |= _rbn_known(config, lambda c: c in tracker.valid_calls)
+    hub.set_known(known)
+    if _gui_feed is not None:
+        _gui_feed.on_monitor = hub.request
+        _gui_feed.on_window_text = hub.heard_window
+    return hub
+
+
+def _monitor_step(hub, managers, now):
+    """Step the monitor on the bands' scanners; its words go to the log and the GUI feed."""
+    scanners = [(m._itila_scanner._sc._lib, m._itila_scanner._sc._h, m._itila_scanner.ev_thresh)
+                for m in managers if m._itila_scanner is not None and m._itila_scanner._sc]
+    st = hub.step(scanners, now)
+    if st is None:
+        return
+    for w in st.words:
+        log.info("MONITOR %.2f kHz end=%.2f commit=%.2f wpm=%s ev=%s arm=%s%s: %s  (other: %s)", st.khz,
+                 w.end_utc, w.commit_utc, "%.0f" % w.wpm if w.wpm else "-",
+                 "%.0f" % w.ev if w.ev is not None else "-", w.arm, "" if w.kept else " dropped", w.text, w.other)
+    kept = [w for w in st.words if w.kept]
+    if st.back or (st.text and st.text != " ".join(w.text for w in kept)):
+        log.info("MONITOR %.2f kHz shown (back %d): %s", st.khz, st.back, st.text)   # a split call joined
+    if _gui_feed is not None:
+        _gui_feed.publish_monitor(st.khz, st.text, st.live, kept[-1].wpm if kept else None, st.back)
+
+
 def run_file_mode(args, config):
     """Offline file mode — process a WAV recording and output spots."""
     # Log times follow the audio, as live logs follow the clock: the recording's start from its name, else 00:00:00
@@ -10492,6 +10876,9 @@ def run_file_mode(args, config):
     all_spots = []
     chunk_sec = 300  # 5-minute chunks
     _start_gui_feed(config, [(f"{center_khz:.0f} kHz", center_khz * 1000.0)], file_rate, [manager])
+    monitor = _monitor_hub(config, tracker, forced=bool(args.monitor_khz))
+    if monitor is not None and args.monitor_khz:
+        monitor.request(args.monitor_khz)
     if _gui_feed is not None:
         _gui_feed.on_why = lambda call, khz: _why_answer(tracker.spot_rule, call, khz)
     gui_pace, gui_audio0, last_gui_status = None, None, 0
@@ -10687,6 +11074,8 @@ def run_file_mode(args, config):
             if digital is not None:
                 digital.add(i_block, q_block, _file_audio_t)
             manager.feed_all_iq(i_block, q_block)
+            if monitor is not None:
+                _monitor_step(monitor, [manager], t_start + (pos + len(i_block)) / file_rate)
             if _spot_rule_on:
                 audio_now[0] = t_start + pos / file_rate
 
@@ -10695,6 +11084,7 @@ def run_file_mode(args, config):
             for result in results:
                 if result is _PASS_END:
                     spots = tracker.flush_pass()
+                    tracker.flush_heard()
                 elif isinstance(result, SpotIntent):
                     total_results += 1
                     spots = tracker.process_intent(result)
@@ -10725,6 +11115,7 @@ def run_file_mode(args, config):
         for result in results:
             if result is _PASS_END:
                 spots = tracker.flush_pass()
+                tracker.flush_heard()
             elif isinstance(result, SpotIntent):
                 total_results += 1
                 spots = tracker.process_intent(result)
@@ -10744,6 +11135,11 @@ def run_file_mode(args, config):
         print(f"  [progress] t={t_end/60:.1f}min: {unique_so_far} unique spots so far", flush=True)
 
         del i_data, q_data
+
+    if monitor is not None and monitor.mon is not None:
+        log.info("MONITOR %.2f kHz: %d commits", monitor.mon.khz or 0.0, len(monitor.mon.words))
+    if monitor is not None:
+        monitor.close()
 
     # Collect all accumulated text per signal before killing
     CALL_RE_EVAL = re.compile(r'[A-Z0-9]{1,3}\d{1,4}[A-Z]{1,4}')
@@ -10829,6 +11225,8 @@ def main():
     parser.add_argument('--start-min', type=float, default=0, help='Start minute in file')
     parser.add_argument('--end-min', type=float, default=0, help='End minute in file (0=end)')
     parser.add_argument('--center-khz', type=float, default=7090, help='Center freq kHz for file mode')
+    parser.add_argument('--monitor-khz', type=float, default=0,
+                        help='File mode, itila2: decode this frequency in near real time (cdub89/SparkGap#63)')
     parser.add_argument('--digital', action='store_true',
                         help='File mode: run the FT8 and RTTY minute cycle on the recording, as live '
                              '(enable_ft8, enable_rtty, rtty_excludes_cw)')

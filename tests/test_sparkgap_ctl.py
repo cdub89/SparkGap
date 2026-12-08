@@ -47,16 +47,30 @@ def test_status_shows_each_radio_its_node_and_a_row_per_receiver() -> None:
         "   feeder   signed in"]
     head = next(x for x in lines if x.lstrip().startswith("receiver"))
     assert head.split() == ["receiver", "state", "band", "kHz", "spots", "err", "warn", "up",
-                            "cpu", "mem", "build"]
+                            "cpu", "mem", "build", "telnet"]
     lake1 = next(x for x in lines if "Lake-1" in x)
     assert lake1.split() == ["Lake-1", "running", "40m", "7038.4", "312", "0", "2", "1h", "2m",
-                             "31%", "410", "MB", "abc1234"]
+                             "31%", "410", "MB", "abc1234", "7301"]
     lake4 = lines.index(next(x for x in lines if "Lake-4" in x))
     assert lines[lake4].split()[:3] == ["Lake-4", "stopped", "17m"]
     assert lines[lake4 + 1] == "     last error: ERROR radio gone"
     assert "━━ receivers with no radio file ━━" in lines
     assert lines[-1] == "   hp1: feeder off"
     assert not any("\033[" in x for x in lines)  # plain when piped
+
+
+def test_details_put_each_process_s_options_after_its_receivers() -> None:
+    """cdub89/SparkGap#73: an HPSDR radio's options after its receiver table, a Flex slice's after its row."""
+    opts = {"decoder": "itila2", "spot_rule": "gates", "band": "40m", "rule_files": {"x": "/a/b"}}
+    flex = ctl.render({**SNAP, "instances": [{**SNAP["instances"][0], "settings": opts}, *SNAP["instances"][1:]]},
+                      options=True)
+    lake1 = flex.index(next(x for x in flex if x.lstrip().startswith("Lake-1")))
+    assert flex[lake1 + 1] == "     options  decoder itila2, spot_rule gates"
+    lake4 = flex.index(next(x for x in flex if x.lstrip().startswith("Lake-4")))
+    assert flex[lake4 + 1].startswith("     last error") and flex[lake4 + 2] == "     options  none"
+    hp = ctl.render({**HP_SNAP, "instances": [{**PROC, "settings": opts}]}, options=True)
+    assert hp[hp.index(next(x for x in hp if x.lstrip().startswith("Web888-2"))) + 1] == "   options  decoder itila2, spot_rule gates"
+    assert not any("options" in x for x in ctl.render(SNAP))   # plain status: none
 
 
 def test_status_highlights_state_errors_and_labels_only() -> None:
@@ -135,6 +149,15 @@ def test_discover_takes_a_type_and_an_address(args: list[str], want: dict[str, s
     assert ctl.discover_settings(args) == want
 
 
+def test_status_shows_each_sample_rate() -> None:
+    """cdub89/SparkGap#70: an HPSDR radio's one rate on its line, a Flex receiver's beside its band."""
+    hp = ctl.render({**HP_SNAP, "instances": [{**PROC, "sample_rate": 96000}]})
+    assert hp[0].endswith("receivers at 96 kHz")
+    flex = ctl.render({**SNAP, "instances": [{**SNAP["instances"][0], "sample_rate": 48000}, *SNAP["instances"][1:]]})
+    assert "40m at 48 kHz" in next(x for x in flex if "Lake-1" in x)
+    assert not any(" at " in x for x in ctl.render(SNAP) if "Lake-4" in x)    # no rate given: none shown
+
+
 def test_status_of_named_receivers_only() -> None:
     lines = ctl.render(SNAP, ["hp1"])
     assert lines[0].startswith("  hp1") and not any("Lake" in x for x in lines)
@@ -144,6 +167,7 @@ def test_status_of_named_receivers_only() -> None:
     ("band", ["20m"], {"band": "20m"}),
     ("rec", ["on"], {"record": True}),
     ("rbn", ["dry"], {"rbn_upload": "dry"}),
+    ("rbn", ["aggregator-cq-only-off"], {"rbn_upload": "aggregator-cq-only-off"}),
     ("set", ["validation=normal", "afc=true", "spot_rule_strongest_db=null"],
      {"validation": "normal", "afc": True, "spot_rule_strongest_db": None}),
 ])

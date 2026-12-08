@@ -102,8 +102,8 @@ from one contest weekend. The harness to reproduce them is in `tools/eval/` and 
   feeds wspr.live and the balloon trackers. `"enable_fst4w": true` decodes the same 2 minutes as FST4W-120
   with WSJT-X's `jt9 -W` (`jt9_path`, `fst4w_depth` 1-3, default 2; under half a second per band when
   nothing is there); its spots go to WSPRnet as FST4W. On HF FST4W is about 2% of WSPR's spots (wspr.live,
-  a week in November 2026: 35-76 transmitters a band on 80-20m). The 5, 15 and 30 minute FST4W periods
-  are not decoded.
+  a week in November 2026: 35-76 transmitters a band on 80-20m). On 160m (`fst4w_long_dials_khz`) the 5, 15
+  and 30 minute periods are decoded too, where most FST4W beacons there use them.
 - **SSB (voice), experimental.** Voices are found in the IQ by their filter shape and speech rhythm,
   transcribed with Whisper (faster-whisper `large-v3-turbo` on a CUDA GPU), and the station calling CQ
   is spotted on its own telnet port, by spoken versions of the same rules: runner copies, the better of
@@ -148,6 +148,7 @@ Off unless set, except where a default is given:
 | `ftx_decoder`, `jt9_depth` | `jt9` decodes FT8 and FT4 with WSJT-X's own decoder instead of `decode_ft8` (above); depth 1 (default) to 3 |
 | `enable_wspr`, `wsprd_path`, `wspr_deep` | Decode each band's WSPR frequency every 2 minutes with WSJT-X's `wsprd` (above) |
 | `enable_fst4w`, `jt9_path`, `fst4w_depth` | Decode the same 2 minutes as FST4W-120 with WSJT-X's `jt9` (above) |
+| `fst4w_long_dials_khz` | WSPR dials (kHz) whose FST4W is also decoded at the long periods, 300, 900 and 1800 s (each on its UTC multiples, from 30 min of audio kept per band, ~86 MB); default the 160m dial, 1836.6; `[]` none |
 | `ft8_windows`, `ft8_band_cut` | `aligned` FT8 windows around each slot (keep the PC clock synced) or `sliding`; `fft` or `resample` band cut |
 
 Work in progress is in the [open pull requests](https://github.com/hotairfred/SparkGap/pulls).
@@ -272,6 +273,15 @@ both are welcome contributions.
 
 Port 7300 speaks the same telnet format as CW Skimmer Server, so a DX cluster (we use
 GoCluster), a logger or Aggregator can connect to it.
+CW and RTTY lines carry the SNR first and no mode column, as Skimmer Server's
+do.
+To feed RBN through Aggregator set RBN upload (`rbn_upload`) to
+`aggregator-cq-only-on`, or to `aggregator-cq-only-off` to also feed calls heard
+but not calling CQ, tagged `DE`; Aggregator uploads only lines tagged `CQ`. The
+RBN feeder never runs in either, so a node is never uploaded twice. With `live`
+it uploads the node: never connect a live Aggregator to it as well. Change it in
+SparkGap Web (Node, RBN upload), which restarts the receivers where they need
+it; stop them before editing the radio file by hand.
 
 ### PSKReporter (FT8, FT4) and MQTT
 
@@ -321,7 +331,9 @@ post; `deploy/wspr_feeder.service` is the unit. Like FT8, WSPR needs 192 kHz.
 ### RBN
 
 `rbn2_feeder.py` uploads to RBN, set by the config's `rbn_upload` (`dry` to log what it would
-send, `live` to send; anything else, or nothing, is off). Run `dry` first and check your node
+send, `live` to send; with `aggregator-cq-only-on` or `aggregator-cq-only-off`
+an Aggregator sends and the feeder does not run; anything else, or nothing, is
+off). Run `dry` first and check your node
 against other skimmers before going `live`: the checks a node must make itself before a spot
 reaches RBN (CQ only, repeats, mode codes, beacons, frequency) and what we measured are in
 hotairfred/SparkGap#49. How to send spots: [docs/sending-spots.md](docs/sending-spots.md). The

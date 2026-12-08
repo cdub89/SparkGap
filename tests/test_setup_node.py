@@ -21,7 +21,9 @@ def answers(*lines: str) -> Callable[[str], str]:
 
 
 @pytest.fixture
-def root(tmp_path: Path) -> Path:
+def root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    (tmp_path / "librbn2_auth.so").write_bytes(b"")  # a direct node; without it, test_radios.py
+    monkeypatch.setattr(radios, "_auth_lib", lambda: tmp_path / "librbn2_auth.so")
     (tmp_path / "config").mkdir()
     (tmp_path / "config" / "Lake.radio.json").write_text(json.dumps(RADIO))
     for name, radio in (("Lake-3", "Lake"), ("Lake-4", "Lake"), ("Dallas-1", "Dallas")):
@@ -37,8 +39,8 @@ def cfg(root: Path, name: str) -> dict[str, object]:
 def test_a_new_node_is_written_and_its_receivers_read_it(root: Path) -> None:
     setup_node.setup(root, "Lake", answers("n0call-2", "em12UB", "Op", ""))
     st = cfg(root, "Lake.radio.json")
-    assert (st["callsign"], st["grid"], st["op_name"], st["rbn_upload"]) == (
-        "N0CALL-2", "EM12ub", "Op", "dry")
+    assert (st["callsign"], st["grid"], st["op_name"], st["rbn_mode"], st["rbn_upload"]) == (
+        "N0CALL-2", "EM12ub", "Op", "aggregator", "aggregator-cq-only-off")
     assert st["address"] == "192.0.2.101"
     for name in ("Lake-3", "Lake-4"):
         c = cfg(root, f"{name}.local.json")

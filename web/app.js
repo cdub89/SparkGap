@@ -41,6 +41,8 @@ const HINTS = {
   validation: "A confidence score decides which calls are spotted: permissive spots more, aggressive fewer (docs/ITILA2.md). Off: a set number of copies, 2 to 4 by how common the call's pattern is.",
   validation_gates: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
   call_source: "Calls known from this list score higher in validation: SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster.",
+  telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
+  details: "This machine's setup and health in one report: copy it into a support request. It is also written to the server log and to logs/diagnostics_<time>.txt. No join code, passwords, paths or operator name.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
   call_source_gates: "A call not on this list needs one more read (gate 3): SCP, calls RBN skimmers heard in the last days, or those plus the SKCC roster. None: no list.",
 };
@@ -70,9 +72,10 @@ const WINDOWS = [[60, "60 s"], [30, "30 s"], [20, "20 s"], [10, "10 s"]];
   // the dialog's header; its ? button shows help
 const NEWS_SHOWN = 4;  // What's new entries shown in the dialog; the guide has them all
 const NOTHING = '<span class="nothing">(nothing decoded)</span>';  // a path whose window decoded no text
-const DECODED = ["both", "wide", "narrow", "lowest"];
-const DECODED_LABELS = ["Both", "Wide", "Narrow", "Lowest cost"];  // which readings of each window the panel shows
-const ZOOM_STEPS = [["Full", 1], ["Half", 2], ["Quarter", 4], ["Max", 0]];  // the zoom button: name and fraction of the band (0: the deepest)
+const DECODED = ["wide", "narrow", "both", "lowest"];
+const DECODED_LABELS = ["Wide", "Narrow", "Both", "Best"];  // which readings of each window the panel shows
+const ZOOM_STEPS = [["Full", 1], ["Half", 2], ["Quarter", 4], ["10 kHz", 0, 10], ["5 kHz", 0, MIN_SPAN_KHZ]];  // the zoom button: name, fraction of the band or (0) a span in kHz
+const TICK_TAP_PX = 4;  // a tap on the frequency scale this close to a tick picks the tick
 const ZOOM_MATCH = 0.05;  // a view within 5% of a step's span is at that step
 const DETAIL_MATCH_KHZ = 0.06;
 const WHY_MATCH_KHZ = 1.0;  // a spot's reason holds within this of it, as the rule's gates 9 and 10 count a frequency
@@ -88,6 +91,8 @@ const STORE = "sparkgap.web.";
 
 const $ = id => document.getElementById(id);
 const now = () => Date.now() / 1000;
+const MONITOR_MATCH_KHZ = 0.05;  // a monitor message for the pick: the node opened it where we asked
+const MONITOR_CHARS = 2000;      // the LIVE line keeps this much of the monitor's copy
 const esc = s => s.replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const baseCall = word => word.split("/").reduce((a, b) => (b.length > a.length ? b : a), "");
 const RUNNER_KEEP_S = 600;   // a split runner found by its sign labels its frequency this long (the spot rule's REPEAT_S)
@@ -133,6 +138,7 @@ class Instance {
     this.selKhz = null;
     this.selCall = "";
     this.why = null;  // the node's answer for the picked call: { call, text }
+    this.mon = null;  // Live Monitor: the monitor's copy of the pick, { khz, text, live }
     this.whyId = 0;
     this.since = 0;  // when this console last connected (status page)
     this.reconnects = 0;
@@ -240,6 +246,7 @@ class Instance {
       }
       if (!this.bands[this.band]) this.band = 0;
       this.subscribe();  // now the band on screen is known: only its spectrum is computed and sent
+      if (this.selKhz > 0 && !this.monClosed) this.sendMonitor();  // a reconnect reopens our pick; no pick leaves another browser's monitor open
       this.windows = []; this.spots.clear(); this.signals.clear(); this.recent.clear(); this.runners.clear();
       this.on("hello");
     } else if (m.type === "snapshot") {
@@ -258,6 +265,15 @@ class Instance {
     } else if (m.type === "status") {
       this.status = m;
       this.on("status");
+    } else if (m.type === "monitor") {
+      if (this.monClosed || this.selKhz === null || Math.abs(m.khz - this.selKhz) > MONITOR_MATCH_KHZ) return;  // closed, or another console's pick
+      const mon = this.mon && Math.abs(this.mon.khz - m.khz) <= MONITOR_MATCH_KHZ ? this.mon : { khz: m.khz, text: "" };
+      const kept = m.back > 0 ? mon.text.split(" ").slice(0, -m.back).join(" ") : mon.text;  // a split call joined
+      if (m.text) mon.text = (kept ? kept + " " : "") + m.text;
+      mon.text = mon.text.slice(-MONITOR_CHARS);
+      mon.live = m.live || "";
+      this.mon = mon;
+      this.on("detail");
     } else if (m.type === "why_result" && m.id === this.whyId) {
       this.why = { call: m.call, text: m.ok ? m.message : "" };
       this.on("detail");
@@ -486,7 +502,17 @@ class Instance {
     });
   }
 
-  select(khz, call) { this.selKhz = khz; this.selCall = call; this.askWhy(); this.on("detail"); }
+  select(khz, call) {
+    if (khz !== this.selKhz) this.mon = null;
+    this.monClosed = false;  // a pick, even the same one, opens the monitor again
+    this.selKhz = khz; this.selCall = call; this.sendMonitor(); this.askWhy(); this.on("detail");
+  }
+
+  // Live Monitor: the node decodes the picked frequency as it is sent (an older node ignores this)
+  sendMonitor() {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.ws.send(JSON.stringify({ type: "monitor", khz: this.selKhz > 0 ? this.selKhz : null }));
+  }
 
   // a picked call heard but not spotted: ask the node which gate stopped it (an older node does not answer)
   askWhy() {
@@ -564,6 +590,11 @@ class Instance {
     const db = level * this.dbUnit;
     if (best < 0 || db < PEAK_MIN_DB) return null;
     return [(this.firstHz + (best + 0.5) * this.hzPerBin) / 1000, db];
+  }
+
+  // LIVE text: every call-shaped word bold, as the windows show the picked call
+  liveMarked(text) {
+    return esc(text).split(" ").map(w => (CALL_RE.test(baseCall(w)) ? `<b>${w}</b>` : w)).join(" ");
   }
 
   marked(text, call) {
@@ -940,7 +971,7 @@ class ServerLink {
       const names = new Set((m.instances || []).map(i => i.name));
       const radioNames = new Set((m.instances || []).map(i => i.radio));  // a radio's Node options stay while it has receivers
       dropPending(this.server.address, name => !names.has(name) && !name.startsWith("+add:") && !(name.startsWith("+node:") && radioNames.has(name.slice(6))));
-      serverCopies(this.server); renderSettings(); renderState();
+      serverCopies(this.server); renderSettings(); renderState(); renderPause();
     }
     else if (m.type === "server_result" && this.waiting.has(m.id)) { this.waiting.get(m.id)(m); this.waiting.delete(m.id); }
     else if (m.type === "log" && Array.isArray(m.lines)) {
@@ -1353,6 +1384,8 @@ function renderStation() {
 }
 
 function yOf(khz, h) { return (wf.hi - khz) / Math.max(0.001, wf.hi - wf.lo) * h; }
+// the frequency scale's tick spacing in kHz for a span on screen
+function tickStep(span) { return span > 200 ? 5 : 1; }
 
 function renderTicks() {
   const c = $("ticks"), w = c.clientWidth, h = c.clientHeight, dpr = window.devicePixelRatio || 1;
@@ -1363,7 +1396,7 @@ function renderTicks() {
   if (wf.hi <= wf.lo) return;
   ctx.font = "11px 'IBM Plex Mono', ui-monospace, monospace";
   ctx.textBaseline = "middle";
-  const span = wf.hi - wf.lo, every = span > 40 ? 10 : span > 10 ? 5 : 1, step = span > 200 ? 5 : 1;
+  const span = wf.hi - wf.lo, every = span > 40 ? 10 : span > 10 ? 5 : 1, step = tickStep(span);
   for (let k = Math.ceil(wf.lo / step) * step; k <= wf.hi; k += step) {
     const y = Math.round(yOf(k, h)) + 0.5, major = k % every === 0;
     ctx.strokeStyle = cs.getPropertyValue(major ? "--muted" : "--edge").trim();
@@ -1385,7 +1418,7 @@ function renderLadder() {
     const chip = document.createElement("div");
     chip.className = "chip" + (it.spot ? " spot" : "") + (it.call ? " call" : "") + (Math.abs(app.selectedKhz - it.khz) < 0.05 ? " sel" : "");
     chip.style.top = (y - 11) + "px";
-    chip.innerHTML = `<span class="cd"></span><span class="cc">${esc(it.call || it.khz.toFixed(2))}</span><span class="cw">${it.wpm ? Math.round(it.wpm) : ""}</span>`;
+    chip.innerHTML = `<span class="cd"></span><span class="cc">${esc(it.call || it.khz.toFixed(1))}</span><span class="cw">${it.wpm ? Math.round(it.wpm) : ""}</span>`;
     chip.onclick = () => pick(it.khz, it.call);
     box.appendChild(chip);
   }
@@ -1399,19 +1432,25 @@ function zoomTo(span, at) {
   wf.setView(a - f * span, a - f * span + span);
 }
 
-// the zoom step the view is at (index into ZOOM_STEPS), or -1 between steps
+// a zoom step's span in kHz: a fraction of the band, or a fixed span (no wider than the band)
+function stepSpan(full, st) { return st[1] ? full / st[1] : Math.min(st[2], full); }
+// the zoom steps of a band this wide: each narrower than the one before (a 24 kHz band has no 10 kHz step)
+function zoomSteps(full) {
+  const out = [];
+  for (const st of ZOOM_STEPS) if (!out.length || stepSpan(full, st) < stepSpan(full, out[out.length - 1]) * (1 - ZOOM_MATCH)) out.push(st);
+  return out;
+}
+// the zoom step the view is at (index into zoomSteps), or -1 between steps
 function zoomStep(i) {
   const full = i.highKhz - i.lowKhz, span = wf.hi - wf.lo;
-  return ZOOM_STEPS.findIndex(([, d]) => Math.abs(span - stepSpan(full, d)) <= stepSpan(full, d) * ZOOM_MATCH);
+  return zoomSteps(full).findIndex(st => Math.abs(span - stepSpan(full, st)) <= stepSpan(full, st) * ZOOM_MATCH);
 }
-// a zoom step's span in kHz: a fraction of the band, or the deepest zoom
-function stepSpan(full, d) { return d ? full / d : Math.min(MIN_SPAN_KHZ, full); }
 
 function renderView() {
   const i = inst(), full = i ? i.highKhz - i.lowKhz : 0, span = wf.hi - wf.lo;
-  // the button names the zoom: its step (Full, Half, Quarter, Max), else how many times in (6×)
+  // the button names the zoom: its step (Full, Half, Quarter, 10 kHz, 5 kHz), else how many times in (6×)
   const k = i && full > 0 ? zoomStep(i) : 0, times = full > 0 && span > 0 ? full / span : 1;
-  $("full").textContent = k >= 0 ? ZOOM_STEPS[k][0] : `${times < 10 ? Math.round(times * 10) / 10 : Math.round(times)}\u00d7`;
+  $("full").textContent = k >= 0 ? zoomSteps(full)[k][0] : `${times < 10 ? Math.round(times * 10) / 10 : Math.round(times)}\u00d7`;
   $("range").textContent = wf.hi > wf.lo ? `${wf.lo.toFixed(1)} – ${wf.hi.toFixed(1)} kHz` : "";
   const s = $("span");
   s.max = Math.max(3, full);
@@ -1444,11 +1483,11 @@ function readings(r, mode) {
 
 function renderDetail() {
   const i = inst(), d = i && app.selectedKhz > 0 ? i.detail : null;
-  $("dTitle").textContent = d ? d.call || d.khz.toFixed(2) : "Pick a signal";
+  $("dTitle").textContent = d ? d.call || d.khz.toFixed(1) : "Pick a signal";
   const pill = $("dPill");
   pill.hidden = !d;
   if (d) { pill.textContent = d.spotted ? "SPOTTED" : "HEARD"; pill.className = "pill" + (d.spotted ? " spot" : ""); }
-  $("dKhz").textContent = d ? d.khz.toFixed(2) : "-";
+  $("dKhz").textContent = d ? d.khz.toFixed(1) : "-";  // the dialled frequency, as a spot shows it; the monitor keeps the measured one
   $("dWpm").textContent = d && d.wpm ? Math.round(d.wpm) : "-";
   $("dSnr").textContent = d && d.snr ? Math.round(d.snr) + " dB" : "-";
   $("dWhy").hidden = !(d && d.why);
@@ -1458,6 +1497,13 @@ function renderDetail() {
   // both decodes of each window: wide filter on top, narrow dimmed
   $("dShow").textContent = DECODED_LABELS[DECODED.indexOf(app.decoded)] || "Both";
   $("dCopy").hidden = !(d && d.windows.length);
+  const mon = d && i.mon;  // Live Monitor: the words as sent, the one being sent dimmed
+  $("dLive").hidden = !mon;
+  $("dLiveHead").hidden = !mon;
+  const live = mon ? `${i.liveMarked(mon.text)}${mon.live ? ` <span class="live">${i.liveMarked(mon.live)}</span>` : ""}` : "";
+  const sel = window.getSelection();  // a selection in the LIVE text holds it still until it is cleared
+  const held = sel && !sel.isCollapsed && $("dLiveText").contains(sel.anchorNode);
+  if (!held && $("dLiveText").innerHTML !== live) $("dLiveText").innerHTML = live;
   $("dWins").innerHTML = (d ? d.windows : []).map(r => {
     const rs = readings(r, app.decoded);
     // with both shown, the lower timing cost is marked (a tie or no fit marks neither)
@@ -1476,6 +1522,7 @@ function renderStatus() {
   const rec = i && s && s.recording;  // the server is writing IQ: REC in the header
   $("rec").hidden = !rec;
   $("rec").title = rec ? `Recording IQ to ${rec.file}` : "";
+  renderPause();
   const items = [["Load", s.cpu !== undefined && s.cpu !== null ? s.cpu + "%" : "-"], ["Memory", s.rss_mb ? s.rss_mb + " MB" : "-"],
     ["Bins", s.bins !== undefined ? s.bins : "-"], ["Spots", s.spots !== undefined ? s.spots : "-"],
     ["Decoder", i && i.hello.decoder ? i.hello.decoder : "-"], ["Server Build", i && i.hello.build ? i.hello.build : "-"],
@@ -1568,8 +1615,15 @@ const dot = state => `<span class="dot ${state === "running" ? "run" : state ===
 // a radio's RBN upload as the node line shows it
 const upMode = m => ({ off: "Off", dry: "Dry", live: "Live" }[m || "off"] || String(m));
 // the feeder's state alone, as sparkgap.sh status shows it: off, signed in, or what is wrong
+// rbn_upload: what each is called, whether a feeder of ours runs, and what a receiver takes at its start
+const UPLOADS = { off: "Off", dry: "Dry", live: "Live", "aggregator-cq-only-on": "Aggregator CQ only on", "aggregator-cq-only-off": "Aggregator CQ only off" };
+const uploadName = mode => UPLOADS[mode] || UPLOADS.off;
+const feederRuns = mode => mode === "dry" || mode === "live";
+const allSpots = mode => mode === "aggregator-cq-only-off";
+const MODE_UPLOADS = { direct: ["off", "dry", "live"], aggregator: ["aggregator-cq-only-on", "aggregator-cq-only-off"] };  // rbn_mode, radios.py
+
 function feederState(f, mode) {
-  if (!mode || mode === "off") return "off";
+  if (!feederRuns(mode)) return "off";
   if (!f) return '<span class="bad">not running</span>';
   const errs = Number(f.errors) || 0;
   if (errs) return `<span class="bad">${errs} error${errs > 1 ? "s" : ""}</span>`;
@@ -1770,7 +1824,7 @@ function leftPaneHtml(pick) {
           + `<span class="rxsub">${esc(st)}${esc(open)}${esc(spots)}</span></button>`;
       }).join("");
       const pend = app.pending[pendKey(sv, i.name)];
-      const band = (i.receivers && i.receivers.length ? i.receivers.map(r => r.band).join(", ") : String(i.band || ""));
+      const band = (i.receivers && i.receivers.length ? i.receivers.map(r => r.band).join(", ") : String(i.band || "")) + khzOf(i.sample_rate);
       return `<button class="navrx${is("rx", i.name) ? " on" : ""}" data-act="pick" data-server="${k}" data-kind="rx" data-pick="${esc(i.name)}">`
         + `<span class="rxtop">${dot(i.busy ? "busy" : i.state)}<b>${esc(i.name)}</b><span class="rxband">${esc(band)}</span>${pend ? '<span class="pdot" title="change not applied"></span>' : ""}<span class="chev">›</span></span>`
         + `<span class="rxsub">${esc(i.busy ? `${i.busy}...` : i.state)}</span></button>`;
@@ -1784,7 +1838,7 @@ function leftPaneHtml(pick) {
       if (!mine.length && !files.some(f => f.name === r.name)) continue;
       mine.forEach(i => shown.add(i.name));
       if (!only(k, r.name)) continue;
-      const f = r.feeder, up = (r.rbn_upload || "off") !== "off", runs = mine.some(i => i.state === "running");
+      const f = r.feeder, up = feederRuns(r.rbn_upload), runs = mine.some(i => i.state === "running");
       const linked = radioLink(seat, r.name), hp = r.type === "hpsdr";
       const radioState = linked === "up" || (hp && runs) ? "running" : linked === "down" || !linked ? "stopped" : "busy";
       const ok = !up || (f && !Number(f.errors) && f.registered);  // the feeder, where it uploads
@@ -1792,7 +1846,7 @@ function leftPaneHtml(pick) {
       blocks.push(`<div class="navradio">`
         + card("radio", r.name, `${dot(radioState)}<b>Radio</b><span class="rxband">${esc(r.model || TYPE_NAMES[r.type] || r.type || "")}</span>`, esc(r.address || ""))
         + card("node", r.name, `${dot(nodeState)}<b>Node</b><span class="rxband">${esc(r.callsign || "no spotter ID")}</span>`,
-          esc(`RBN Upload: ${r.rbn_upload || "off"}${f && up ? ` · ${Number(f.sent) || 0} sent` : ""}`)
+          esc(`RBN Upload: ${uploadName(r.rbn_upload)}${f && up ? ` · ${Number(f.sent) || 0} sent` : ""}`)
           + (nodeRecording(seat, r.name) ? ' · <span class="warn">recording</span>' : ""))
         + `<div class="navhead">RECEIVERS</div>${mine.map(rxItem).join("")}`
         + addItem(k, seat, r.name, is("add", r.name))
@@ -1961,8 +2015,10 @@ function nodePaneHtml(k, sv, name) {
   const pend = srvPend(sv, r.name), users = (seat.instances || []).filter(i => i.radio === r.name);
   const field = (label, key, value, ph) => setupRow(label, `<input class="finput short${key in pend ? " pend" : ""}" data-node="${key}" data-server="${k}" data-radio="${esc(r.name)}" value="${esc(key in pend ? pend[key] : value || "")}" placeholder="${esc(ph)}" spellcheck="false">`);
   const mode = pend.rbn_upload || r.rbn_upload || "off", f = ((seat.radios || []).find(x => x.name === r.name) || {}).feeder;
-  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${["off", "dry", "live"].map(m =>
-    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${m}</span>`).join("")}</div>`;
+  const rbnMode = r.rbn_mode === "aggregator" ? "aggregator" : "direct", choices = MODE_UPLOADS[rbnMode];
+  const upload = `<div class="seg${"rbn_upload" in pend ? " pend" : ""}">${choices.map(m =>
+    `<span data-act="srvpick" data-server="${k}" data-radio="${esc(r.name)}" data-key="rbn_upload" data-v="${m}"${m === mode ? ' class="on"' : ""}>${UPLOADS[m].replace("Aggregator ", "")}</span>`).join("")}</div>`;
+  const stray = choices.includes(mode) ? "" : `<div class="fhint bad">rbn_upload ${esc(mode)} is not ${rbnMode === "aggregator" ? "an aggregator" : "a direct"} choice: pick one</div>`;
   const proc = r.type === "hpsdr" && users.length === 1 ? users[0] : null;  // a Web-888: one skimmer for every receiver
   const sk = proc ? receiverPaneHtml(k, sv, proc, null, "node") : users.length ? nodeOptionsHtml(k, sv, r.name, users) : null;
   return `<div class="phead"><span class="ptitle">${esc(r.callsign || "Node")}</span>${sk && sk.dot ? dot(sk.dot) : ""}`
@@ -1971,8 +2027,9 @@ function nodePaneHtml(k, sv, name) {
     + field("Spotter ID", "callsign", r.callsign, "the callsign RBN shows (N0CALL-2)")
     + field("Grid", "grid", r.grid, "EM12 or EM12ub")
     + field("Operator", "op_name", r.op_name, "the operator's name")
-    + setupRow("RBN upload", upload, users.length ? "dry logs what it would post; only the feeder restarts" : "used once it has receivers")
-    + setupRow("Feeder", `${feederState(f, r.rbn_upload)}${f && (r.rbn_upload || "off") !== "off" ? esc(` · ${Number(f.sent) || 0} spots sent`) : ""}`)
+    + setupRow("RBN upload", upload + stray, stray ? "" : !users.length ? "used once it has receivers"
+      : rbnMode === "aggregator" ? "No feeder; CQ only off adds calls heard, tagged DE, and restarts the receivers" : "Dry logs what it would post; only the feeder restarts")
+    + (String(r.rbn_upload).startsWith("aggregator") ? "" : setupRow("Feeder", `${feederState(f, r.rbn_upload)}${f && feederRuns(r.rbn_upload) ? esc(` · ${Number(f.sent) || 0} spots sent`) : ""}`))
     + (sk ? sk.rows.join("") : "") + `</div>` + (sk ? `<div class="fentries">${sk.entries}</div>` : "");
 }
 
@@ -2044,19 +2101,21 @@ function srvPick(sv, radio, key, value) {
   if (!Object.keys(p).length) delete all[id];
 }
 
-// what Apply does to a radio's pending settings: [words, the receivers it restarts, feeder restart]
+// what Apply does to a radio's pending settings: [words, the receivers it restarts, feeder restart, whether the page restarts the receivers (else the server does)]
 function srvPlan(sv, radio) {
   const p = srvPend(sv, radio), seat = sv.link.seat || {};
   const running = (seat.instances || []).filter(i => i.radio === radio && i.state === "running").map(i => i.name);
   const node = "callsign" in p || "grid" in p;
-  const feeder = !node && running.length > 0 && ("op_name" in p || "rbn_upload" in p);
+  const r = ((seat && seat.radio_files) || []).find(x => x.name === radio) || {};
+  const heard = "rbn_upload" in p && allSpots(p.rbn_upload) !== allSpots(r.rbn_upload);  // the server restarts them
+  const feeder = !node && !heard && running.length > 0 && ("op_name" in p || "rbn_upload" in p);
   const label = { callsign: "spotter ID", grid: "grid", op_name: "operator", rbn_upload: "RBN upload", name: "name" };
-  return [Object.entries(p).map(([key, v]) => `${label[key]} ${v}`).join(", "), node ? running : [], feeder];
+  return [Object.entries(p).map(([key, v]) => `${label[key]} ${key === "rbn_upload" ? uploadName(v) : v}`).join(", "), node || heard ? running : [], feeder, node && !heard];
 }
 
 // Apply: write the node settings and the upload mode, then restart what they need (one step)
 async function srvApply(sv, radio) {
-  const link = sv.link, p = { ...srvPend(sv, radio) }, [, restart, feeder] = srvPlan(sv, radio), id = `${sv.address}|${radio}`;
+  const link = sv.link, p = { ...srvPend(sv, radio) }, [, restarts, feeder, node] = srvPlan(sv, radio), restart = node ? restarts : [], id = `${sv.address}|${radio}`;
   const r = ((link.seat && link.seat.radio_files) || []).find(x => x.name === radio) || {};
   const refused = res => { (app.srvError || (app.srvError = {}))[id] = res.error || "refused"; renderSettings(); };  // shown in Setup
   const was = radio;
@@ -2075,7 +2134,10 @@ async function srvApply(sv, radio) {
   }
   for (const n of restart) { await seatRequest(link, "stop", n); await seatRequest(link, "start", n); }
   const first = ((link.seat && link.seat.instances) || []).find(i => i.radio === radio || i.radio === was);  // a rename: the snapshot may still say the old name
-  if (first && ("rbn_upload" in p || feeder)) await seatRequest(link, "set", first.name, { rbn_upload: p.rbn_upload || r.rbn_upload || "off" });
+  if (first && ("rbn_upload" in p || feeder)) {
+    const res = await link.request("set", first.name, { rbn_upload: p.rbn_upload || r.rbn_upload || "off" });
+    if (!res.ok) return refused(res);
+  }
   delete (app.srvPending || {})[`${sv.address}|${radio}`];
   renderSettings();
 }
@@ -2097,6 +2159,53 @@ function downloadsHtml(seat, k) {
     + `<div class="dlist mono">${["file", "records", "downloaded", "location"].map(h => cell(h, "dlhead")).join("")}${rows}</div></section>`;
 }
 
+// each receiver's telnet port, changed one at a time: {address|receiver: typed port}
+function telnetHtml(k, sv) {
+  const list = (sv.link.seat && sv.link.seat.instances) || [], draft = app.telnetDraft || {}, errs = app.telnetError || {};
+  if (!list.length) return "";
+  const rows = list.map(i => {
+    const id = `${sv.address}|${i.name}`, v = draft[id] ?? String(i.telnet_port ?? "");
+    return setupRow(esc(i.name), `<input class="finput short" type="number" min="1024" max="65535" data-telnet="${esc(i.name)}" data-server="${k}" value="${esc(v)}">`
+      + `<button class="btn small primary" data-act="telnetapply" data-server="${k}" data-name="${esc(i.name)}"${id in draft ? "" : " disabled"}>Apply</button>`,
+      errs[id] ? `<span class="bad">${esc(errs[id])}</span>` : "");
+  }).join("");
+  return `<section class="psection"><div class="psec" title="${esc(HINTS.telnet)}"><span class="psectitle">Telnet ports</span></div><div class="form">${rows}</div></section>`;
+}
+
+async function telnetApply(sv, name) {
+  const id = `${sv.address}|${name}`, port = Number((app.telnetDraft || {})[id]);
+  const res = await sv.link.request("set", name, { telnet_port: port });
+  if (res.ok) { delete app.telnetDraft[id]; delete (app.telnetError || {})[id]; }
+  else (app.telnetError || (app.telnetError = {}))[id] = res.error || "refused";
+  renderSettings();
+}
+
+// the report as the page shows it: its title and section bars bold (the text copied stays plain)
+const diagHtml = text => String(text).split("\n").map(l => /^(SparkGap diagnostics|━━ )/.test(l) ? `<b>${esc(l)}</b>` : esc(l)).join("\n");
+
+// Help's Diagnostics: the report from the server in use, in its own dialog with Copy (cdub89/SparkGap#73)
+function openDiagnostics() {
+  const sv = app.servers.find(x => x.link && x.link.state === "live") || app.servers.find(x => x.link);
+  $("diagModal").hidden = false; $("diagCopy").disabled = true; $("diagCopy").textContent = "Copy";
+  $("diagText").textContent = ""; $("diagNote").textContent = sv ? "gathering..." : "no SparkGap server connected";
+  app.diagText = "";
+  if (!sv) return;
+  sv.link.request("details", "details").then(res => {
+    if (!res.ok) { $("diagNote").textContent = res.error || "refused"; return; }
+    app.diagText = res.message || ""; $("diagText").innerHTML = diagHtml(app.diagText);
+    $("diagNote").textContent = "also written to the server's logs folder"; $("diagCopy").disabled = false;
+  });
+}
+
+// Details (cdub89/SparkGap#73): the setup and health report to copy into a support request
+function detailsHtml(k) {
+  const d = (app.details || {})[k], failed = (app.detailsError || {})[k];
+  return `<section class="psection"><div class="psec" title="${esc(HINTS.details)}"><span class="psectitle">Details</span><span class="grow"></span>`
+    + `<button class="btn small" data-act="details" data-server="${k}"${d === null ? " disabled" : ""}>${d === null ? "Gathering..." : "Show details"}</button>`
+    + (d ? `<button class="btn small" data-act="copydetails" data-server="${k}">Copy</button>` : "") + `</div>`
+    + (failed ? `<div class="small err">${esc(failed)}</div>` : d ? `<pre class="console mono diagtext">${diagHtml(d)}</pre>` : "") + `</section>`;
+}
+
 function serverPaneHtml(k, sv) {
   const a = sv.link, host = `${(a.hello && a.hello.host) || sv.address}${a.hello && a.hello.build ? ` (${a.hello.build})` : ""}`;
   const lines = (a.log || []).map(l => `<div class="cl ${l.level === "ERROR" || l.level === "CRITICAL" ? "bad" : l.level === "WARNING" ? "warn" : ""}">`
@@ -2106,7 +2215,9 @@ function serverPaneHtml(k, sv) {
     + `<button class="btn small" data-act="editserver" data-server="${k}">Edit</button><button class="btn small" data-act="removeserver" data-server="${k}">Remove</button></div>`
     + sec(`<div class="psec"><span class="psectitle">Join code</span></div>${joinCodeRow(sv)}`)
     + sec(addRadioHtml(k, sv))
+    + telnetHtml(k, sv)
     + downloadsHtml(a.seat, k)
+    + detailsHtml(k)
     + sec(`<div class="psec"><span class="psectitle">Log</span></div><div class="console mono" data-console="r${k}">${lines || '<div class="cl faint">nothing logged yet</div>'}</div>`);
 }
 
@@ -2117,6 +2228,10 @@ function radioLink(seat, radio) {
   if (st.state !== "running" || st.live === "halted" || st.live === "stopped") return "down";
   return st.live === "live" ? "up" : !st.live || st.live === "connecting" ? "first" : "wait";  // no report yet: connecting
 }
+
+// " at 96 kHz": an HPSDR radio's one sample rate, from its process (cdub89/SparkGap#70)
+const khzOf = rate => (rate ? ` at ${Math.round(rate / 1000)} kHz` : "");
+const rateOf = (seat, radio) => khzOf(((seat.instances || []).find(x => x.radio === radio && x.receiver_list) || {}).sample_rate);
 
 // the radio across the top of the dialog: the picked receiver's (or the first) radio
 function radioHeadHtml(pick) {
@@ -2135,7 +2250,7 @@ function radioHeadHtml(pick) {
   const inUse = mine.reduce((n, x) => n + ((x.receivers || []).length || 1), 0);
   const pans = ((seatOf.stations || []).find(x => x.radio === r.name) || {}).pans ?? running;  // the radio's count, other clients' pans too
   const facts = [r.model || r.type, r.address, r.num_scu ? `${r.num_scu} SCU` : "", r.max_panadapters ? `${pans} of ${r.max_panadapters} pans in use` : "",
-    r.type === "hpsdr" && r.board_id ? `board ${r.board_id}` : "", r.type === "hpsdr" && r.receivers ? `${inUse} of ${r.receivers} receivers in use` : ""].filter(Boolean);
+    r.type === "hpsdr" && r.board_id ? `board ${r.board_id}` : "", r.type === "hpsdr" && r.receivers ? `${inUse} of ${r.receivers} receivers in use${rateOf(seatOf, r.name)}` : ""].filter(Boolean);
   const state = radioLink(seatOf, r.name);
   const link = { up: '<span class="good">Connected</span>', down: '<span class="bad">Not connected</span>', wait: '<span class="warn">Reconnecting</span>', first: '<span class="warn">Connecting</span>' }[state]
     || (r.type === "hpsdr" ? (running ? '<span class="good">Running</span>' : '<span class="muted">Stopped</span>') : "");
@@ -2294,6 +2409,27 @@ function pickSetting(link, name, key, value) {
   renderSettings();
 }
 
+// Pause and Play: no new bins on any receiver of the shown copy's server, while the operator transmits
+function pauseLink() {
+  const i = inst(), link = i && i.server && i.server.link;
+  return link && link.state === "live" ? link : null;
+}
+function renderPause() {
+  const link = pauseLink(), on = !!(link && link.seat && link.seat.paused), b = $("pause");
+  b.hidden = !link;
+  $("paused").hidden = !on;
+  b.textContent = on ? "▶" : "⏸";
+  b.title = on ? "Play: new bins open again" : "Pause: no new bins on any receiver while you transmit";
+  b.classList.toggle("on", on);
+}
+async function togglePause() {
+  const link = pauseLink();
+  if (!link) return;
+  const on = !(link.seat && link.seat.paused);
+  if (await seatRequest(link, "pause", "pause", { on }) && link.seat) link.seat.paused = on;
+  renderPause();
+}
+
 // a request to the server; what it does shows in the server log, and so in the footer
 async function seatRequest(link, cmd, name, settings) {
   const r = await link.request(cmd, name, settings);
@@ -2435,12 +2571,16 @@ function closeSettings() { $("modal").hidden = true; app.editing = -2; app.form 
 // ---- input ----
 
 function bindInput() {
+  $("pause").onclick = togglePause;
   $("gear").onclick = () => {
     if (!$("modal").hidden) return closeSettings();
     app.mode = "radios";
     openSettings();
   };
   $("helpBtn").onclick = () => { app.mode = app.mode === "help" ? "radios" : "help"; renderSettings(); };
+  $("diagLink").onclick = e => { e.preventDefault(); openDiagnostics(); };   // the settings header, beside the theme toggle
+  $("diagClose").onclick = () => { $("diagModal").hidden = true; };
+  $("diagCopy").onclick = () => copyText(app.diagText || "").then(ok => { $("diagCopy").textContent = ok ? "Copied" : "Copy failed"; });
   $("radiosBody").onclick = e => {
     if (e.target.closest('[data-act="code"], [data-act="copycode"]')) return;  // the dialog's own handler
     const sp = e.target.closest('[data-act="srvpick"], [data-act="srvapply"], [data-act="srvcancel"]');
@@ -2450,6 +2590,22 @@ function bindInput() {
       if (sp.dataset.act === "srvpick") srvPick(sv, sp.dataset.radio, sp.dataset.key, sp.dataset.v);
       else if (sp.dataset.act === "srvapply") { srvApply(sv, sp.dataset.radio); return; }
       else { if (document.activeElement) document.activeElement.blur(); delete (app.srvPending || {})[`${sv.address}|${sp.dataset.radio}`]; }
+      renderSettings();
+      return;
+    }
+    const tp = e.target.closest('[data-act="telnetapply"]');
+    if (tp) { const sv = app.servers[Number(tp.dataset.server)]; if (sv && sv.link) { tp.disabled = true; telnetApply(sv, tp.dataset.name); } return; }
+    const dt = e.target.closest('[data-act="details"], [data-act="copydetails"]');
+    if (dt) {
+      const k = Number(dt.dataset.server), sv = app.servers[k], all = app.details || (app.details = {});
+      if (dt.dataset.act === "copydetails") { copyText(all[k] || "").then(ok => { dt.textContent = ok ? "Copied" : "Copy failed"; }); return; }
+      if (!sv || !sv.link) return;
+      const errs = app.detailsError || (app.detailsError = {});
+      all[k] = null; delete errs[k];   // gathering
+      sv.link.request("details", "details").then(res => {   // a failure is shown, never copied as a report
+        if (res.ok) all[k] = res.message || ""; else { delete all[k]; errs[k] = res.error || "refused"; }
+        renderSettings();
+      });
       renderSettings();
       return;
     }
@@ -2518,6 +2674,14 @@ function bindInput() {
   $("radiosBody").oninput = e => {
     const ds = e.target.dataset || {};
     if (ds.setup) (app.setupDraft || (app.setupDraft = {}))[ds.setup] = e.target.value;
+    if (ds.telnet) {  // typed back to its port: nothing to apply
+      const sv = app.servers[Number(ds.server)], id = sv && `${sv.address}|${ds.telnet}`, d = app.telnetDraft || (app.telnetDraft = {});
+      const i = sv && sv.link && ((sv.link.seat || {}).instances || []).find(x => x.name === ds.telnet);
+      if (!i) return;
+      if (e.target.value.trim() === String(i.telnet_port)) delete d[id]; else d[id] = e.target.value.trim();
+      const b = e.target.parentElement.querySelector('[data-act="telnetapply"]');
+      if (b) b.disabled = !(id in d);
+    }
     if (ds.node) { const sv = app.servers[Number(ds.server)]; if (sv && sv.link) srvPick(sv, ds.radio, ds.node, e.target.value); }
   };
   $("radioHead").onchange = e => {
@@ -2556,6 +2720,19 @@ function bindInput() {
     if (copy) copyText(copy.dataset.code).then(ok => { copy.textContent = ok ? "Copied" : "Copy failed"; });
   });
   $("dShow").onclick = () => { app.decoded = DECODED[(DECODED.indexOf(app.decoded) + 1) % DECODED.length]; save("decoded", app.decoded); renderDetail(); };
+  $("dLiveClear").onclick = () => {  // Clear closes the monitor and its pane; a pick opens it again
+    const i = inst();
+    if (i) {
+      i.mon = null; i.monClosed = true;
+      if (i.ws && i.ws.readyState === WebSocket.OPEN) i.ws.send(JSON.stringify({ type: "monitor", khz: null }));
+    }
+    $("dLiveText").innerHTML = "";
+    renderDetail();
+  };
+  $("dLiveCopy").onclick = () => copyText($("dLiveText").innerText).then(ok => {
+    $("dLiveCopy").textContent = ok ? "Copied" : "Copy failed";
+    setTimeout(() => { $("dLiveCopy").textContent = "Copy"; }, 1500);
+  });
   $("dCopy").onclick = () => copyText($("dWins").innerText).then(ok => {
     $("dCopy").textContent = ok ? "Copied" : "Copy failed";
     setTimeout(() => { $("dCopy").textContent = "Copy"; }, 1500);
@@ -2575,7 +2752,7 @@ function bindInput() {
     list.innerHTML = app.matches.map((m, n) => `<div class="match${n ? "" : " first"}" data-n="${n}">`
       + `<span class="cd" style="width:6px;height:6px;border-radius:50%;border:1px solid var(${m.spot ? "--accent" : "--faint"});background:${m.spot ? "var(--accent)" : "transparent"}"></span>`
       + `<span class="mono" style="width:90px;font-weight:600">${esc(m.label)}</span>`
-      + `<span class="mono muted" style="width:80px">${m.call ? m.khz.toFixed(2) : ""}</span>`
+      + `<span class="mono muted" style="width:80px">${m.call ? m.khz.toFixed(1) : ""}</span>`
       + `<span class="ago">${m.ago ? m.ago + " ago" : "go to"}</span></div>`).join("");
     list.hidden = !app.matches.length || document.activeElement !== search;
   };
@@ -2593,6 +2770,7 @@ function bindInput() {
   document.addEventListener("keydown", e => {
     // Ctrl-F finds a call on the main page; with Settings | Info open it is the browser's own find
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && $("modal").hidden) { e.preventDefault(); search.focus(); search.select(); }
+    else if (e.key === "Escape" && !$("diagModal").hidden) $("diagModal").hidden = true;   // the dialog on top first
     else if (e.key === "Escape" && !$("modal").hidden) closeSettings();
   });
 
@@ -2652,13 +2830,23 @@ function bindInput() {
   });
 
   $("span").oninput = e => zoomTo(Number(e.target.value), (wf.lo + wf.hi) / 2);
-  $("full").onclick = () => {  // the next step: Full, Half, Quarter of the band, Max, about the pick or the view's centre
+  $("full").onclick = () => {  // the next step: Full, Half, Quarter of the band, 10 kHz, 5 kHz, about the pick or the view's centre
     const i = inst();
     if (!i || !i.nBins) return;
-    const k = zoomStep(i), d = ZOOM_STEPS[k < 0 ? 0 : (k + 1) % ZOOM_STEPS.length][1];
-    if (d === 1) wf.setView(i.lowKhz, i.highKhz);
-    else zoomTo(stepSpan(i.highKhz - i.lowKhz, d), (wf.lo + wf.hi) / 2);
+    const full = i.highKhz - i.lowKhz, steps = zoomSteps(full), k = zoomStep(i), st = steps[k < 0 ? 0 : (k + 1) % steps.length];
+    if (st[1] === 1) wf.setView(i.lowKhz, i.highKhz);
+    else zoomTo(stepSpan(full, st), (wf.lo + wf.hi) / 2);
   };
+  // the frequency scale: a tap on a tick picks that kHz, else the nearest signal, else the frequency tapped
+  $("ladder").addEventListener("click", e => {
+    const i = inst(), lad = $("ladder");
+    if (!i || e.target.closest(".chip") || wf.hi <= wf.lo) return;
+    const h = lad.clientHeight, y = e.clientY - lad.getBoundingClientRect().top, span = wf.hi - wf.lo;
+    const khz = wf.hi - y / h * span, tick = Math.round(khz / tickStep(span)) * tickStep(span);
+    if (Math.abs(yOf(tick, h) - y) <= TICK_TAP_PX) { pick(tick, ""); return; }
+    const near = i.nearestSignal(khz, 10 / h * span);  // 10 px either side, as a tap on the waterfall
+    pick(near > 0 ? near : Math.round(khz * 10) / 10, "");
+  });
   window.addEventListener("resize", () => { wf.dirty = true; renderView(); });
 }
 
