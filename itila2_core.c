@@ -215,7 +215,7 @@ typedef struct {
     int     opts;              /* itila2_set_opts: ITILA2_HALF_EDGES, ITILA2_DEEP_GAPS, ITILA2_DESPECKLE_HALFDIT */
     double  raw_floor;         /* level_follow: the noise level of the envelope as received (its 20th percentile) */
     const double *deep_raw;    /* ITILA2_DEEP_GAPS, _HALFDIT: this decode's envelope as received, aligned with marks; else NULL */
-    double  win_sep;           /* this window's mark level over the noise in noise sigmas; NAN when not fitted */
+    double  win_sep;           /* this window's mark level over the noise in noise sigmas (of the envelope decoded); 0 before a fit */
 } itila_state_t;
 
 /* -------------------------------------------------------------------------
@@ -829,7 +829,8 @@ static double half_dit(const run_t *runs, int n_runs, double unit, const double 
 }
 
 /* ITILA2_HALFDIT_STRONG: halfdit where noise specks are rare.  Weak ARRL windows reach sep 4.4 (p95), a strong
- * hand-sent CQ 4.8 to 12 (narrow path, 2026-12-05). */
+ * hand-sent CQ 4.8 to 12 (narrow path, 2026-12-05).  sep is the decoded envelope's, rooted when weak: no weak ARRL
+ * window reaches 5.0 that way, 21 would on the linear envelope (2026-12-08). */
 #define HALFDIT_SEP_MIN 5.0
 static int despeckle_opts(const itila_state_t *st) {
     int o = st->opts;
@@ -1996,7 +1997,9 @@ itila_t itila_create(int sample_rate, double lpf_hz) {
 #define LEVEL_TAU_S  0.2
 #define LEVEL_FLOOR  0.10
 #define LEVEL_SCALE  0.55
-#define LEVEL_NOISE_X 8.0   /* floor at least 8x the noise (18 dB): noise is never stretched up */
+#define LEVEL_NOISE_X 8.0   /* floor at least 8x the noise (18 dB): noise is never stretched up.  On a rooted
+                             * window (itila2_adaptive) this makes it a constant gain, as meant: sqrt(8) there
+                             * lost middle 10 WPM 1.3 -> 10.1 and 3 CWT spots (2026-12-08) */
 static void level_follow(itila_state_t *st, const double *x, int n, double *y) {
     double nz  = percentile(x, n, 20.0, st->env_norm);
     double top = percentile(x, n, 97.0, st->env_norm);
@@ -2788,8 +2791,8 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
     return cut;
 }
 
-/* cdub89/SparkGap#76: ITILA2_HALF_EDGES, ITILA2_DEEP_GAPS, ITILA2_DESPECKLE_HALFDIT (config itila2_half_edges,
- * itila2_deep_gaps, itila2_despeckle_halfdit)
+/* cdub89/SparkGap#76: ITILA2_HALF_EDGES, ITILA2_DEEP_GAPS, ITILA2_DESPECKLE_HALFDIT, ITILA2_ONE_SPEED, ITILA2_HALFDIT_STRONG
+ * (config itila2_half_edges, itila2_deep_gaps, itila2_despeckle_halfdit, itila2_one_speed, itila2_halfdit_strong)
  * for this handle's decodes.  Returns 0, or -1 for no handle. */
 int itila2_set_opts(itila_t h, int opts) {
     itila_state_t *st = (itila_state_t*)h;

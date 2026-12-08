@@ -2872,7 +2872,7 @@ _adaptive = False   # config itila2_adaptive: one 100 Hz path whose window follo
 
 def _select_adaptive(on):
     """Config key itila2_adaptive (default off, cdub89/SparkGap#76): the itila2 scanner's 100 Hz path takes a boxcar
-    sized from the bin's SNR and speed (0.2 to 0.7 dit), square-rooted under 15 dB, and is the only path reported."""
+    sized from the bin's SNR and speed (0.2 to 0.7 dit), square-rooted under 8 dB (linear again over 11), and is the only path reported."""
     global _adaptive
     _adaptive = bool(on)
     if _adaptive:
@@ -4886,10 +4886,10 @@ class _ItilaScanner:
             st['ad_sqrt'] = self._sc._lib.itila_sc_adapt_bin(self._sc._h, _ct.c_double(f_hz),
                                                              env_w.ctypes.data_as(_ct.POINTER(_ct.c_double)),
                                                              _ct.c_int(n_drained), _ct.c_int(0)) == 1
-        if adaptive and st.get('ad_sqrt') and not os.environ.get('ITILA2_AD_NOSQRT'):   # SCREEN-ONLY toggle
+        if adaptive and st.get('ad_sqrt'):
             env100 = np.sqrt(np.maximum(env100, 0.0))
         for wide, h, env in ((0, st['h100'], env100), (1, st['h200'], env200)):
-            if h is None or h.value is None or (adaptive and wide and not os.environ.get('ITILA2_AD_BOTH')):
+            if h is None or h.value is None or (adaptive and wide):
                 continue
             env_c = np.ascontiguousarray(env[:n_drained], dtype=np.float64)
             ptr = env_c.ctypes.data_as(_ct.POINTER(_ct.c_double))

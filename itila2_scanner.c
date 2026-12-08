@@ -1156,8 +1156,6 @@ static void adapt_after(ScBin *b, const double *env_wide, int n, int wpm) {
     if (L < 1) L = 1;
     if (L > SC_AD_MAX - 1) L = SC_AD_MAX - 1;
     b->ad_len = L;
-    if (getenv("ITILA2_AD_LOG")) { FILE *fp = fopen(getenv("ITILA2_AD_LOG"), "a");
-        if (fp) { fprintf(fp, "adaptive %.1f Hz afc %+.1f snr %.1f dB wpm %d len %d sqrt %d\n", b->f_hz, b->afc_hz, 10.0 * log10(snr), wpm, L, b->ad_sqrt); fclose(fp); } }
 }
 
 /* Stages 2 and 3 for one 12 kHz sample of a bin: FIR2 (100/200 Hz paths) to 2 kHz, Hann and
@@ -1727,7 +1725,7 @@ int itila_sc_set_snr_marks(ItilaSc *sc, int on)
 /* itila2_retune: the n envelope samples being drained, rebuilt from the bin's 400 Hz wide path mixed to the
  * window's periodogram peak (within SC_RT_SPAN_HZ), boxcar ad_len long; the peak also moves AFC.  Caller holds lock. */
 static int retune_core(const float *rt, const unsigned char *blank, int ad_len, const double *env200,
-                       int n, double f_hz, double *out, double *df_out,
+                       int n, double *out, double *df_out,
                        const double *enbw_tab, double *pow_out, double *enbw_out)
 {
     int m = 2 * n, ok = 0;
@@ -1787,8 +1785,6 @@ static int retune_core(const float *rt, const unsigned char *blank, int ad_len, 
     for (int j = 1; j < n; j++) if (blank[j]) out[j] = out[j - 1];   /* the tone lock's hold */
     *df_out = df;
     ok = 1;
-    if (getenv("ITILA2_AD_LOG")) { FILE *fp = fopen(getenv("ITILA2_AD_LOG"), "a");
-        if (fp) { fprintf(fp, "retune %.1f Hz df %+.2f peak/median %.1f len %d\n", f_hz, df, peak / (pk[K] > 0 ? pk[K] : 1e-300), L); fclose(fp); } }
 out:
     free(re); free(im); free(pk); fft_plan_free(&p);
     return ok;
@@ -1808,7 +1804,7 @@ static void retune_afc(ItilaSc *sc, ScBin *b, double df)
 static double retune_env(ItilaSc *sc, ScBin *b, int n, double *out, double *pow_out)
 {
     double df = 0.0, enbw = 0.0;
-    if (retune_core(b->rt, b->blank, b->ad_len, b->env200, n, b->f_hz, out, &df, sc->rt_enbw, pow_out, &enbw))
+    if (retune_core(b->rt, b->blank, b->ad_len, b->env200, n, out, &df, sc->rt_enbw, pow_out, &enbw))
         retune_afc(sc, b, df);
     else memcpy(out, b->env100, (size_t)n * sizeof(double));
     return enbw;
@@ -2467,8 +2463,8 @@ void itila_sc_set_decoder(ItilaSc *sc,
     pthread_mutex_unlock(&sc->lock);
 }
 
-/* cdub89/SparkGap#76: itila2_half_edges and itila2_deep_gaps on every decoder handle this scanner makes
- * (itila2_set_opts).  Call before the first decode: handles already made keep theirs. */
+/* cdub89/SparkGap#76: the itila2_set_opts bits (itila2_half_edges, itila2_deep_gaps, itila2_despeckle_halfdit,
+ * itila2_one_speed, itila2_halfdit_strong) on every decoder handle this scanner makes.  Call before the first decode: handles already made keep theirs. */
 void itila_sc_set_dec_opts(ItilaSc *sc, int (*set_opts_fn)(void*, int), int opts) {
     pthread_mutex_lock(&sc->lock);
     sc->dec_set_opts = set_opts_fn;
@@ -2728,7 +2724,7 @@ static void dec_job(const ScDecRun *r, ScDecJob *j)
 {
     ItilaSc *sc = r->sc;
     j->enbw = 0.0;
-    if (j->rt_on && !retune_core(j->rt, j->blank, j->ad_len, j->env[1], r->win, j->f_hz, j->env[0], &j->df,
+    if (j->rt_on && !retune_core(j->rt, j->blank, j->ad_len, j->env[1], r->win, j->env[0], &j->df,
                                  sc->rt_enbw, r->use_pow ? j->pow[0] : NULL, &j->enbw))
         j->df = j->enbw = 0.0;
     if (j->sq)
@@ -3045,7 +3041,7 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
     int n = -1, ad_len = 0;
     float *rt = NULL;
     unsigned char *bl = NULL;
-    double *e2 = NULL, f_hz = 0.0;
+    double *e2 = NULL;
     if (!sc || max <= 0) return 0;
     pthread_mutex_lock(&sc->lock);
     ScBin *b = sc->mon;
@@ -3065,7 +3061,6 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
                 memcpy(bl, b->blank + at, (size_t)n);
                 memcpy(e2, b->env200 + at, (size_t)n * sizeof(double));
                 ad_len = b->ad_len;
-                f_hz = b->f_hz;
             } else {
                 free(rt); free(bl); free(e2);
                 rt = NULL; bl = NULL; e2 = NULL;
@@ -3075,7 +3070,7 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
     pthread_mutex_unlock(&sc->lock);
     if (rt) {
         double df;
-        retune_core(rt, bl, ad_len, e2, n, f_hz, env100, &df, NULL, NULL, NULL);   /* on failure env100 is left as read */
+        retune_core(rt, bl, ad_len, e2, n, env100, &df, NULL, NULL, NULL);   /* on failure env100 is left as read */
     }
     free(rt); free(bl); free(e2);
     return n;
