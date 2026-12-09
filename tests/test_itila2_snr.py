@@ -4,6 +4,7 @@ import ctypes
 import math
 import os
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -267,3 +268,59 @@ def test_c_decode_loop_reports_snr500_in_the_result_record() -> None:
         sc.itila_sc_free(h)
     got = [g for g in got if math.isfinite(g)]
     assert got and abs(float(np.median(got)) - true_db) <= 1.0
+
+
+def _retune_scanner():
+    sys.path.insert(0, str(ROOT / "tests"))
+    import test_scanner_fft_front as front
+    lib, h = front._scanner(False)
+    for f in ("itila_sc_set_adaptive", "itila_sc_set_retune", "itila_sc_set_snr_marks"):
+        getattr(lib, f).restype = ctypes.c_int
+        getattr(lib, f).argtypes = [ctypes.c_void_p, ctypes.c_int]
+    if not hasattr(lib, "itila_sc_retune_enbw"):
+        pytest.skip("libitila2_scanner.so has no retuned power")
+    lib.itila_sc_retune_enbw.restype = ctypes.c_double
+    lib.itila_sc_retune_enbw.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.itila_sc_drain_env_pow2.restype = ctypes.c_int
+    lib.itila_sc_drain_env_pow2.argtypes = [ctypes.c_void_p, ctypes.c_double] + [D] * 4 + [ctypes.c_int, D, D]
+    return front, lib, h
+
+
+def test_retune_bandwidths_match_the_taps() -> None:
+    """itila2_retune: FIR_S2_200 at 12 kHz, WIDE_TAPS at 2 kHz, the 5-sample average, then the boxcar at 400 Hz."""
+    _, lib, h = _retune_scanner()
+    coeffs = (ROOT / "itila_fir_coeffs.h").read_text()
+    scanner = (ROOT / "itila2_scanner.c").read_text()
+    f = np.linspace(-6000.0, 6000.0, 48001)
+
+    def resp(t: np.ndarray, fs: float) -> np.ndarray:
+        return np.abs(np.exp(-2j * np.pi * np.outer(f / fs, np.arange(len(t)))) @ t)
+
+    chain = resp(_taps(coeffs, "FIR_S2_200"), 12000.0) * resp(_taps(scanner, "WIDE_TAPS"), 2000.0)
+    chain = chain * resp(np.ones(5) / 5, 2000.0)
+    for n in (1, 3, 10, 51):
+        hz = np.trapezoid((chain * resp(np.ones(n) / n, 400.0)) ** 2, f) / (chain[24000] * 1.0) ** 2
+        assert lib.itila_sc_retune_enbw(h, n) == pytest.approx(hz, rel=0.01)
+    assert lib.itila_sc_retune_enbw(h, 0) == 0.0
+    lib.itila_sc_free(h)
+
+
+def test_retuned_power_keeps_the_tone_level() -> None:
+    """The retuned 100 Hz path's power reads the keyed tone as the wide path does, and says its bandwidth."""
+    front, lib, h = _retune_scanner()
+    lib.itila_sc_set_adaptive(h, 1)
+    lib.itila_sc_set_retune(h, 1)
+    assert lib.itila_sc_set_snr_marks(h, 1)
+    i, q = front._keyed_iq(seconds=36.0)
+    for p in range(0, len(i), 960):
+        lib.itila_sc_feed_iq(h, _ptr(i[p:p + 960]), _ptr(q[p:p + 960]), len(i[p:p + 960]))
+    fb = np.empty(64)
+    bins = fb[:lib.itila_sc_list_bins(h, _ptr(fb), 64)]
+    f_hz = bins[np.argmin(np.abs(bins - 14_028_063.0))]
+    e1, e2, p1, p2 = (np.empty(6000) for _ in range(4))
+    n0, bw = ctypes.c_double(), ctypes.c_double()
+    n = lib.itila_sc_drain_env_pow2(h, f_hz, *(_ptr(a) for a in (e1, e2, p1, p2)), 6000, ctypes.byref(n0), ctypes.byref(bw))
+    assert n == 6000 and bw.value > 0.0
+    loud = e2 > np.percentile(e2, 80)
+    assert abs(10 * math.log10(p1[loud].mean() / p2[loud].mean())) < 1.0
+    lib.itila_sc_free(h)
