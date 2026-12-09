@@ -820,6 +820,41 @@ FT8_CENTRE_DIALS = {3590: 3573, 7090: 7074, 10118: 10136, 14090: 14074, 18083: 1
                     21090: 21074, 24902: 24915, 28090: 28074}
 
 
+FT8_COSTAS = (3, 1, 4, 0, 6, 5, 2)   # FT8's sync tones, at symbols 0, 36 and 72 of 79
+
+
+def _ft8_snr(audio, time_s, freq_hz, rate=12000):
+    """An FT8 decode's SNR in 2500 Hz, as WSJT-X gives it, from the audio decode_ft8 read (cdub89/SparkGap#72):
+    decode_ft8's own figure is its sync score halved (a TODO in ft8_lib), a median 18 dB high.  The 21 Costas
+    tones' power over the floor within 250 Hz (the 10th percentile there), in 6.25 Hz bins, so -26 dB to 2500 Hz;
+    -24 at least, as WSJT-X.  On ft8_lib's test WAVs: a median 1 dB above WSJT-X's, half within 3 dB.
+    A decode running off the audio's ends is measured on its sync tones inside it; None under 7 of them."""
+    sps, df = rate * 4 // 25, 6.25          # 0.16 s symbols
+    b0 = int(round(freq_hz / df))
+    if b0 + 8 > sps // 2:
+        return None
+    best = None
+    for dt in np.arange(-0.4, 0.09, 0.04):  # decode_ft8's time runs a symbol late (-0.24 to -0.08 s on its WAVs)
+        s0 = int(round((time_s + dt) * rate))
+        ok = [i for i in range(79) if 0 <= s0 + i * sps and s0 + (i + 1) * sps <= len(audio)]   # symbols in the audio
+        sync = [(i0 + j, FT8_COSTAS[j]) for i0 in (0, 36, 72) for j in range(7) if i0 + j in ok]
+        if len(sync) < 7:
+            continue
+        p = np.abs(np.fft.rfft(np.array([audio[s0 + i * sps:s0 + (i + 1) * sps] for i, _ in sync]), axis=1)) ** 2
+        sig = float(np.mean([p[k, b0 + t] for k, (_, t) in enumerate(sync)]))
+        if best is None or sig > best[0]:
+            best = (sig, s0, ok)
+    if best is None:
+        return None
+    sig, s0, ok = best
+    avg = (np.abs(np.fft.rfft(np.array([audio[s0 + i * sps:s0 + (i + 1) * sps] for i in ok]), axis=1)) ** 2).mean(axis=0)
+    floor = float(np.percentile(avg[max(int(200 / df), b0 - 40):b0 + 48], 10))
+    if floor <= 0:
+        return None
+    r = sig / floor - 1
+    return max(-24, int(round(10 * np.log10(r if r > 0.1 else 0.001) - 26.0)))
+
+
 def ft8_dial_khz(center_khz, fs=192000):
     """The FT8 dial a band's IQ decodes, or None: the Red Pitaya centres' own dial, else the FT8 dial
     whose 3 kHz of audio lies inside the span with 2 kHz to spare (band names centre by the sample
@@ -1247,6 +1282,10 @@ def _ft8_cycle(jobs, skimmer):
                         msg = (_JT9_AP.sub('', parts_o[5]) if jt9 else parts_o[5]).strip()
                     except (ValueError, IndexError):
                         continue
+                    if mode == 'FT8' and not jt9:   # decode_ft8's SNR is a sync score (cdub89/SparkGap#72)
+                        snr = _ft8_snr(audio, time_sec, audio_hz)
+                        if snr is None:
+                            snr = int(float(parts_o[1]))
                     # RF freq = dial + audio offset
                     rf_khz = dial_khz + audio_hz / 1000.0
                     # Extract caller from message
@@ -1283,7 +1322,7 @@ def _ft8_cycle(jobs, skimmer):
                         total += 1
                     else:
                         total_ft4 += 1
-                    # counted apart from the CW spots (cdub89/SparkGap#72): "Spots: CW 170 / FT8 1200"
+                    # counted apart from the CW spots (cdub89/SparkGap#72): "Spots: Telnet 170 / UDP 1200"
                     skimmer.ft8_spot_count = getattr(skimmer, 'ft8_spot_count', 0) + 1
                     rf_khz_corr = skimmer._corrected_freq_khz(rf_khz)
                     # an Aggregator's port has no FT8 or FT4 lines: they reach it by WSJT-X UDP (cdub89/SparkGap#72)
