@@ -3437,6 +3437,9 @@ def _get_itila_lib():
                                                       _ct.c_double, _ct.c_double]
                 _itila_lib.itila_get_mark_power.restype  = _ct.c_double
                 _itila_lib.itila_get_mark_power.argtypes = [_ct.c_void_p]
+            if hasattr(_itila_lib, 'itila2_get_word_pow'):
+                _itila_lib.itila2_get_word_pow.restype = _ct.c_int
+                _itila_lib.itila2_get_word_pow.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_double), _ct.c_int]
             log.info("Loaded %s", _itila_lib_path)
         except OSError:
             log.warning("%s not found, ITILA decoder unavailable", _itila_lib_path)
@@ -4709,6 +4712,10 @@ class _ItilaScanner:
         # Set up C decode loop — decoder handles managed by scanner
         import ctypes as _ct
         itila_lib = _get_itila_lib()
+        # what the loaded libraries offer, probed once (_decode_feed)
+        self._pow_feed = bool(_snr_decoder and self._sc and itila_lib and hasattr(self._sc._lib, 'itila_sc_drain_env_pow')
+                              and hasattr(itila_lib, 'itila_feed_pow'))
+        self._word_pow = bool(itila_lib and hasattr(itila_lib, 'itila2_get_word_pow'))
         if self._sc and itila_lib:
             self._sc._lib.itila_sc_set_decoder(
                 self._sc._h,
@@ -4853,7 +4860,7 @@ class _ItilaScanner:
         env100 = np.empty(self._window_samples, dtype=np.float64)
         env200 = np.empty(self._window_samples, dtype=np.float64)
         pows = None
-        if _snr_decoder and hasattr(self._sc._lib, 'itila_sc_drain_env_pow') and hasattr(lib, 'itila_feed_pow'):
+        if self._pow_feed:
             pows = (np.empty(self._window_samples, dtype=np.float64), np.empty(self._window_samples, dtype=np.float64))
             n_drained, n0 = self._sc.drain_env_pow(f_hz, env100, env200, pows[0], pows[1], self._window_samples)
             if n_drained < 0:
@@ -4888,9 +4895,7 @@ class _ItilaScanner:
                 if pows is not None:
                     dsnr = self._sc._lib.itila_sc_snr_from_power(lib.itila_get_mark_power(h), n0, wide)
                     dsnr = dsnr if np.isfinite(dsnr) else None
-                    if hasattr(lib, 'itila2_get_word_pow'):
-                        lib.itila2_get_word_pow.restype = _ct.c_int
-                        lib.itila2_get_word_pow.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_double), _ct.c_int]
+                    if self._word_pow:
                         wp = (_ct.c_double * 64)()
                         nw = lib.itila2_get_word_pow(h, wp, 64)
                         wdb = [self._sc._lib.itila_sc_snr_from_power(wp[i], n0, wide) for i in range(min(nw, WORD_SNR_MAX))]
