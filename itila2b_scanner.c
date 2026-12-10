@@ -2202,11 +2202,9 @@ void itila_sc_set_word_pow(ItilaSc *sc, int (*fn)(void *h, double *out, int max)
 static int word_db(ItilaSc *sc, void *h, double n0, int path, signed char *out)
 {
     if (!sc->dec_get_word_pow) return 0;
-    double wp[WDB_MAX];
-    double wp_all[64];
-    int n = sc->dec_get_word_pow(h, wp_all, 64);
+    double wp[WDB_MAX + 1];                    /* one spare: it tells more words than the record holds */
+    int n = sc->dec_get_word_pow(h, wp, WDB_MAX + 1);
     if (n > WDB_MAX) return 0;                 /* more words than the record holds: none */
-    memcpy(wp, wp_all, sizeof(double) * (size_t)(n > 0 ? n : 0));
     for (int i = 0; i < n; i++) {
         double d = itila_sc_snr_from_power(wp[i], n0, path);
         long v = isfinite(d) ? lround(d) : -128;
