@@ -2828,6 +2828,20 @@ def _select_parallel_decode(on):
     return _parallel_decode
 
 
+def _select_itila_globals(config, tracker, file_mode=False):
+    """The itila decoder-global selections, live and file mode alike; file mode also selects itila_file_c_decode."""
+    _select_bin_liveness(config.get('itila2_bin_liveness', False), _liveness_list(config, tracker),
+                         _spot_rule_name(config) == 'repeat')
+    _select_decode_threads(config.get('itila_decode_threads', 1))
+    _select_snr_decoder(_snr_decoder_on(config))
+    if file_mode:
+        _select_file_c_decode(config.get('itila_file_c_decode', False))
+    _select_afc(config.get('itila2_afc', False))
+    _select_fold_mask(config.get('itila2_fold_mask', False))
+    _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
+    _select_parallel_decode(config.get('itila2_parallel_decode', False))
+
+
 def _signoff_min(config):
     """spot_rule_qso_signoffs: gate 7's QSO sign-offs that tie a call, SIGNOFF_MIN unless set; false, null or 0 off.
     Sign-offs count only with word levels, so spot_rule_word_snr_db false or 0 turns them off too."""
@@ -9179,14 +9193,7 @@ class SparkGap:
                                    gate_config=gate_config,
                                    recent_band_config=self.cfg.get('recent_band_floor'))
         _note_retired_keys(self.cfg)
-        _select_bin_liveness(self.cfg.get('itila2_bin_liveness', False), _liveness_list(self.cfg, self.tracker),
-                             _spot_rule_name(self.cfg) == 'repeat')
-        _select_decode_threads(self.cfg.get('itila_decode_threads', 1))
-        _select_snr_decoder(_snr_decoder_on(self.cfg))
-        _select_afc(self.cfg.get('itila2_afc', False))
-        _select_fold_mask(self.cfg.get('itila2_fold_mask', False))
-        _select_tone_lock(self.cfg.get('itila2_tone_lock_hz', 0))
-        _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
+        _select_itila_globals(self.cfg, self.tracker)
         if _select_spot_rule(_spot_rule_name(self.cfg)):
             self.tracker.spot_rule = _make_spot_rule(self.cfg, self.tracker)
             log.info("%s", _spot_rule_line(self.tracker.spot_rule))
@@ -10888,15 +10895,7 @@ def run_file_mode(args, config):
                           patt3ch_path=_fetch_rbn_files(config),
                           gate_config=gate_config)
     _note_retired_keys(config)
-    _select_bin_liveness(config.get('itila2_bin_liveness', False), _liveness_list(config, tracker),
-                         _spot_rule_name(config) == 'repeat')
-    _select_decode_threads(config.get('itila_decode_threads', 1))
-    _select_snr_decoder(_snr_decoder_on(config))
-    _select_file_c_decode(config.get('itila_file_c_decode', False))
-    _select_afc(config.get('itila2_afc', False))
-    _select_fold_mask(config.get('itila2_fold_mask', False))
-    _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
-    _select_parallel_decode(config.get('itila2_parallel_decode', False))
+    _select_itila_globals(config, tracker, file_mode=True)
     if _select_spot_rule(_spot_rule_name(config)):
         _trk = tracker
         _trk.spot_rule = _make_spot_rule(config, tracker)
