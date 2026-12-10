@@ -2910,6 +2910,22 @@ def _select_afc(on):
         log.info("ITILA scanner: bins follow the keyed tone (itila2_afc)")
     return _afc
 
+_afc_wide = False   # itila2_weak_signal: a bin spawned up to 50 Hz off its tone still pulls in (capture 40 Hz otherwise)
+_itila2_opts = 0    # itila2_weak_signal: itila2_set_opts bits on every decoder handle (8 one speed, 16 strong half-dit)
+
+def _select_weak_signal(config):
+    """Config key itila2_weak_signal (default off, cdub89/SparkGap#76): itila2_afc with a 50 Hz capture, one speed
+    per window (no two-station split) and, in strong windows, despeckle's cutoff in the dit as received, so short
+    gaps inside a hand-sent character survive.  Both envelope paths are decoded as before.  Sets itila2_afc too."""
+    global _afc_wide, _itila2_opts
+    ws = bool(config.get('itila2_weak_signal', False))
+    _select_afc(config.get('itila2_afc', False) or ws)
+    _afc_wide = ws
+    _itila2_opts = 8 | 16 if ws else 0
+    if ws:
+        log.info("itila2_weak_signal: afc with 50 Hz capture, one speed per window, strong-window half-dit despeckle")
+    return ws
+
 _fold_mask = False   # config itila2_fold_mask: the per-bin filters in the FFT mask, 2 kHz straight out
 
 def _select_fold_mask(on):
@@ -3436,6 +3452,9 @@ def _get_itila_lib():
                                                       _ct.c_double, _ct.c_double]
                 _itila_lib.itila_get_mark_power.restype  = _ct.c_double
                 _itila_lib.itila_get_mark_power.argtypes = [_ct.c_void_p]
+            if hasattr(_itila_lib, 'itila2_set_opts'):    # itila2 only (cdub89/SparkGap#76)
+                _itila_lib.itila2_set_opts.restype  = _ct.c_int
+                _itila_lib.itila2_set_opts.argtypes = [_ct.c_void_p, _ct.c_int]
             log.info("Loaded %s", _itila_lib_path)
         except OSError:
             log.warning("%s not found, ITILA decoder unavailable", _itila_lib_path)
@@ -4336,7 +4355,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             if hasattr(lib, 'itila_sc_set_afc'):
                 lib.itila_sc_set_afc.restype = _ct.c_int
                 lib.itila_sc_set_afc.argtypes = [_ct.c_void_p, _ct.c_int]
-                lib.itila_sc_set_afc(_ct.c_void_p(h), 1)
+                lib.itila_sc_set_afc(_ct.c_void_p(h), 2 if _afc_wide else 1)
             else:
                 log.warning("itila2_afc: %s has no itila_sc_set_afc; off", _scanner_lib_path)
         return _ItilaSc(lib, _ct.c_void_p(h))
@@ -4537,6 +4556,9 @@ class _ItilaChannel:
         if lib:
             self._h100 = _ct.c_void_p(lib.itila_create(200, 100.0))
             self._h200 = _ct.c_void_p(lib.itila_create(200, 200.0))
+            if _itila2_opts and hasattr(lib, 'itila2_set_opts'):
+                lib.itila2_set_opts(self._h100, _itila2_opts)
+                lib.itila2_set_opts(self._h200, _itila2_opts)
         else:
             self._h100 = self._h200 = None
         self._lib = lib
@@ -4722,6 +4744,11 @@ class _ItilaScanner:
                 self._sc._lib.itila_sc_set_cost_fn(
                     self._sc._h,
                     _ct.cast(itila_lib.itila_get_last_cost, _ct.c_void_p))
+            if _itila2_opts and hasattr(self._sc._lib, 'itila_sc_set_dec_opts') and hasattr(itila_lib, 'itila2_set_opts'):
+                self._sc._lib.itila_sc_set_dec_opts.restype = None          # cdub89/SparkGap#76 on the scanner's handles
+                self._sc._lib.itila_sc_set_dec_opts.argtypes = [_ct.c_void_p, _ct.c_void_p, _ct.c_int]
+                self._sc._lib.itila_sc_set_dec_opts(self._sc._h, _ct.cast(itila_lib.itila2_set_opts, _ct.c_void_p),
+                                                    _itila2_opts)
             if _snr_decoder and hasattr(self._sc._lib, 'itila_sc_set_decoder_pow') and hasattr(itila_lib, 'itila_feed_pow'):
                 self._sc._lib.itila_sc_set_decoder_pow(      # itila2_snr_decoder on the C decode loop
                     self._sc._h,
@@ -4748,6 +4775,9 @@ class _ItilaScanner:
             rate = self._envelope_rate
             h100 = _ct.c_void_p(lib.itila_create(rate, 100.0))
             h200 = _ct.c_void_p(lib.itila_create(rate, 200.0))
+            if _itila2_opts and hasattr(lib, 'itila2_set_opts'):
+                lib.itila2_set_opts(h100, _itila2_opts)
+                lib.itila2_set_opts(h200, _itila2_opts)
         self._bins[f_hz] = {
             'h100': h100, 'h200': h200, 'pending': [], 'wpm': 0, 'snr': 0.0,
             'text_buf': '',       # rolling accumulated raw decode text
@@ -9177,7 +9207,7 @@ class SparkGap:
                              _spot_rule_name(self.cfg) == 'repeat')
         _select_decode_threads(self.cfg.get('itila_decode_threads', 1))
         _select_snr_decoder(_snr_decoder_on(self.cfg))
-        _select_afc(self.cfg.get('itila2_afc', False))
+        _select_weak_signal(self.cfg)
         _select_fold_mask(self.cfg.get('itila2_fold_mask', False))
         _select_tone_lock(self.cfg.get('itila2_tone_lock_hz', 0))
         _select_parallel_decode(self.cfg.get('itila2_parallel_decode', False))
@@ -10828,7 +10858,7 @@ def _monitor_hub(config, tracker, forced=False):
     if not (config.get('live_monitor') or forced):
         return None
     from itila2_monitor import MonitorHub
-    hub = MonitorHub(_get_itila_lib())
+    hub = MonitorHub(_get_itila_lib(), _itila2_opts)
     known = set(tracker.valid_calls or ())
     if config.get('spot_validation_calls') in ('rbn', 'rbn+skcc') or config.get('itila_known_calls') == 'rbn':
         known |= _rbn_known(config, lambda c: c in tracker.valid_calls)
@@ -10887,7 +10917,7 @@ def run_file_mode(args, config):
     _select_decode_threads(config.get('itila_decode_threads', 1))
     _select_snr_decoder(_snr_decoder_on(config))
     _select_file_c_decode(config.get('itila_file_c_decode', False))
-    _select_afc(config.get('itila2_afc', False))
+    _select_weak_signal(config)
     _select_fold_mask(config.get('itila2_fold_mask', False))
     _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
     _select_parallel_decode(config.get('itila2_parallel_decode', False))

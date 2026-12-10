@@ -105,9 +105,12 @@ def narrow_wins(wide: str, wide_cost: float, narrow: str, narrow_cost: float,
 class _Arm:
     """One filter's decoder: its own handle and envelope (the fits warm-start step to step)."""
 
-    def __init__(self, dec_lib: ct.CDLL, lpf_hz: float) -> None:
+    def __init__(self, dec_lib: ct.CDLL, lpf_hz: float, opts: int = 0) -> None:
         self._lib = dec_lib
         self.h: int | None = dec_lib.itila_create(RATE_HZ, lpf_hz)
+        if self.h and opts and hasattr(dec_lib, 'itila2_set_opts'):
+            dec_lib.itila2_set_opts.argtypes = [ct.c_void_p, ct.c_int]
+            dec_lib.itila2_set_opts(self.h, opts)     # itila2_weak_signal, as the windows' handles (cdub89/SparkGap#76)
         self.env = np.zeros(int(WINDOW_S * RATE_HZ))
         self._stable = ct.create_string_buffer(TEXT_LEN)
         self._live = ct.create_string_buffer(TEXT_LEN)
@@ -151,11 +154,13 @@ def shown(text: str, ev: float | None) -> bool:
 class Monitor:
     """One monitor on one scanner.  feed(now) after each IQ block; words collects the commits."""
 
-    def __init__(self, sc_lib: ct.CDLL, sc_handle: int, dec_lib: ct.CDLL, ev_thresh: float) -> None:
+    def __init__(self, sc_lib: ct.CDLL, sc_handle: int, dec_lib: ct.CDLL, ev_thresh: float,
+                 opts: int = 0) -> None:
         if not _bind(sc_lib, dec_lib):
             raise RuntimeError("no monitor in these libraries (itila2, cdub89/SparkGap#63)")
         self._sc_lib, self._sc, self._dec_lib = sc_lib, sc_handle, dec_lib
         self._ev = ev_thresh
+        self._opts = opts
         self._arms: list[_Arm] = []
         self.known: frozenset[str] = frozenset()   # the hub's known calls: an arm's call checks
         self.khz: float | None = None
@@ -171,7 +176,7 @@ class Monitor:
         self.close()
         if not self._sc_lib.itila_sc_monitor_open(self._sc, khz * 1000.0):
             return False
-        self._arms = [_Arm(self._dec_lib, lpf) for _, lpf in ARMS]
+        self._arms = [_Arm(self._dec_lib, lpf, self._opts) for _, lpf in ARMS]
         if not all(a.h for a in self._arms):
             self.close(scanner_gone=False, opened=True)
             return False
@@ -343,8 +348,9 @@ class MonitorHub:
     """The one monitor of a process.  request() from any thread (the feed's loop); step() on the
     thread that owns the scanners, which also opens, moves and closes the monitor there."""
 
-    def __init__(self, dec_lib: ct.CDLL) -> None:
+    def __init__(self, dec_lib: ct.CDLL, opts: int = 0) -> None:
         self._dec_lib = dec_lib
+        self._opts = opts                      # itila2_set_opts bits for the arms (cdub89/SparkGap#76)
         self._want: tuple[float | None] | None = None   # a request not yet applied
         self._want_lock = threading.Lock()     # request() and step() run on different threads
         self.mon: Monitor | None = None
@@ -439,7 +445,7 @@ class MonitorHub:
             return
         for sc_lib, sc_h, ev in scanners:
             try:
-                mon = Monitor(sc_lib, sc_h, self._dec_lib, ev)
+                mon = Monitor(sc_lib, sc_h, self._dec_lib, ev, self._opts)
             except RuntimeError as e:
                 log.warning("MONITOR %.2f kHz: %s", khz, e)
                 return

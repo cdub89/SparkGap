@@ -34,6 +34,9 @@
  * Constants: must match itila_cw.py exactly
  * ---------------------------------------------------------------------- */
 #define BAYES_RATE      200
+#define ITILA2_DESPECKLE_HALFDIT 4   /* despeckle's cutoff in the dit as received (set by ITILA2_HALFDIT_STRONG) */
+#define ITILA2_ONE_SPEED  8   /* itila2_set_opts: one speed per window, no two-station split */
+#define ITILA2_HALFDIT_STRONG 16   /* itila2_set_opts: ITILA2_DESPECKLE_HALFDIT only in a window of sep >= HALFDIT_SEP_MIN */
 #define N_SPEED_BINS    16
 #define EM_TOL          0.01  /* em_estimate: stop when A, nm and sd move less than this of A - nm */
 #define WPM_MIN         8.0
@@ -207,6 +210,10 @@ typedef struct {
     int     per_over;          /* Live Monitor (itila2_set_monitor): mark and gap fits per over */
     char   *words;             /* monitor: words heard in this QSO, "\nW1\nW2\n", for the token prior */
     double  words_bonus;
+    int     opts;              /* itila2_set_opts: ITILA2_ONE_SPEED, ITILA2_HALFDIT_STRONG */
+    double  raw_floor;         /* level_follow: the noise level of the envelope as received (its 20th percentile) */
+    const double *deep_raw;    /* ITILA2_HALFDIT_STRONG: this decode's envelope as received, aligned with marks; else NULL */
+    double  win_sep;           /* this window's mark level over the noise in noise sigmas (of the envelope decoded); 0 before a fit */
 } itila_state_t;
 
 /* -------------------------------------------------------------------------
@@ -745,6 +752,47 @@ static double signal_evidence_ratio(
 static void posterior_to_marks(const double *gamma_marg, int T, int8_t *marks) {
     for (int i = 0; i < T; i++)
         marks[i] = gamma_marg[i*2+1] > 0.5 ? 1 : 0;
+}
+
+/* A mark's height for the half-height timing below (cdub89/SparkGap#76). */
+#define HALF_EDGE_PCT   80.0   /* a mark's height: this percentile of its samples, not one spike */
+#define HALF_EDGE_MAX   400    /* samples (2 s): a longer mark, a carrier, is not timed */
+#define HALF_EDGE_KEEP  2      /* samples a dit keeps at least */
+static double run_height(const double *raw, int a, int b) {
+    double s[HALF_EDGE_MAX];
+    return percentile(raw + a, b - a, HALF_EDGE_PCT, s);
+}
+
+/* ITILA2_DESPECKLE_HALFDIT (cdub89/SparkGap#76): the window's dit as received, the median of its dits
+ * timed at half height; 0 when too few.  Edges stay where they are. */
+#define HALFDIT_DIT_UNITS 2.0  /* a mark shorter than this many units is a dit */
+#define HALFDIT_MIN       5    /* dits the median needs */
+#define HALFDIT_MAX       512
+static double half_dit(const run_t *runs, int n_runs, double unit, const double *raw, double floor) {
+    double d[HALFDIT_MAX], s[HALFDIT_MAX];
+    int nd = 0;
+    for (int i = 0, pos = 0; i < n_runs && nd < HALFDIT_MAX; pos += runs[i].dur, i++) {
+        int a = pos, b = pos + runs[i].dur;
+        if (!runs[i].is_mark || b - a <= HALF_EDGE_KEEP || b - a >= HALFDIT_DIT_UNITS * unit || b - a > HALF_EDGE_MAX)
+            continue;
+        double h = run_height(raw, a, b);
+        if (!(isfinite(h) && h > floor)) continue;
+        double thr = floor + 0.5 * (h - floor);
+        int na = a, nb = b;
+        while (na < b && raw[na] < thr) na++;
+        while (nb > na && raw[nb - 1] < thr) nb--;
+        if (nb > na) d[nd++] = nb - na;
+    }
+    return nd >= HALFDIT_MIN ? percentile(d, nd, 50.0, s) : 0.0;
+}
+
+/* ITILA2_HALFDIT_STRONG: halfdit where noise specks are rare.  Weak ARRL windows reach sep 4.4 (p95), a strong
+ * hand-sent CQ 4.8 to 12 (narrow path, 2026-12-05); 21 weak ARRL windows reach 5.0 (2026-12-08). */
+#define HALFDIT_SEP_MIN 5.0
+static int despeckle_opts(const itila_state_t *st) {
+    int o = st->opts;
+    if ((o & ITILA2_HALFDIT_STRONG) && st->win_sep >= HALFDIT_SEP_MIN) o |= ITILA2_DESPECKLE_HALFDIT;
+    return o;
 }
 
 /* -------------------------------------------------------------------------
@@ -1321,8 +1369,13 @@ static int beam_score_cmp(const void *a, const void *b) {
                                  * rounding up instead cost 3 confirmed CWT spots */
 
 /* A run shorter than DESPECKLE_UNITS is not an element or a gap: absorb it into
- * its neighbours, shortest first.  One linear pass per length.  Returns the new run count. */
-static int despeckle_runs(run_t *runs, int n_runs, double unit) {
+ * its neighbours, shortest first.  One linear pass per length.  Returns the new run count.
+ * raw (else NULL): the envelope as received from runs[0], for ITILA2_DESPECKLE_HALFDIT. */
+static int despeckle_runs(run_t *runs, int n_runs, double unit, const double *raw, double floor, int opts) {
+    if (raw && (opts & ITILA2_DESPECKLE_HALFDIT)) {
+        double hd = half_dit(runs, n_runs, unit, raw, floor);
+        if (hd > 0.0 && hd < unit) unit = hd;
+    }
     int minlen = (int)(DESPECKLE_UNITS * unit + 0.5);
     for (int len = 1; len < minlen && n_runs >= 2; len++) {
         int w = 0;
@@ -1425,7 +1478,7 @@ static int decode_runs_beam_from(
     }
     if (n_runs < MAX_ENV) { runs[n_runs].is_mark=val; runs[n_runs].dur=cnt; n_runs++; }
 
-    n_runs = despeckle_runs(runs, n_runs, unit);
+    n_runs = despeckle_runs(runs, n_runs, unit, st->deep_raw, st->raw_floor, despeckle_opts(st));
 
     int unit_fitted = 0;
     double dah_sp = 0.0;
@@ -1763,7 +1816,7 @@ static int find_carry_cut(itila_state_t *st, const int8_t *marks, int T, double 
         val = marks[i]; cnt = 1;
     }
     runs[n_runs].is_mark = val; runs[n_runs].dur = cnt; n_runs++;
-    n_runs = despeckle_runs(runs, n_runs, unit_samples(wpm));   /* the runs the beam fits */
+    n_runs = despeckle_runs(runs, n_runs, unit_samples(wpm), st->deep_raw, st->raw_floor, despeckle_opts(st));   /* the runs the beam fits */
 
     int fitted, lw_fitted;
     double dah;
@@ -1902,6 +1955,7 @@ itila_t itila_create(int sample_rate, double lpf_hz) {
 static void level_follow(itila_state_t *st, const double *x, int n, double *y) {
     double nz  = percentile(x, n, 20.0, st->env_norm);
     double top = percentile(x, n, 97.0, st->env_norm);
+    st->raw_floor = nz;
     if (top - nz < 1e-30) { memcpy(y, x, (size_t)n * sizeof(double)); return; }
     double fl = fmax(nz + LEVEL_FLOOR * (top - nz), LEVEL_NOISE_X * nz);
     double a = exp(-1.0 / (LEVEL_TAU_S * st->sample_rate));
@@ -2031,6 +2085,7 @@ const char* itila_feed(itila_t h, const double* envelope, int n,
     n += carry;
     level_follow(st, st->feed_raw, n, st->feed_env);
     envelope = st->feed_env;
+    st->deep_raw = (st->opts & ITILA2_HALFDIT_STRONG) ? st->feed_raw : NULL;
 
     /* EM estimation, warm-start from previous call if available */
     double A, noise_mean, sigma2_obs, wpm_em;
@@ -2050,13 +2105,15 @@ const char* itila_feed(itila_t h, const double* envelope, int n,
                : signal_evidence_ratio(st, envelope, n, A, noise_mean, sigma2_obs);
     }
     if (log_bf < ev_thresh || sep < SEP_MIN) return st->result_buf;
+    st->win_sep = sep;
 
     /* gamma_marg is already filled by signal_evidence_ratio → decode_marginal */
     posterior_to_marks(st->gamma_marg, n, st->marks);
 
     /* M8: multi-station WPM detection */
     double wpm_cands[2]; int n_cands;
-    n_cands = fit_mark_wpm_components(st->marks, n, wpm_em, wpm_cands, 2);
+    n_cands = (st->opts & ITILA2_ONE_SPEED) ? (wpm_cands[0] = wpm_em, 1)
+                                            : fit_mark_wpm_components(st->marks, n, wpm_em, wpm_cands, 2);
 
     /* Timing-cost confidence on segmentation quality.  Computed once on the
      * raw EM-best WPM (wpm_em), matches the Python prototype's choice
@@ -2118,7 +2175,7 @@ const char* itila_feed(itila_t h, const double* envelope, int n,
             else { if (nr < MAX_ENV) { runs[nr].is_mark = val; runs[nr].dur = cnt; nr++; } val = st->marks[i]; cnt = 1; }
         }
         if (nr < MAX_ENV) { runs[nr].is_mark = val; runs[nr].dur = cnt; nr++; }
-        nr = despeckle_runs(runs, nr, unit_samples(wpm_cands[0]));
+        nr = despeckle_runs(runs, nr, unit_samples(wpm_cands[0]), st->deep_raw, st->raw_floor, despeckle_opts(st));
         int first = 0, last = nr - 1;
         while (first < nr && !runs[first].is_mark) first++;
         while (last >= 0 && !runs[last].is_mark) last--;
@@ -2188,8 +2245,10 @@ const char* itila_feed_online(itila_t h, const double *envelope, int n,
     st->result_buf[0] = '\0';
     if (!bind_scratch(st)) return st->result_buf;
     if (n < 10 || n > MAX_ENV) return st->result_buf;
+    const double *raw_in = envelope;
     level_follow(st, envelope, n, st->feed_env);
     envelope = st->feed_env;
+    st->deep_raw = (st->opts & ITILA2_HALFDIT_STRONG) ? raw_in : NULL;
 
     /* Normalize to [0,1] via p99, keeps FB numerics stable */
     double env_scale = percentile(envelope, n, 99.0, st->env_norm);
@@ -2311,7 +2370,8 @@ const char* itila_feed_online(itila_t h, const double *envelope, int n,
     posterior_to_marks(st->gamma_marg, n, st->marks);
 
     double wpm_cands[2]; int n_cands;
-    n_cands = fit_mark_wpm_components(st->marks, n, wpm2, wpm_cands, 2);
+    n_cands = (st->opts & ITILA2_ONE_SPEED) ? (wpm_cands[0] = wpm2, 1)
+                                            : fit_mark_wpm_components(st->marks, n, wpm2, wpm_cands, 2);
 
     /* Timing-cost confidence, same as itila_feed.  Use raw EM WPM (wpm2)
      * not wpm_cands[0] for Python-prototype parity. */
@@ -2572,6 +2632,17 @@ double itila2_test_estimate_wpm(const int *is_mark, const int *dur, int n) {
     return wpm;
 }
 
+/* despeckle_runs on runs (updated in place) with ITILA2_DESPECKLE_HALFDIT (4) or 0 as opts.  Returns the run count. */
+int itila2_test_despeckle(int *is_mark, int *dur, int n, double unit, const double *raw, double floor, int opts) {
+    run_t *runs = malloc((size_t)(n > 0 ? n : 1) * sizeof(run_t));
+    if (!runs) return -1;
+    for (int i = 0; i < n; i++) { runs[i].is_mark = is_mark[i]; runs[i].dur = dur[i]; }
+    int m = despeckle_runs(runs, n, unit, raw, floor, opts);
+    for (int i = 0; i < m; i++) { is_mark[i] = runs[i].is_mark; dur[i] = runs[i].dur; }
+    free(runs);
+    return m;
+}
+
 double itila2_test_mark_power(const double *pow, const int8_t *marks, int n) {
     return mark_power(pow, marks, n);
 }
@@ -2602,15 +2673,18 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
     memcpy(st->feed_raw, env, (size_t)n * sizeof(double));
     level_follow(st, st->feed_raw, n, st->feed_env);
     const double *e = st->feed_env;
+    st->deep_raw = (st->opts & ITILA2_HALFDIT_STRONG) ? st->feed_raw : NULL;
 
     double A, nm, s2, wpm_em;
     em_estimate(st, e, n, st->ws_wpm, &A, &nm, &s2, &wpm_em);
     double sep = (A - nm) / sqrt(s2);
+    st->win_sep = sep;
     double log_bf = sep < SEP_MIN ? -INFINITY : signal_evidence_ratio(st, e, n, A, nm, s2);
     if (log_bf < ev_thresh || sep < SEP_MIN) return -1;
     posterior_to_marks(st->gamma_marg, n, st->marks);
     double cands[2];
-    int n_cands = fit_mark_wpm_components(st->marks, n, wpm_em, cands, 2);
+    int n_cands = (st->opts & ITILA2_ONE_SPEED) ? (cands[0] = wpm_em, 1)
+                                                : fit_mark_wpm_components(st->marks, n, wpm_em, cands, 2);
     int cut = gate_and_cut(st, e, n, A, nm, s2, cands, n_cands);
     if (cut < commit_from) cut = commit_from;
     /* Commit at a word gap: a cut at a letter gap split words across commits (a bug's long letter
@@ -2659,6 +2733,15 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
         if (seg_ev) *seg_ev = ev;
     }
     return cut;
+}
+
+/* cdub89/SparkGap#76: ITILA2_ONE_SPEED, ITILA2_HALFDIT_STRONG (config itila2_weak_signal) for this handle's
+ * decodes.  Returns 0, or -1 for no handle. */
+int itila2_set_opts(itila_t h, int opts) {
+    itila_state_t *st = (itila_state_t*)h;
+    if (!st) return -1;
+    st->opts = opts;
+    return 0;
 }
 
 /* A monitor's decoder (cdub89/SparkGap#63): per_over times each over on its own; words

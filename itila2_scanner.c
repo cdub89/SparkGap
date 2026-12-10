@@ -410,7 +410,7 @@ struct ItilaSc {
     double  sum_w2;        /* sum of scan_win^2 */
     double  n0;            /* noise density, input power per Hz; 0 until the first scan */
 
-    int     afc;           /* itila2_afc (itila_sc_set_afc) */
+    int     afc;           /* itila2_afc (itila_sc_set_afc): 1 on, 2 on with capture out to SC_AFC_MAX_HZ */
     double  tl_gate_hz;    /* itila2_tone_lock: blank short overs further than this from the lock; 0 off */
     uint64_t tl_words, tl_blanked;   /* words judged, words blanked (itila_sc_tone_lock_stats) */
     double  afc_decay;     /* per 200 Hz step decay of the key-down peak power */
@@ -480,6 +480,9 @@ struct ItilaSc {
     /* itila2_snr_decoder on the C decode path (itila_sc_set_decoder_pow); NULL while off */
     const char *(*dec_feed_pow)(void *h, const double *env, const double *pow, int n, double f_khz, double ev);
     double (*dec_get_mark_pow)(void *h);
+    /* cdub89/SparkGap#76 (itila_sc_set_dec_opts): set on each decoder handle as it is made; NULL while off */
+    int (*dec_set_opts)(void *h, int opts);
+    int dec_opts;
     int    (*dec_get_word_pow)(void *h, double *out, int max);   /* itila2_get_word_pow: each word's power */
     double ev_thresh;
 };
@@ -1025,7 +1028,7 @@ static inline __attribute__((always_inline)) int bin_push_2k(const ItilaSc *sc, 
         double w = b->afc_pw - SC_AFC_FLOOR_X * b->afc_floor;
         if (w > 0.0 && b->afc_peak > 0.0) {
             double resid = atan2(b->afc_im, b->afc_re) * 2000.0 / (2.0 * M_PI);
-            if (fabs(b->afc_hz + resid) <= SC_AFC_CAPTURE_HZ) {
+            if (fabs(b->afc_hz + resid) <= (sc->afc == 2 ? SC_AFC_MAX_HZ : SC_AFC_CAPTURE_HZ)) {
                 b->afc_hz += resid * (w / b->afc_peak) / (SC_AFC_LOOP_S * 200.0);
                 if (b->afc_hz >  SC_AFC_MAX_HZ) b->afc_hz =  SC_AFC_MAX_HZ;
                 if (b->afc_hz < -SC_AFC_MAX_HZ) b->afc_hz = -SC_AFC_MAX_HZ;
@@ -1480,14 +1483,15 @@ static void pow_shift(struct ScPow *pw, int n)
     pw->n = keep > 0 ? keep : 0;
 }
 
-/* itila2_afc on or off for every bin; returns the new state. */
+/* itila2_afc for every bin: 0 off, 1 on, 2 on and a bin spawned up to SC_AFC_MAX_HZ off its tone
+ * still pulls in (itila2_weak_signal, cdub89/SparkGap#76); returns the new state. */
 int itila_sc_set_afc(ItilaSc *sc, int on)
 {
     if (!sc) return 0;
     pthread_mutex_lock(&sc->lock);
     sc->afc_decay = exp(-1.0 / (SC_AFC_PEAK_S * 200.0));
     sc->afc_rise = exp(1.0 / (SC_AFC_FLOOR_S * 200.0));
-    sc->afc = on != 0;
+    sc->afc = on <= 0 ? 0 : on >= 2 ? 2 : 1;
     int r = sc->afc;
     pthread_mutex_unlock(&sc->lock);
     return r;
@@ -2168,6 +2172,21 @@ void itila_sc_set_decoder(ItilaSc *sc,
     pthread_mutex_unlock(&sc->lock);
 }
 
+/* cdub89/SparkGap#76: the itila2_set_opts bits (itila2_weak_signal) on every decoder handle this scanner makes.
+ * Call before the first decode: handles already made keep theirs. */
+void itila_sc_set_dec_opts(ItilaSc *sc, int (*set_opts_fn)(void*, int), int opts) {
+    pthread_mutex_lock(&sc->lock);
+    sc->dec_set_opts = set_opts_fn;
+    sc->dec_opts     = opts;
+    pthread_mutex_unlock(&sc->lock);
+}
+
+static void *sc_dec_create(ItilaSc *sc, double lpf_hz) {
+    void *h = sc->dec_create(200, lpf_hz);
+    if (h && sc->dec_set_opts) sc->dec_set_opts(h, sc->dec_opts);
+    return h;
+}
+
 /* Optional setter for the timing-cost API (added 2026-05-14).  Decoupled
  * from set_decoder so callers without the API can keep the old 5-arg
  * signature working.  When the cost fn is set, decode_ready populates
@@ -2255,8 +2274,8 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
         if (!b->active || b->env_n < window_samples) continue;
 
         /* Lazily create decoder handles */
-        if (!b->h100) b->h100 = sc->dec_create(200, 100.0);
-        if (!b->h200) b->h200 = sc->dec_create(200, 200.0);
+        if (!b->h100) b->h100 = sc_dec_create(sc, 100.0);
+        if (!b->h200) b->h200 = sc_dec_create(sc, 200.0);
 
         while (b->env_n >= window_samples && n_results < max_results) {
             /* Snapshot bin state for result emission (b->snr_db, b->f_hz)
@@ -2499,8 +2518,8 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
         for (int bi = 0; bi < SC_MAX_BINS && nj < room; bi++) {
             ScBin *b = &sc->bins[bi];
             if (!b->active || b->env_n < win) continue;
-            if (!b->h100) b->h100 = sc->dec_create(200, 100.0);
-            if (!b->h200) b->h200 = sc->dec_create(200, 200.0);
+            if (!b->h100) b->h100 = sc_dec_create(sc, 100.0);
+            if (!b->h200) b->h200 = sc_dec_create(sc, 200.0);
             ScDecJob *j = &jobs[nj++];
             j->b = b;
             j->f_hz = b->f_hz;
