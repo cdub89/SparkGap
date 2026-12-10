@@ -25,6 +25,7 @@
  *       -o libitila2_scanner.so itila2_scanner.c -lm
  */
 
+#define ITILA2B_SCANNER
 #include "itila_scanner.h"
 #include <stdio.h>
 #include <math.h>
@@ -1781,8 +1782,7 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
                           const double *sos100_flat, int n_sos,
                           const double *sos200_flat)
 {
-    /* SOS coefficients ignored - FIR chain replaces IIR.
-     * Signature kept for backward compatibility with Python wrapper. */
+    /* SOS coefficients ignored: the FIR chain replaced the IIR. */
     (void)sos100_flat; (void)n_sos; (void)sos200_flat;
     if (max_bins > SC_MAX_BINS) max_bins = SC_MAX_BINS;
     if (energy_win < 4) energy_win = 4096;
@@ -2216,7 +2216,7 @@ static int word_db(ItilaSc *sc, void *h, double n0, int path, signed char *out)
 }
 
 
-typedef struct {
+typedef struct ScDecodeResult {
     double f_hz;
     double snr;      /* the scanner's reading: ranks copies */
     int    wpm;
