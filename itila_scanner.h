@@ -26,7 +26,7 @@ typedef struct ItilaSc ItilaSc;
  *   grid_hz        — channel grid spacing in Hz (e.g. 100.0 for 0.1 kHz)
  *   band_min_hz    — lower edge of CW band to scan (absolute Hz)
  *   band_max_hz    — upper edge
- *   sos100_flat, n_sos, sos200_flat — ignored (the FIR chain replaced the IIR);
+ *   sos100_flat, n_sos, sos200_flat: ignored (the FIR chain replaced the IIR);
  *                    kept so the signature stays the same
  */
 ItilaSc *itila_sc_create(int sample_rate, double center_hz,
