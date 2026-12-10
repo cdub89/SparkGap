@@ -14,7 +14,7 @@ FASTMATH_CRT := $(wildcard $(shell gcc -print-file-name=crtfastmath.o))
 # libbmorse can't be rebuilt here (missing morse-wip headers).
 NATIVE_LIBS := libhpsdr_fast.so libitila.so libitila_dsp.so libitila_scanner.so \
                librtty.so libuhsdr_cw.so libcw_engine.so libpfb_scanner.so libitila2.so \
-               libitila2_scanner.so
+               libitila2_scanner.so libitila2b.so libitila2b_scanner.so
 
 all: native libcw_dispatcher.so
 
@@ -33,6 +33,14 @@ libitila.so: itila_core.c fb_core.c itila.h
 libitila2.so: itila2_core.c fb_core.c itila.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2_core.c fb_core.c -lm $(FASTMATH_CRT)
+
+libitila2b.so: itila2b_core.c fb_core.c itila.h
+	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
+	    -o $@ itila2b_core.c fb_core.c -lm $(FASTMATH_CRT)
+
+libitila2b_scanner.so: itila2b_scanner.c itila_scanner.h itila_fir_coeffs.h
+	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
+	    -o $@ itila2b_scanner.c -lm $(FASTMATH_CRT)
 
 libitila_dsp.so: itila_dsp.c itila_dsp.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC \

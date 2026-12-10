@@ -2705,10 +2705,11 @@ def _itila_extract_cq_call(text, valid_calls=None):
 
 
 _itila_lib = None
-_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so'}
+_ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so', 'itila2b': './libitila2b.so'}
 _itila_lib_path = _ITILA_LIBS['itila']
 # Each decoder runs with its own scanner: itila with itila_scanner.c, itila2 with itila2_scanner.c.
-_SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanner.so'}
+_SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanner.so',
+                 'itila2b': './libitila2b_scanner.so'}
 _scanner_lib_path = _SCANNER_LIBS['itila']
 _scanner_loaded = False
 
@@ -2887,7 +2888,7 @@ def _select_file_c_decode(on):
 def _snr_decoder_on(cfg):
     """itila2_snr_decoder unless set: on with the itila2 decoder (WF8Z-1 since 10-29 read within +3 to -2 dB of
     other RBN skimmers, the scanner's SNR 5 to 12 dB high); itila has no key-down power to measure."""
-    return cfg.get('itila2_snr_decoder', cfg.get('cw_decoder', 'itila2') == 'itila2')
+    return cfg.get('itila2_snr_decoder', cfg.get('cw_decoder', 'itila2') in ('itila2', 'itila2b'))
 
 def _select_snr_decoder(on):
     """Config key itila2_snr_decoder (default on with itila2): spot SNR in 500 Hz as CW Skimmer measures it: the
@@ -3069,7 +3070,7 @@ def _spot_rule_line(rule):
 def _spot_rule_name(config):
     """spot_rule from the config. Not set: "repeat" with cw_decoder itila2 (measured as one
     chain), "off" with itila."""
-    return config.get('spot_rule') or ('repeat' if config.get('cw_decoder', 'itila2') == 'itila2' else 'off')
+    return config.get('spot_rule') or ('repeat' if config.get('cw_decoder', 'itila2') in ('itila2', 'itila2b') else 'off')
 
 def _known_set(config, calls, keep):
     """The known calls of spot_validation_calls 'rbn' or 'rbn+skcc' (RBN's last days, plus the SKCC roster)."""
@@ -7358,7 +7359,7 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
         snr = _ct.c_double.from_buffer(buf, off + 8).value
         wpm = _ct.c_int.from_buffer(buf, off + 16).value
         snr500 = _ct.c_float.from_buffer(buf, off + 20).value   # itila2_snr_decoder, NAN if none
-        snr500 = (snr500 if _snr_decoder and _scanner_lib_path == _SCANNER_LIBS['itila2']
+        snr500 = (snr500 if _snr_decoder and _scanner_lib_path in (_SCANNER_LIBS['itila2'], _SCANNER_LIBS['itila2b'])
                   and snr500 == snr500 else None)   # NaN != NaN; itila's scanner leaves 0 there
         raw = buf[off+24:off+280].split(b'\0')[0].decode('ascii', errors='replace')
         cost = _ct.c_double.from_buffer(buf, off + 280).value
