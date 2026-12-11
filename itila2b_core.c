@@ -650,26 +650,29 @@ static void level_flat(scratch_t *sc, int a, int b, double level, double noise) 
         sc->y[t] = sc->raw[t] * level / l;
         sc->cs[t] = l;
     }
-    /* Elements: runs over the floor; their heights into bm, starts and ends into pm_i, ps_i. */
+    /* Elements: runs over the floor.  Aliased scratch (the keying search's arrays, written only
+     * after level_flat returns): bm holds their heights, pm_i their starts, ps_i their ends. */
+    double *elem_h = sc->bm;
+    int *elem_a = sc->pm_i, *elem_b = sc->ps_i;
     int nr = 0, run = -1;
     for (int t = a; t <= b; t++) {
         double thr = t < b ? fmax(ELEM_FLOOR * sc->cs[t], ACT_X * noise) : 0.0;
         if (t < b && sc->raw[t] > thr) { if (run < 0) run = t; continue; }
         if (run >= 0 && t - run >= ELEM_MIN) {
-            sc->pm_i[nr] = run; sc->ps_i[nr] = t;
-            sc->bm[nr] = percentile(sc->raw + run, t - run, ELEM_PCT, sc->tmp);
+            elem_a[nr] = run; elem_b[nr] = t;
+            elem_h[nr] = percentile(sc->raw + run, t - run, ELEM_PCT, sc->tmp);
             nr++;
         }
         run = -1;
     }
     if (nr == 0) return;
     for (int r = 0; r <= nr; r++) {
-        int g0 = r > 0 ? sc->ps_i[r - 1] : a, g1 = r < nr ? sc->pm_i[r] : b;       /* the gap before element r */
-        double h0 = r > 0 ? sc->bm[r - 1] : sc->bm[0], h1 = r < nr ? sc->bm[r] : sc->bm[nr - 1];
+        int g0 = r > 0 ? elem_b[r - 1] : a, g1 = r < nr ? elem_a[r] : b;       /* the gap before element r */
+        double h0 = r > 0 ? elem_h[r - 1] : elem_h[0], h1 = r < nr ? elem_h[r] : elem_h[nr - 1];
         for (int t = g0; t < g1; t++)
             sc->y[t] = sc->raw[t] * level / (h0 + (h1 - h0) * (t - g0 + 1) / (double)(g1 - g0 + 1));
         if (r < nr)
-            for (int t = sc->pm_i[r]; t < sc->ps_i[r]; t++) sc->y[t] = sc->raw[t] * level / sc->bm[r];
+            for (int t = elem_a[r]; t < elem_b[r]; t++) sc->y[t] = sc->raw[t] * level / elem_h[r];
     }
 }
 
@@ -847,9 +850,17 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     memcpy(sc->wsegs, sc->wtmp, (size_t)nw * sizeof(seg_t));
     sc->n_wsegs = nw;
     if (!total) return 0;
+    /* A lone model with an empty bank is carried whatever its marks; otherwise a model is carried
+     * only when its sender was read OVER_MARKS times.  With one model the loop runs once, so the
+     * bank is as counted here. */
+    const int lone_first = sc->n_models == 1 && st->n_bank == 0;
     for (int k = sc->n_models > 1 ? 1 : 0; k < sc->n_models; k++) {   /* carry the senders read: newest last */
-        if (marks_of[k] < OVER_MARKS && !(sc->n_models == 1 && st->n_bank == 0)) continue;
-        if (st->n_bank == N_BANK) { memmove(st->bank, st->bank + 1, (N_BANK - 1) * sizeof(model_t)); st->n_bank--; }
+        const int read_enough = marks_of[k] >= OVER_MARKS;
+        if (!read_enough && !lone_first) continue;
+        if (st->n_bank == N_BANK) {             /* full: the oldest goes */
+            memmove(st->bank, st->bank + 1, (N_BANK - 1) * sizeof(model_t));
+            st->n_bank--;
+        }
         st->bank[st->n_bank++] = sc->models[k];
     }
     return 1;
