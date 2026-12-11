@@ -48,6 +48,7 @@
 #define MAX_BEAM     64       /* working beam before pruning */
 #define MAX_TEXTS    32       /* hypotheses kept */
 #define MAX_WORD_POW 64
+#define STREAM_TAIL  64       /* samples of a monitor step's end kept to find it in the next step's window */
 
 /* The decoder's speed range, a design limit (WX7V: everyday CW is never above 35 WPM; the decoder's
  * ceiling is 35).  Letting OVER_MARKS dits carry a model past it was tried 2026-12-11: no scored
@@ -175,6 +176,8 @@ typedef struct {
     double last_wpm, last_cost, last_mark_pow;
     double word_pow[MAX_WORD_POW];
     int    n_word_pow;
+    double stream_tail[STREAM_TAIL];    /* monitor: the end of the last step's window */
+    int    stream_have, stream_fresh;   /* a tail is kept; samples since the models were last fitted */
     char  *words;               /* monitor: words heard in this QSO, "\nW1\nW2\n" */
     double words_bonus;
 } itila_state_t;
@@ -538,14 +541,16 @@ static void refit(const seg_t *segs, int n, const model_t *m0, model_t *m) {
     if (m->mu[C_GW] < m->mu[C_GL] + CLS_STEP) m->mu[C_GW] = m->mu[C_GL] + CLS_STEP;
 }
 
-/* Fit edges [e0, e1]: the carried models and, with cold, the three starts at the dit whose
- * standard model scores best, each refitted while its score rises.  Leaves the winner in *best
- * and its keying in sc->seg_best; returns its score. */
-static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank, int cold,
+/* Fit edges [e0, e1].  With learn (always when nothing is carried): the carried models and the three
+ * starts at the dit whose standard model scores best, each refitted while its score rises.
+ * Without: the carried models as they are.  Leaves the winner in *best and its keying in
+ * sc->seg_best; returns its score. */
+static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank, int learn,
                   model_t *best, int *n_best) {
     model_t cand[N_STARTS + N_BANK + 1];
     int nc = 0;
-    if (cold || n_bank == 0) {
+    if (n_bank == 0) learn = 1;
+    if (learn) {
         double dit = 1.2 * BAYES_RATE / 20.0, top = NEG;
         int n;
         for (int g = 0; g < N_GRID; g++) {
@@ -563,7 +568,7 @@ static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank
         model_t m = cand[c];
         int n, n2;
         double s = viterbi(sc, e0, e1, &m, sc->seg_a, &n);
-        for (int it = 0; it < FIT_ITERS && s > NEG; it++) {
+        for (int it = 0; learn && it < FIT_ITERS && s > NEG; it++) {
             model_t m2;
             refit(sc->seg_a, n, &m, &m2);
             double s2 = viterbi(sc, e0, e1, &m2, sc->seg_b, &n2);
@@ -807,8 +812,10 @@ static void gate_stretches(scratch_t *sc, seg_t *segs, int n) {
 /* Decode sc->raw[0, n).  Evidence over by over; one sender model for the window (the carried
  * models raced against cold starts); an over with OVER_MARKS marks, where the window holds more
  * than one over, is read again with a model of its own; then the gate.  The window's keying is
- * left in sc->wsegs and the models in sc->models.  Returns 1, 0 when the window shows no CW. */
-static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thresh) {
+ * left in sc->wsegs and the models in sc->models.  Without learn (the Live Monitor, between fits)
+ * the models carried read the window as they are and none is carried from it.  Returns 1, 0 when
+ * the window shows no CW. */
+static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thresh, int learn) {
     over_t ov[MAX_OVERS];
     int e_at[MAX_OVERS + 1];
     double noise;
@@ -832,7 +839,7 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     for (int t = 0; t < n; t++) sc->cs[t + 1] = sc->cs[t] + sc->llr[t];
     int E = find_edges(sc, ov, no, n, e_at), ns;
     model_t mw;
-    double score = fit(sc, 0, E, st->bank, st->n_bank, 1, &mw, &ns);
+    double score = fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns);
     if (score < ev_thresh || ns == 0) return 0;
     memcpy(sc->wsegs, sc->seg_best, (size_t)ns * sizeof(seg_t));
     sc->n_wsegs = ns;
@@ -853,7 +860,7 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
             if (ov[o].level >= 0.0 && marks >= OVER_MARKS && sc->n_models < MAX_OVERS) {
                 model_t mo;
                 int nso;
-                double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, 1, &mo, &nso);
+                double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, learn, &mo, &nso);
                 if (so > NEG && nso > 0) {
                     sc->models[sc->n_models] = mo;
                     for (int i = 0; i < nso; i++) {
@@ -886,6 +893,7 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     memcpy(sc->wsegs, sc->wtmp, (size_t)nw * sizeof(seg_t));
     sc->n_wsegs = nw;
     if (!total) return 0;
+    if (!learn) return 1;                       /* read with the models carried: nothing new to carry */
     /* A lone model with an empty bank is carried whatever its marks; otherwise a model is carried
      * only when its sender was read OVER_MARKS times.  With one model the loop runs once, so the
      * bank is as counted here. */
@@ -1112,7 +1120,7 @@ static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const
         memcpy(sc->pw + carry, pow, (size_t)n * sizeof(double));
     }
     n += carry;
-    if (!decode_window(st, sc, n, ev_thresh)) return;
+    if (!decode_window(st, sc, n, ev_thresh, 1)) return;
 
     int cut = commit_cut(sc, n);
     st->carry_n = n - cut;
@@ -1198,7 +1206,9 @@ int itila2_set_monitor(itila_t h, int per_over, const char *words, double bonus)
  * force_cut); live: the open text after it.  *last_mark: the last key-down before the cut;
  * *seg_ev: the committed stretch's evidence in nats (its marks' LLR).  Returns the commit point,
  * -1 when the window shows no CW. */
-#define STREAM_FALLBACK_S 3.0     /* no word gap for this long: commit at the window's cut */
+#define STREAM_FALLBACK_S 3.0     /* [guess] no word gap for this long: commit at the window's cut */
+#define MARK_DITS    4.0          /* [def] dits a mark takes with the gap after it, on average (a dit 2, a dah 4,
+                                   * letter and word gaps more) */
 static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int n, int commit_from,
                        double ev_thresh, char *stable, char *live, int len, int *last_mark,
                        double *seg_ev, int force_cut) {
@@ -1206,7 +1216,20 @@ static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int 
     if (commit_from < 0) commit_from = 0;
     if (commit_from > n) commit_from = n;
     for (int i = 0; i < n; i++) sc->raw[i] = is_num(env[i]) ? env[i] : 0.0;
-    if (!decode_window(st, sc, n, ev_thresh)) return -1;
+    /* The window mostly repeats the last step's.  The models are fitted again only when the new
+     * audio since the last fit could teach one: as long as OVER_MARKS marks at the carried speed. */
+    int fresh = n;                              /* samples since the last step: where its tail lies now */
+    for (int at = n - STREAM_TAIL; st->stream_have && at >= 0; at--)
+        if (memcmp(sc->raw + at, st->stream_tail, sizeof st->stream_tail) == 0) { fresh = n - STREAM_TAIL - at; break; }
+    if (n >= STREAM_TAIL) { memcpy(st->stream_tail, sc->raw + n - STREAM_TAIL, sizeof st->stream_tail); st->stream_have = 1; }
+    st->stream_fresh += fresh;
+    int learn = st->n_bank == 0
+        || st->stream_fresh >= OVER_MARKS * MARK_DITS * exp(st->bank[st->n_bank - 1].mu[C_DIT]);
+    if (!learn && !decode_window(st, sc, n, ev_thresh, 0)) learn = 1;   /* nothing read: fit afresh */
+    if (learn) {
+        st->stream_fresh = 0;
+        if (!decode_window(st, sc, n, ev_thresh, 1)) return -1;
+    }
 
     int cut = commit_cut(sc, n);
     if (cut < commit_from) cut = commit_from;
