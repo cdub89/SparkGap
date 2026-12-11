@@ -71,7 +71,8 @@ ITILA_WINDOW_SEC = 30.0   # was itila_window_sec 30
 ITILA_EV_THRESH = 1.5     # was itila_ev_thresh 1.5
 ITILA_MAX_BINS = 512      # was itila_max_bins 512
 SIGNAL_MIN_SNR = 12.0     # was signal_min_snr 12, at all four read sites
-TIMING_COST_MAX = 100.0   # was gate_timing_cost on, timing_cost_max 100
+TIMING_COST_MAX = 100.0   # was gate_timing_cost on, timing_cost_max 100 (itila, itila2)
+TIMING_COST_MAX_ITILA2B = 30.0   # itila2b's cost (10 x mean squared timing error): good copy <= 16, junk 30 to 60
 TONE_LOCK_HZ = 8.0        # was itila2_tone_lock_hz 8
 KNOWN_BONUS = 3.0         # was itila_known_bonus 3, with itila_known_calls rbn
 
@@ -2736,6 +2737,10 @@ def _select_cw_decoder(name):
     _two_paths = name != 'itila2b'
     log.info("CW decoder: %s (%s, %s)", name, _itila_lib_path, _scanner_lib_path)
     return _itila_lib_path
+
+def _timing_cost_max():
+    """The cost gate's limit on the selected decoder's own cost scale."""
+    return TIMING_COST_MAX_ITILA2B if _itila_lib_path == _ITILA_LIBS['itila2b'] else TIMING_COST_MAX
 
 def _skim_bandwidth_khz(cfg):
     """Width each band is advertised with (SETT, the RBN band list): skim_bandwidth_khz, else the
@@ -8812,7 +8817,7 @@ class SparkGap:
                 valid_calls=calls,
                 enable_caller_spotting=bool(self.cfg.get('enable_caller_spotting', True)),
                 gate_timing_cost=True,  # was gate_timing_cost: on
-                timing_cost_max=TIMING_COST_MAX,
+                timing_cost_max=_timing_cost_max(),
                 exclude_ft8_freqs=True,    # was exclude_ft8_freqs: on
                 exclude_ft4_freqs=False,   # was exclude_ft4_freqs: off
                 cw_whole_segment=True,     # was cw_whole_segment: on
@@ -10316,7 +10321,7 @@ def run_file_mode(args, config):
         exclude_ft4_freqs=False,   # was exclude_ft4_freqs: off
         cw_whole_segment=True,     # was cw_whole_segment: on
         gate_timing_cost=True,     # was gate_timing_cost: on
-        timing_cost_max=TIMING_COST_MAX,
+        timing_cost_max=_timing_cost_max(),
     )
 
     center_khz = args.center_khz
