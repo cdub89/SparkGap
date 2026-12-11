@@ -67,6 +67,8 @@ def test_afc_is_reported_for_itila2() -> None:
     assert eff["itila2_afc"] is True and "itila2_afc" not in defaults    # built in
     assert eff["itila2_tone_lock_hz"] == 8.0
     assert _gui_settings({"cw_decoder": "itila"}, 48_000)[0]["itila2_afc"] is None
+    eff = _gui_settings({"cw_decoder": "itila2b"}, 48_000)[0]     # itila2b runs AFC and tone lock too
+    assert eff["itila2_afc"] is True and eff["itila2_tone_lock_hz"] == 8.0
 
 
 def test_the_gated_rule_is_reported_with_the_level_it_applies() -> None:
