@@ -37,19 +37,22 @@ lib.itila2b_test_decode_runs.argtypes = [PI, PI, ct.c_int, ct.c_double, ct.c_cha
 RATE_HZ = 200
 DIT_20WPM = 12            # samples
 NO_COST = 999.0
-MORSE = {'A': '.-', 'B': '-...', 'C': '-.-.', 'D': '-..', 'E': '.', 'F': '..-.', 'G': '--.', 'H': '....',
-         'I': '..', 'J': '.---', 'K': '-.-', 'L': '.-..', 'M': '--', 'N': '-.', 'O': '---', 'P': '.--.',
-         'Q': '--.-', 'R': '.-.', 'S': '...', 'T': '-', 'U': '..-', 'V': '...-', 'W': '.--', 'X': '-..-',
-         'Y': '-.--', 'Z': '--..', '1': '.----', '7': '--...', '3': '...--', '5': '.....', '9': '----.'}
+MORSE = {
+    'A': '.-', 'B': '-...', 'C': '-.-.', 'D': '-..', 'E': '.', 'F': '..-.', 'G': '--.',
+    'H': '....', 'I': '..', 'J': '.---', 'K': '-.-', 'L': '.-..', 'M': '--', 'N': '-.',
+    'O': '---', 'P': '.--.', 'Q': '--.-', 'R': '.-.', 'S': '...', 'T': '-', 'U': '..-',
+    'V': '...-', 'W': '.--', 'X': '-..-', 'Y': '-.--', 'Z': '--..', '1': '.----',
+    '7': '--...', '3': '...--', '5': '.....', '9': '----.'}
 
 
 def _runs(text: str, dit: float, dah: float, elem: float, letter: float, word: float,
           jitter: float = 0.0) -> list[tuple[int, int]]:
-    """(is_mark, samples) of text keyed with these lengths in samples, each spread by jitter (log sd)."""
+    """(is_mark, samples) of text keyed with these lengths in samples,
+    each spread by jitter (log sd)."""
     rng = np.random.default_rng(1)
 
     def n(x: float) -> int:
-        return max(2, int(round(x * float(np.exp(jitter * rng.standard_normal())))))
+        return max(2, round(x * float(np.exp(jitter * rng.standard_normal()))))
     out: list[tuple[int, int]] = [(0, int(word))]
     for wi, w in enumerate(text.split()):
         if wi:
@@ -82,7 +85,8 @@ def _key(runs: list[tuple[int, int]], lead_s: float = 1.0, tail_s: float = 2.0) 
 
 
 def _noisy(key: np.ndarray, noise: float = 0.05, seed: int = 0) -> np.ndarray:
-    return np.ascontiguousarray(np.abs(0.02 + key + noise * np.random.default_rng(seed).standard_normal(len(key))))
+    hiss = noise * np.random.default_rng(seed).standard_normal(len(key))
+    return np.ascontiguousarray(np.abs(0.02 + key + hiss))
 
 
 def _env(runs: list[tuple[int, int]], lead_s: float = 1.0, tail_s: float = 2.0) -> np.ndarray:
@@ -149,7 +153,8 @@ def test_two_senders_each_at_their_own_level_and_timing(dec) -> None:
     """A strong heavy fist, then one 40 dB down with long element gaps, in one window."""
     u = DIT_20WPM
     a = _key(_runs("CQ CQ DE WX7V WX7V K", u, 3.5 * u, 0.6 * u, 4 * u, 10 * u), tail_s=2.5)
-    b = _key(_runs("WX7V DE K3ECT K3ECT MY NAME IS HUGH", u, 3.6 * u, 2.2 * u, 5.5 * u, 12 * u), lead_s=0.0)
+    b = _key(_runs("WX7V DE K3ECT K3ECT MY NAME IS HUGH", u, 3.6 * u, 2.2 * u, 5.5 * u, 12 * u),
+             lead_s=0.0)
     env = _noisy(np.concatenate([100.0 * a, b]))             # one noise floor under both
     assert _feed(dec, env) == "CQ CQ DE WX7V WX7V K WX7V DE K3ECT K3ECT MY NAME IS HUGH"
 
@@ -163,13 +168,14 @@ def test_feed_pow_gives_a_power_per_word(dec) -> None:
     assert 0.8 < lib.itila_get_mark_power(dec) < 1.3
     out = (ct.c_double * 16)()
     assert lib.itila2_get_word_pow(dec, out, 16) == 5
-    assert all(0.8 < out[i] < 1.3 for i in (1, 2, 3))      # DE and the calls; CQ and K are too short or fine
+    # DE and the calls; CQ and K are too short or fine
+    assert all(0.8 < out[i] < 1.3 for i in (1, 2, 3))
 
 
 def test_stream_step_commits_at_a_word_gap(dec) -> None:
     u = DIT_20WPM
     env = _env(_runs(TEXT, u, 3 * u, u, 3 * u, 7 * u), tail_s=0.0)
-    env = np.ascontiguousarray(env[:len(env) - 7 * u - 20])          # the window ends inside HUGH's H
+    env = np.ascontiguousarray(env[:len(env) - 7 * u - 20])  # the window ends inside HUGH's H
     stable, live = ct.create_string_buffer(512), ct.create_string_buffer(512)
     last, ev = ct.c_int(-1), ct.c_double(0.0)
     cut = lib.itila2_stream_step(dec, env.ctypes.data_as(P), len(env), 0, 1.5, stable, live, 512,
@@ -191,7 +197,7 @@ def test_known_call_bonus_keeps_a_call_whole(dec) -> None:
     u = DIT_20WPM
     runs = _runs("CQ CQ DE K1VUT K1VUT K", u, 3 * u, u, 3 * u, 7 * u)
     marks = 0
-    for i, (is_mark, _) in enumerate(runs):                   # stretch the V-U gap of the first K1VUT
+    for i, (is_mark, _) in enumerate(runs):  # stretch the V-U gap of the first K1VUT
         marks += is_mark
         if marks == 32 and is_mark:                           # CQ CQ DE = 19 marks, K 1 V = 13
             runs[i + 1] = (0, int(4.4 * u))
