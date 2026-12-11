@@ -4467,7 +4467,6 @@ class _ItilaScanner:
         # the gate flag so we can observe distributions in production.
         self.gate_timing_cost = bool(gate_timing_cost)
         self.timing_cost_max  = float(timing_cost_max)
-        from scipy.signal import butter
         self.ev_thresh       = ev_thresh
         self._window_sec     = window_sec
 
@@ -4477,8 +4476,11 @@ class _ItilaScanner:
         self._window_samples = int(window_sec * self._envelope_rate)
 
         fs_pcm = DECODER_RATE  # 12000 Hz
-        sos_100 = butter(6, 100.0 / (fs_pcm / 2.0), btype='low', output='sos')
-        sos_200 = butter(6, 200.0 / (fs_pcm / 2.0), btype='low', output='sos')
+        sos_100 = sos_200 = None   # itila2b's scanner takes no IIR (SOS) arguments
+        if _scanner_lib_path != _SCANNER_LIBS['itila2b']:
+            from scipy.signal import butter
+            sos_100 = butter(6, 100.0 / (fs_pcm / 2.0), btype='low', output='sos').astype(np.float64)
+            sos_200 = butter(6, 200.0 / (fs_pcm / 2.0), btype='low', output='sos').astype(np.float64)
 
         # f_hz -> bin state (text, pending spots); the C scanner owns the decoder handles
         self._bins = {}
@@ -4491,7 +4493,7 @@ class _ItilaScanner:
             self._window_samples, 4096,
             grid_hz,
             band_min_khz * 1000.0, band_max_khz * 1000.0,
-            sos_100.astype(np.float64), sos_200.astype(np.float64),
+            sos_100, sos_200,
         )
 
         # Set up C decode loop — decoder handles managed by scanner
