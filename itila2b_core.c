@@ -704,6 +704,10 @@ static void level_flat(scratch_t *sc, int a, int b, double level, double noise) 
         k = nxt - 1;
     }
     for (int k = 0; k < nb; k++) if (lev[k] < 0.0) lev[k] = -lev[k];
+    /* Aliased scratch (the keying search's arrays, written only after level_flat returns): bs holds
+     * each sample's block level; bm the elements' heights, pm_i their starts, ps_i their ends. */
+    double *blk_lev = sc->bs, *elem_h = sc->bm;
+    int *elem_a = sc->pm_i, *elem_b = sc->ps_i;
     for (int t = a; t < b; t++) {
         double x = (t - a - BLK / 2) / (double)BLK;      /* block centres */
         int k = x < 0.0 ? 0 : (int)x;
@@ -712,15 +716,11 @@ static void level_flat(scratch_t *sc, int a, int b, double level, double noise) 
         f = f < 0.0 ? 0.0 : f > 1.0 ? 1.0 : f;
         double l = nb > 1 ? lev[k] + (lev[k + 1] - lev[k]) * f : lev[0];
         sc->y[t] = sc->raw[t] * level / l;
-        sc->cs[t] = l;
+        blk_lev[t] = l;
     }
-    /* Elements: runs over the floor.  Aliased scratch (the keying search's arrays, written only
-     * after level_flat returns): bm holds their heights, pm_i their starts, ps_i their ends. */
-    double *elem_h = sc->bm;
-    int *elem_a = sc->pm_i, *elem_b = sc->ps_i;
-    int nr = 0, run = -1;
+    int nr = 0, run = -1;                       /* elements: runs over the floor */
     for (int t = a; t <= b; t++) {
-        double thr = t < b ? fmax(ELEM_FLOOR * sc->cs[t], ACT_X * noise) : 0.0;
+        double thr = t < b ? fmax(ELEM_FLOOR * blk_lev[t], ACT_X * noise) : 0.0;
         if (t < b && sc->raw[t] > thr) { if (run < 0) run = t; continue; }
         if (run >= 0 && t - run >= ELEM_MIN) {
             elem_a[nr] = run; elem_b[nr] = t;
