@@ -1,6 +1,6 @@
 /*
  * itila2b_scanner.h: the API of itila2b_scanner.c (libitila2b_scanner.so). The same calls as
- * itila_scanner.h, except itila_sc_create takes no IIR (SOS) arguments.
+ * itila_scanner.h, except itila_sc_create takes no IIR (SOS) arguments, plus the itila2 calls below.
  */
 
 #ifndef ITILA2B_SCANNER_H
@@ -43,12 +43,12 @@ void itila_sc_feed_iq(ItilaSc *sc,
 void itila_sc_mark_evidence(ItilaSc *sc, double f_hz);
 int  itila_sc_set_pause(ItilaSc *sc, int on);   /* no new bins while on */
 
-/* itila2 scanner only: keep bins off [lo_hz, hi_hz] for hold_sec (RTTY tones). */
+/* Keep bins off [lo_hz, hi_hz] for hold_sec (RTTY tones). */
 void itila_sc_exclude(ItilaSc *sc, double lo_hz, double hi_hz, double hold_sec);
 unsigned long long itila_sc_excl_released(ItilaSc *sc);
 unsigned long long itila_sc_excl_blocked(ItilaSc *sc);
 
-/* ---- itila2 scanner only (the exports below are not in libitila_scanner.so) ---- */
+/* ---- the exports below are not in libitila_scanner.so ---- */
 
 /* Per-bin DSP threads, C decode and its decoder hooks. */
 int itila_sc_set_threads(ItilaSc *sc, int n);
@@ -64,13 +64,10 @@ void itila_sc_set_decoder_pow(ItilaSc *sc,
                               const char *(*feed_pow_fn)(void*, const double*, const double*, int, double, double),
                               double (*get_mark_pow_fn)(void*));
 void itila_sc_set_word_pow(ItilaSc *sc, int (*fn)(void *h, double *out, int max));
-/* itila2_scanner.c keeps its own anonymous ScDecodeResult, so only itila2b_scanner.c declares this. */
-#ifdef ITILA2B_SCANNER
 /* One decoded window, 304 bytes (RESULT_SIZE in hpsdr_fast.c and sparkgap.py). */
 typedef struct ScDecodeResult ScDecodeResult;
 int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                           ScDecodeResult *results, int max_results);
-#endif
 
 /* AFC, folded masks, tone lock, SNR marks. */
 int    itila_sc_set_afc(ItilaSc *sc, int on);
@@ -115,4 +112,4 @@ int itila_sc_list_bin_ages(ItilaSc *sc, int *ages_out, int max_out);
 }
 #endif
 
-#endif /* ITILA_SCANNER_H */
+#endif /* ITILA2B_SCANNER_H */
