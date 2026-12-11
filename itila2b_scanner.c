@@ -86,8 +86,9 @@
 
 #include "itila_fir_coeffs.h"
 /* Hot loops built twice, AVX2/FMA and baseline, chosen at load time: portable builds keep
- * running on older CPUs and get the native speed on newer ones (cdub89/SparkGap#19 A4). */
-#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
+ * running on older CPUs and get the native speed on newer ones (cdub89/SparkGap#19 A4).  Not under
+ * ThreadSanitizer: the clones' resolver runs before it has started. */
+#if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__) && !defined(__SANITIZE_THREAD__)
 #define HOT_CLONES __attribute__((target_clones("arch=x86-64-v3", "default")))
 #else
 #define HOT_CLONES
@@ -222,6 +223,12 @@ static int  front_init(struct ItilaSc *sc);
 static void front_free(struct ItilaSc *sc);
 
 /* ---- per-bin state ---- */
+/* itila2_tone_lock's edits to a bin's envelope, applied to each window as it is copied (env_window); the
+ * ring itself is never rewritten.  A blank holds [k0, k1) at `hold`, the sample before k0 as it read
+ * when the blank was made; a restore puts back every blank of its over, at float precision as the
+ * saved copy it replaces did. */
+typedef struct { int64_t k0, k1; double hold; uint32_t over; int restore; } ScEv;
+
 typedef struct {
     double f_hz;
     int    active;
@@ -235,8 +242,13 @@ typedef struct {
     double dl3_100[2*FIR_STAGE3_LEN];
     int    dl3_count;
 
+    /* The envelope ring: sample k at env100[k % SC_ENV_CAP].  The feed's per-bin DSP (no sc->lock) writes
+     * env_tot and reads tail_w; the readers (sc->lock) see [env_tail, env_head).  block_start copies the
+     * tail to tail_w, block_end publishes env_tot as env_head, both under sc->lock. */
     double env100[SC_ENV_CAP];
-    int    env_n;
+    int64_t env_tail;                  /* the oldest sample held; only the consumer (decode, monitor trim) moves it */
+    int64_t env_head;                  /* env_tot at the last block's end */
+    int64_t tail_w;                    /* env_tail as this block began */
     int64_t created_sample;           /* 12 kHz units; int64 so long runs never wrap */
     int64_t last_evidence;
     double snr_db;                    /* the strongest scan peak assigned to it in its latest scan */
@@ -258,7 +270,8 @@ typedef struct {
     double afc_hz;
     double afc_pi, afc_pq, afc_re, afc_im, afc_pw, afc_peak, afc_floor;
 
-    int64_t env_tot;                   /* envelope samples ever pushed: env[k] is sample env_tot - env_n + k */
+    int64_t env_tot;                   /* envelope samples ever pushed (the ring's head) */
+    double  afc_pub;                   /* afc_hz at the last block's end */
     /* itila2_tone_lock (itila_sc_set_tone_lock): the wide path's words and the bin's lock, see tone_lock_step */
     struct ScToneLock {
         int64_t n;                     /* 2 kHz samples seen */
@@ -273,15 +286,70 @@ typedef struct {
         int64_t hist_t;
         int     over_n, over_key;      /* the held off-lock over: words, key-down samples */
         int64_t over_k0[24], over_k1[24], over_end;
-        int     over_s0[24];           /* each word's start in the saved copy; -1 not blanked */
+        int     over_s0[24];           /* each word: >= 0 blanked, -1 not */
         int     over_kept;             /* the over passed TL_OVER_MAX: restored, its later words left alone */
         int     over_wide;             /* the over is more than TL_NARROW_HZ off the lock: nothing to blank */
         double  over_tone;
-        float  *sv100;                 /* the held over's original envelope (TL_SAVE samples, made on first use) */
-        int     sv_n;
+        int     sv_n;                  /* samples the held over blanked (TL_SAVE at most, as when each was saved to put back) */
+        uint32_t over_id;              /* overs ended: the held over's events carry it */
     } tl;
+    ScEv   *ev;                        /* the tone lock's events, oldest first (made on first use) */
+    int     ev_n, ev_cap;
+    int     ev_pub;                    /* ev_n at the last block's end: the readers' events */
 } ScBin;
 #define TL_OVER_WORDS 24
+
+/* Samples a bin's envelope ring holds, as the readers see it. */
+static inline int env_len(const ScBin *b) { return (int)(b->env_head - b->env_tail); }
+
+/* Envelope samples [a, a + n) of a bin's ring into out. */
+static void env_copy(const ScBin *b, int64_t a, int n, double *out)
+{
+    int s = (int)(a % SC_ENV_CAP), m = SC_ENV_CAP - s < n ? SC_ENV_CAP - s : n;
+    memcpy(out, b->env100 + s, (size_t)m * sizeof(double));
+    memcpy(out + m, b->env100, (size_t)(n - m) * sizeof(double));
+}
+
+/* Samples [a, a + n) as the tone lock left them: the ring, then its first n_ev events in order.  An
+ * over's blanks are contiguous, followed by its restore if it was put back. */
+static void env_window(const ScBin *b, int n_ev, int64_t a, int n, double *out)
+{
+    env_copy(b, a, n, out);
+    const ScEv *e = b->ev;
+    for (int i = 0; i < n_ev; ) {
+        int j = i;
+        while (j < n_ev && !e[j].restore && e[j].over == e[i].over) j++;
+        int back = j < n_ev && e[j].restore && e[j].over == e[i].over;
+        for (int k = i; k < j; k++) {
+            int64_t lo = e[k].k0 > a ? e[k].k0 : a, hi = e[k].k1 < a + n ? e[k].k1 : a + n;
+            for (int64_t s = lo; s < hi; s++)
+                out[s - a] = back ? (double)(float)out[s - a] : e[k].hold;
+        }
+        i = back ? j + 1 : j;
+    }
+}
+
+/* Events a bin may make in one process_one: one blank per word and one restore per over, a word
+ * needs an element of TL_ELEM_MIN, and a new bin's pre-roll adds up to ring_k (7) blocks of 384. */
+#define SC_EV_RESERVE 128
+
+/* Drop the events wholly before the tail; with grow, make room for SC_EV_RESERVE more.  Caller holds
+ * sc->lock and the per-bin DSP is not running (block_start). */
+static void ev_prepare(ScBin *b, int grow)
+{
+    int d = 0;
+    while (d < b->ev_n && (b->ev[d].restore || b->ev[d].k1 <= b->env_tail)) d++;
+    if (d) {
+        memmove(b->ev, b->ev + d, (size_t)(b->ev_n - d) * sizeof *b->ev);
+        b->ev_n -= d;
+        b->ev_pub = b->ev_pub > d ? b->ev_pub - d : 0;
+    }
+    if (grow && b->ev_cap - b->ev_n < SC_EV_RESERVE) {
+        int cap = b->ev_n + 2 * SC_EV_RESERVE;
+        ScEv *e = realloc(b->ev, (size_t)cap * sizeof *e);
+        if (e) { b->ev = e; b->ev_cap = cap; }
+    }
+}
 
 typedef struct { double power; double f_hz; double snr; double f_exact; } ScPeak;
 
@@ -343,9 +411,12 @@ struct ItilaSc {
 
     /* Locks, taken in this order.  feed_lock: one itila_sc_feed_iq at a time, and the calls that touch
      * its own state (scan and block buffers, the ring of block spectra, the front end, in_fed's meaning
-     * mid-feed): monitor_open, free.  lock: state other threads read or write (bins, envelopes,
-     * noise, candidates, exclusions, counters); feed_iq holds it only for the scan's bin stages and
-     * process_bins, not for its FFTs. */
+     * mid-feed, the monitor bin, the DSP worker pool): monitor_open, monitor_close, set_threads, free.
+     * lock: bin lifecycle (active, spawn, evict, decoder handles, in_decode), settings, what each block
+     * publishes (env_head, ev_pub, afc_pub, pow end_pub, env_drops), noise, candidates, exclusions,
+     * counters.  feed_iq holds it for the scan's bin stages and as each block starts and ends
+     * (block_start, block_end), never for its FFTs or the per-bin DSP (process_bins), which reads only
+     * sc->run and its own bins. */
     pthread_mutex_t feed_lock;
     pthread_mutex_t lock;
 
@@ -353,14 +424,18 @@ struct ItilaSc {
      * 200 Hz, in step with env100, and the band's noise density per Hz. NULL / 0 while off. */
     struct ScPow {
         double dl3[2*FIR_STAGE3_LEN];
-        int    n;              /* samples held in p, from the start of env100 */
-        float *p;              /* pow_cap, in pow_buf */
+        int64_t end;           /* envelope samples up to this one have their power in p (NAN in gaps) */
+        int64_t end_pub;       /* end at the last block's end: the decode's */
+        float *p;              /* ring of pow_cap: sample k at p[k % pow_cap], in pow_buf */
     } *pow;
     float  *pow_buf;       /* SC_MAX_BINS x pow_cap; a slot takes memory once a bin uses it */
     int     pow_cap;       /* 1.5 decode windows: power past it is not kept (NAN), the envelope is */
     double *scan_pow;      /* energy_win linear bin powers for the noise percentile */
     double  sum_w2;        /* sum of scan_win^2 */
     double  n0;            /* noise density, input power per Hz; 0 until the first scan */
+
+    /* The settings process_bins reads, copied under lock as each block starts (block_start) */
+    struct { int afc, pow_cap; double tl_gate, afc_decay, afc_rise; struct ScPow *pow; } run;
 
     int     afc;           /* itila2_afc (itila_sc_set_afc) */
     double  tl_gate_hz;    /* itila2_tone_lock: blank short overs further than this from the lock; 0 off */
@@ -737,10 +812,15 @@ static inline __attribute__((always_inline)) void scan_spawn_bins(ItilaSc *sc, c
         if (slot < 0) continue;
 
         ScBin *bin = &sc->bins[slot];
-        float *sv100 = bin->tl.sv100;   /* the tone lock's buffer outlives the slot's use */
+        ScEv *ev = bin->ev;             /* the tone lock's events buffer outlives the slot's use */
+        int ev_cap = bin->ev_cap;
         memset(bin, 0, sizeof(ScBin));
-        bin->tl.sv100 = sv100;
-        if (sc->pow) { memset(sc->pow[slot].dl3, 0, sizeof(sc->pow[slot].dl3)); sc->pow[slot].n = 0; }
+        bin->ev = ev;
+        bin->ev_cap = ev_cap;
+        if (sc->pow) {
+            memset(sc->pow[slot].dl3, 0, sizeof(sc->pow[slot].dl3));
+            sc->pow[slot].end = sc->pow[slot].end_pub = 0;
+        }
         bin->f_hz           = sc->cand[cand_idx].f_sum / sc->cand[cand_idx].n_avg;
         bin->created_sample = sc->total_samples;
         bin->active  = 1;
@@ -814,40 +894,35 @@ static double fir_dot(const double *dl, int pos, const double *h, int len)
                                 * not blanked, so a runner keying under a neighbour's words (they need not
                                 * wait for him, as a caller does) keeps his copy */
 
-/* Blank word w of the held over, held at the level just before it, keeping the original to put back. */
+/* Blank word w of the held over, held at the level just before it (an event: see ScEv). */
 static void tone_blank(ScBin *b, int w)
 {
     struct ScToneLock *t = &b->tl;
-    int64_t base = b->env_tot - b->env_n;
+    int64_t base = b->tail_w;
     int64_t k0 = t->over_k0[w], k1 = t->over_k1[w];
     if (k1 > b->env_tot) k1 = b->env_tot;
     if (k0 < base + 1) k0 = base + 1;                    /* already drained, or the first sample */
     t->over_s0[w] = -1;
     if (k0 >= k1 || t->over_wide) return;
-    if (!t->sv100 && !(t->sv100 = malloc(TL_SAVE * sizeof(float)))) return;
+    if (b->ev_n + 2 > b->ev_cap) return;                 /* no room for it and its restore (ev_prepare) */
     if (t->sv_n + (k1 - k0) > TL_SAVE) return;           /* no room to put it back: leave it */
-    t->over_k0[w] = k0; t->over_k1[w] = k1; t->over_s0[w] = t->sv_n;
-    double h100 = b->env100[k0 - 1 - base];
-    for (int64_t k = k0; k < k1; k++) {
-        t->sv100[t->sv_n++] = (float)b->env100[k - base];
-        b->env100[k - base] = h100;
-    }
+    t->over_s0[w] = t->sv_n;
+    double h100;
+    env_window(b, b->ev_n, k0 - 1, 1, &h100);
+    b->ev[b->ev_n++] = (ScEv){ k0, k1, h100, t->over_id, 0 };
+    t->sv_n += (int)(k1 - k0);
 }
 
-/* The over is a QSO after all: put back what is still in the buffer, last word first. */
+/* The over is a QSO after all: put its blanks back. */
 static void tone_restore(ScBin *b)
 {
     struct ScToneLock *t = &b->tl;
-    int64_t base = b->env_tot - b->env_n;
-    for (int w = t->over_n - 1; w >= 0; w--) {
-        if (t->over_s0[w] < 0) continue;
-        for (int64_t k = t->over_k0[w]; k < t->over_k1[w]; k++)
-            if (k >= base) {
-                int j = t->over_s0[w] + (int)(k - t->over_k0[w]);
-                b->env100[k - base] = t->sv100[j];
-            }
+    int any = 0;
+    for (int w = 0; w < t->over_n; w++) {
+        if (t->over_s0[w] >= 0) any = 1;
         t->over_s0[w] = -1;
     }
+    if (any) b->ev[b->ev_n++] = (ScEv){ 0, 0, 0.0, t->over_id, 1 };
     t->over_kept = 1;
 }
 
@@ -875,6 +950,7 @@ static void tone_over_flush(ItilaSc *sc, ScBin *b)
         for (int w = 0; w < t->over_n; w++)
             if (t->over_s0[w] >= 0) __atomic_add_fetch(&sc->tl_blanked, 1, __ATOMIC_RELAXED);
     t->over_n = 0; t->over_key = 0; t->over_kept = 0; t->sv_n = 0;
+    t->over_id++;
 }
 
 /* A word has ended: judge it against the lock, hold it with its over or let the over go, and add
@@ -902,13 +978,13 @@ static void tone_word_close(ItilaSc *sc, ScBin *b)
         float main_k = 0.0f, second = 0.0f;                /* key time within +-2 Hz of a tone */
         for (int i = best - 2; i <= best + 2; i++) if (i >= 0 && i <= 2 * TL_HIST_HZ) main_k += t->hist[i];
         for (int c = 2; c <= 2 * TL_HIST_HZ - 2; c++) {
-            if (fabs((double)(c - TL_HIST_HZ) - lock) <= sc->tl_gate_hz) continue;
+            if (fabs((double)(c - TL_HIST_HZ) - lock) <= sc->run.tl_gate) continue;
             float k = 0.0f;
             for (int i = c - 2; i <= c + 2; i++) k += t->hist[i];
             if (k > second) second = k;
         }
         __atomic_add_fetch(&sc->tl_words, 1, __ATOMIC_RELAXED);
-        if (main_k >= TL_DOM * second && fabs(t->w_tone - lock) > sc->tl_gate_hz) {
+        if (main_k >= TL_DOM * second && fabs(t->w_tone - lock) > sc->run.tl_gate) {
             if (t->over_n > 0 && !same_over) tone_over_flush(sc, b);
             if (t->over_n == 0) t->over_wide = fabs(t->w_tone - lock) > TL_NARROW_HZ;
             t->over_tone = t->w_tone;
@@ -941,7 +1017,7 @@ static void tone_lock_step(ItilaSc *sc, ScBin *b, double zi, double zq)
         t->on = 0;
         if (t->len >= TL_ELEM_MIN) {
             double tone = atan2(t->ei, t->er) * TL_FS / (2.0 * M_PI)
-                        + (sc->afc ? b->afc_hz : 0.0);                 /* from the bin's frequency, not AFC's */
+                        + (sc->run.afc ? b->afc_hz : 0.0);             /* from the bin's frequency, not AFC's */
             if (t->w_n > 0 && (t->n - t->w_end > TL_WORD_GAP || fabs(tone - t->w_tone) > TL_WORD_HZ))
                 tone_word_close(sc, b);
             if (t->w_n == 0) { t->w_e0 = t->e0; t->w_tone = tone; t->w_key = 0; }
@@ -962,8 +1038,8 @@ static void tone_lock_step(ItilaSc *sc, ScBin *b, double zi, double zq)
 static inline __attribute__((always_inline)) int bin_push_2k(ItilaSc *sc, ScBin *b,
         double s2_100i, double s2_100q, double s2_200i, double s2_200q)
 {
-    if (sc->tl_gate_hz > 0.0) tone_lock_step(sc, b, s2_200i, s2_200q);
-    if (sc->afc) {      /* phase step and power of the wide path over this 200 Hz step */
+    if (sc->run.tl_gate > 0.0) tone_lock_step(sc, b, s2_200i, s2_200q);
+    if (sc->run.afc) {  /* phase step and power of the wide path over this 200 Hz step */
         b->afc_re += s2_200i * b->afc_pi + s2_200q * b->afc_pq;
         b->afc_im += s2_200q * b->afc_pi - s2_200i * b->afc_pq;
         b->afc_pw += s2_200i * s2_200i + s2_200q * s2_200q;
@@ -976,15 +1052,15 @@ static inline __attribute__((always_inline)) int bin_push_2k(ItilaSc *sc, ScBin 
     /* Stage 3: push envelope into FIR3 delay lines, decimate 10:1 */
     int pos3 = b->dl3_count % FIR_STAGE3_LEN;
     b->dl3_100[pos3] = b->dl3_100[pos3 + FIR_STAGE3_LEN] = env2_100;
-    struct ScPow *spw = sc->pow && b != sc->mon ? &sc->pow[b - sc->bins] : NULL;
+    struct ScPow *spw = sc->run.pow && b != sc->mon ? &sc->run.pow[b - sc->bins] : NULL;
     if (spw)        /* itila2_snr_decoder: the same smoother on linear power, before the magnitude */
         spw->dl3[pos3] = spw->dl3[pos3 + FIR_STAGE3_LEN] = s2_100i*s2_100i + s2_100q*s2_100q;
     if (++b->dl3_count == FIR_STAGE3_LEN * SC_DEC3) b->dl3_count = 0;
 
     if (b->dl3_count % SC_DEC3 != 0) return 0;
-    if (sc->afc) {      /* re-centre, once per 200 Hz sample */
-        b->afc_peak = fmax(b->afc_pw, b->afc_peak * sc->afc_decay);
-        b->afc_floor = b->afc_floor > 0.0 ? fmin(b->afc_pw, b->afc_floor * sc->afc_rise) : b->afc_pw;
+    if (sc->run.afc) {  /* re-centre, once per 200 Hz sample */
+        b->afc_peak = fmax(b->afc_pw, b->afc_peak * sc->run.afc_decay);
+        b->afc_floor = b->afc_floor > 0.0 ? fmin(b->afc_pw, b->afc_floor * sc->run.afc_rise) : b->afc_pw;
         double w = b->afc_pw - SC_AFC_FLOOR_X * b->afc_floor;
         if (w > 0.0 && b->afc_peak > 0.0) {
             double resid = atan2(b->afc_im, b->afc_re) * TL_FS / (2.0 * M_PI);
@@ -999,14 +1075,15 @@ static inline __attribute__((always_inline)) int bin_push_2k(ItilaSc *sc, ScBin 
     /* Output one 200 Hz envelope sample */
     double env_100 = fir_dot(b->dl3_100, pos3, FIR_STAGE3, FIR_STAGE3_LEN);
 
-    if (b->env_n < SC_ENV_CAP) {
-        if (spw && b->env_n < sc->pow_cap) {        /* samples in step with the envelope; gaps are NAN */
-            for (int k = spw->n; k < b->env_n; k++) spw->p[k] = NAN;
-            spw->p[b->env_n] = (float)fir_dot(spw->dl3, pos3, FIR_STAGE3, FIR_STAGE3_LEN);
-            spw->n = b->env_n + 1;
+    int64_t k = b->env_tot;
+    if (k - b->tail_w < SC_ENV_CAP) {
+        int cap = sc->run.pow_cap;
+        if (spw && k - b->tail_w < cap) {             /* samples in step with the envelope; gaps are NAN */
+            for (int64_t g = spw->end > b->tail_w ? spw->end : b->tail_w; g < k; g++) spw->p[g % cap] = NAN;
+            spw->p[k % cap] = (float)fir_dot(spw->dl3, pos3, FIR_STAGE3, FIR_STAGE3_LEN);
+            spw->end = k + 1;
         }
-        b->env100[b->env_n] = env_100;
-        b->env_n++;
+        b->env100[k % SC_ENV_CAP] = env_100;
         b->env_tot++;
     } else {
         return 1;
@@ -1026,7 +1103,7 @@ HOT_CLONES static int process_bin_fold(ItilaSc *sc, ScBin *b, int slot, double *
     double df  = (double)sc->sample_rate / N;
     double off = b->f_hz - sc->center_hz;
     long k0 = lround(off / df);
-    double sh = off - k0 * df + (sc->afc ? b->afc_hz : 0.0);
+    double sh = off - k0 * df + (sc->run.afc ? b->afc_hz : 0.0);
     for (int p = 0; p < 2; p++) {
         double *ur = yr + p * M, *ui = yi + p * M;
         memset(ur, 0, M * sizeof(double));
@@ -1120,8 +1197,8 @@ static int process_one(ItilaSc *sc, ScBin *b, int stripe)
 }
 
 /* One stripe of the bins: every n_threads-th bin from `stripe`.  A bin's
- * DSP touches only that bin, and the scanner fields read here are constant
- * while process_bins runs, so stripes need no locking. */
+ * DSP touches only that bin, and the scanner fields read here (sc->run, the
+ * front end) are constant while process_bins runs, so stripes need no locking. */
 static int process_stripe(ItilaSc *sc, int stripe)
 {
     int drops = 0;
@@ -1157,26 +1234,21 @@ static void *scan_worker(void *arg)
 }
 
 /* The monitor bin, after the stripes, on the calling thread (stripe 0's scratch is free again).
- * It keeps the newest MON_KEEP samples; nothing drains it. */
+ * It keeps the newest MON_KEEP samples (block_end); nothing drains it. */
 #define MON_KEEP (40 * 200)
 static void monitor_feed(ItilaSc *sc)
 {
-    ScBin *b = sc->mon;
-    if (!b) return;
-    process_one(sc, b, 0);
-    if (b->env_n > SC_ENV_CAP - SC_MON_TRIM) {
-        int drop = b->env_n - MON_KEEP;
-        memmove(b->env100, b->env100 + drop, MON_KEEP * sizeof(double));
-        b->env_n = MON_KEEP;
-    }
+    if (sc->mon) process_one(sc, sc->mon, 0);
 }
 
-static void process_bins(ItilaSc *sc)
+/* Each bin's DSP for one block, without sc->lock (between block_start and block_end).  Returns the
+ * envelope samples dropped on full rings. */
+static uint64_t process_bins(ItilaSc *sc)
 {
     if (sc->n_threads <= 1) {
-        sc->env_drops += (uint64_t)process_stripe(sc, 0);
+        uint64_t drops = (uint64_t)process_stripe(sc, 0);
         monitor_feed(sc);
-        return;
+        return drops;
     }
     pthread_mutex_lock(&sc->pool_lock);
     sc->job_drops = 0;
@@ -1192,8 +1264,49 @@ static void process_bins(ItilaSc *sc)
         pthread_cond_wait(&sc->pool_done, &sc->pool_lock);
     drops += sc->job_drops;
     pthread_mutex_unlock(&sc->pool_lock);
-    sc->env_drops += drops;
     monitor_feed(sc);
+    return drops;
+}
+
+/* The active bins and the monitor; NULL past the last. */
+static ScBin *bin_at(ItilaSc *sc, int i)
+{
+    return i < SC_MAX_BINS ? &sc->bins[i] : i == SC_MAX_BINS ? sc->mon : NULL;
+}
+
+/* A block starts, under sc->lock: the settings and each bin's tail as the DSP will read them, and
+ * the events before the tail dropped with room made for the block's. */
+static void block_start(ItilaSc *sc)
+{
+    sc->run.afc = sc->afc;
+    sc->run.tl_gate = sc->tl_gate_hz;
+    sc->run.afc_decay = sc->afc_decay;
+    sc->run.afc_rise = sc->afc_rise;
+    sc->run.pow = sc->pow;
+    sc->run.pow_cap = sc->pow_cap;
+    for (int i = 0; i <= SC_MAX_BINS; i++) {
+        ScBin *b = bin_at(sc, i);
+        if (!b || !b->active) continue;
+        b->tail_w = b->env_tail;
+        ev_prepare(b, sc->tl_gate_hz > 0.0);
+    }
+}
+
+/* The block has ended, under sc->lock: publish what its DSP made to the readers, and trim the
+ * monitor to its newest MON_KEEP samples. */
+static void block_end(ItilaSc *sc, uint64_t drops)
+{
+    sc->env_drops += drops;
+    for (int i = 0; i <= SC_MAX_BINS; i++) {
+        ScBin *b = bin_at(sc, i);
+        if (!b || !b->active) continue;
+        b->env_head = b->env_tot;
+        b->ev_pub = b->ev_n;
+        b->afc_pub = b->afc_hz;
+        if (sc->pow && i < SC_MAX_BINS) sc->pow[i].end_pub = sc->pow[i].end;
+    }
+    ScBin *m = sc->mon;
+    if (m && m->env_head - m->env_tail > SC_ENV_CAP - SC_MON_TRIM) m->env_tail = m->env_head - MON_KEEP;
 }
 
 static void stop_workers(ItilaSc *sc)
@@ -1209,13 +1322,13 @@ static void stop_workers(ItilaSc *sc)
     sc->pool_stop = 0;
 }
 
-/* Split the per-bin DSP over n threads (1 = the calling thread only).
- * Call before feeding, from the thread that feeds.  Returns the count in use. */
+/* Split the per-bin DSP over n threads (1 = the calling thread only).  Returns the count in use. */
 int itila_sc_set_threads(ItilaSc *sc, int n)
 {
     if (!sc) return 0;
     if (n < 1) n = 1;
     if (n > SC_MAX_THREADS) n = SC_MAX_THREADS;
+    pthread_mutex_lock(&sc->feed_lock);         /* no process_bins in flight */
     pthread_mutex_lock(&sc->lock);
     stop_workers(sc);
     int started = 1;
@@ -1229,6 +1342,7 @@ int itila_sc_set_threads(ItilaSc *sc, int n)
     }
     sc->n_threads = started;
     pthread_mutex_unlock(&sc->lock);
+    pthread_mutex_unlock(&sc->feed_lock);
     return started;
 }
 
@@ -1258,20 +1372,10 @@ int itila_sc_set_decode_threads(ItilaSc *sc, int n)
     return started;
 }
 
-/* A bin's first n power samples, NAN where none was kept. Caller holds sc->lock. */
-static void pow_take(const struct ScPow *pw, int n, double *out)
+/* A bin's power for envelope samples [a, a + n), NAN where none was kept. Caller holds sc->lock. */
+static void pow_take(const struct ScPow *pw, int cap, int64_t a, int n, double *out)
 {
-    for (int j = 0; j < n; j++) out[j] = j < pw->n ? (double)pw->p[j] : NAN;
-}
-
-/* Drop a bin's first n power samples, as the envelope's. Caller holds sc->lock. */
-static void pow_shift(struct ScPow *pw, int n)
-{
-    int keep = pw->n - n;
-    if (keep > 0) {
-        memmove(pw->p, pw->p + n, (size_t)keep * sizeof(float));
-    }
-    pw->n = keep > 0 ? keep : 0;
+    for (int j = 0; j < n; j++) out[j] = a + j < pw->end_pub ? (double)pw->p[(a + j) % cap] : NAN;
 }
 
 /* itila2_afc on or off for every bin; returns the new state. */
@@ -1322,7 +1426,7 @@ double itila_sc_get_afc_hz(ItilaSc *sc, double f_hz)
     pthread_mutex_lock(&sc->lock);
     for (int i = 0; i < SC_MAX_BINS; i++) {
         ScBin *b = &sc->bins[i];
-        if (b->active && fabs(b->f_hz - f_hz) < SC_BIN_MATCH_HZ) { hz = b->afc_hz; break; }
+        if (b->active && fabs(b->f_hz - f_hz) < SC_BIN_MATCH_HZ) { hz = b->afc_pub; break; }
     }
     pthread_mutex_unlock(&sc->lock);
     return hz;
@@ -1563,9 +1667,9 @@ void itila_sc_free(ItilaSc *sc)
     stop_workers(sc);
     for (int i = 0; i < SC_MAX_BINS; i++) {
         if (sc->bins[i].active) bin_free_decoders(sc, &sc->bins[i]);
-        free(sc->bins[i].tl.sv100);
+        free(sc->bins[i].ev);
     }
-    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon); sc->mon = NULL; }
+    if (sc->mon) { free(sc->mon->ev); free(sc->mon); sc->mon = NULL; }
     pthread_mutex_unlock(&sc->lock);
     pthread_mutex_unlock(&sc->feed_lock);
     pthread_mutex_destroy(&sc->lock);
@@ -1689,11 +1793,16 @@ void itila_sc_feed_iq(ItilaSc *sc,
         sc->ring_w = (slot + 1) % sc->ring_k;
         if (sc->ring_cnt < sc->ring_k) sc->ring_cnt++;
         pthread_mutex_lock(&sc->lock);
-        if (sc->n_bins > 0 || sc->mon) {
-            sc->job_slot = slot;
-            process_bins(sc);
-        }
+        int any = sc->n_bins > 0 || sc->mon;
+        if (any) block_start(sc);
         pthread_mutex_unlock(&sc->lock);
+        if (any) {
+            sc->job_slot = slot;
+            uint64_t drops = process_bins(sc);
+            pthread_mutex_lock(&sc->lock);
+            block_end(sc, drops);
+            pthread_mutex_unlock(&sc->lock);
+        }
         memmove(sc->blk_i, sc->blk_i + sc->fL, sc->fP * sizeof(double));
         memmove(sc->blk_q, sc->blk_q + sc->fL, sc->fP * sizeof(double));
         sc->blk_n = sc->fP;
@@ -1967,7 +2076,7 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
         int nj = 0;
         for (int bi = 0; bi < SC_MAX_BINS && nj < room; bi++) {
             ScBin *b = &sc->bins[bi];
-            if (!b->active || b->env_n < win) continue;
+            if (!b->active || env_len(b) < win) continue;
             if (!b->h100) b->h100 = sc->dec_create(200, 100.0);
             ScDecJob *j = &jobs[nj++];
             j->b = b;
@@ -1975,8 +2084,8 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
             j->snr = b->snr_db;
             j->n0 = sc->n0;
             j->h = b->h100;
-            memcpy(j->env, b->env100, (size_t)win * sizeof(double));
-            if (use_pow) pow_take(&sc->pow[bi], win, j->pow);
+            env_window(b, b->ev_pub, b->env_tail, win, j->env);
+            if (use_pow) pow_take(&sc->pow[bi], sc->pow_cap, b->env_tail, win, j->pow);
             b->in_decode = 1;      /* feed_iq's eviction skips it while we are unlocked */
         }
         if (!nj) break;
@@ -2010,11 +2119,8 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                 r->cost = j->cost;
                 memcpy(r->text, j->text, sizeof(r->text));
             }
-            int rem = b->env_n - win;
-            if (rem < 0) rem = 0;
-            memmove(b->env100, b->env100 + win, rem * sizeof(double));
-            if (sc->pow) pow_shift(&sc->pow[b - sc->bins], win);
-            b->env_n = rem;
+            int len = env_len(b);
+            b->env_tail += len < win ? len : win;
         }
     }
     pthread_mutex_unlock(&sc->lock);
@@ -2051,16 +2157,16 @@ static void monitor_seed(ItilaSc *sc, ScBin *m)
     double gap = MON_SEED_HZ;
     for (int k = 0; k < SC_MAX_BINS; k++) {
         ScBin *b = &sc->bins[k];
-        double d = fabs(b->f_hz + b->afc_hz - m->f_hz);
-        if (b->active && b->env_n > 0 && d <= gap) { best = b; gap = d; }
+        double d = fabs(b->f_hz + b->afc_pub - m->f_hz);
+        if (b->active && env_len(b) > 0 && d <= gap) { best = b; gap = d; }
     }
     if (!best) return;
-    int keep = best->env_n - (int)((double)sc->pre_len * SC_ENV_HZ / sc->sample_rate);
+    int keep = env_len(best) - (int)((double)sc->pre_len * SC_ENV_HZ / sc->sample_rate);
     int n = keep < MON_KEEP ? keep : MON_KEEP;
     if (n <= 0) return;
-    memcpy(m->env100, best->env100 + keep - n, (size_t)n * sizeof(double));
-    m->env_n = n;
-    m->env_tot = n;
+    env_window(best, best->ev_pub, best->env_tail + keep - n, n, m->env100);
+    m->env_tail = 0;
+    m->env_tot = m->env_head = n;
 }
 
 int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
@@ -2072,9 +2178,11 @@ int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
     if (ok && !sc->mon) sc->mon = calloc(1, sizeof(ScBin));
     if (ok && sc->mon) {
         ScBin *b = sc->mon;
-        float *sv100 = b->tl.sv100;
+        ScEv *ev = b->ev;
+        int ev_cap = b->ev_cap;
         memset(b, 0, sizeof(ScBin));
-        b->tl.sv100 = sv100;
+        b->ev = ev;
+        b->ev_cap = ev_cap;
         b->f_hz = f_hz;
         b->created_sample = sc->total_samples;
         b->active = 1;
@@ -2092,9 +2200,11 @@ int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
 void itila_sc_monitor_close(ItilaSc *sc)
 {
     if (!sc) return;
+    pthread_mutex_lock(&sc->feed_lock);        /* not while its DSP runs */
     pthread_mutex_lock(&sc->lock);
-    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon); sc->mon = NULL; }
+    if (sc->mon) { free(sc->mon->ev); free(sc->mon); sc->mon = NULL; }
     pthread_mutex_unlock(&sc->lock);
+    pthread_mutex_unlock(&sc->feed_lock);
 }
 
 /* The newest envelope samples (up to max); *end_sample = samples ever made, *afc_hz the AFC
@@ -2107,11 +2217,11 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, int max,
     pthread_mutex_lock(&sc->lock);
     ScBin *b = sc->mon;
     if (b) {
-        n = b->env_n < max ? b->env_n : max;
-        int at = b->env_n - n;
-        if (env100) memcpy(env100, b->env100 + at, n * sizeof(double));
-        if (end_sample) *end_sample = b->env_tot;
-        if (afc_hz) *afc_hz = b->afc_hz;
+        int len = env_len(b);
+        n = len < max ? len : max;
+        if (env100) env_window(b, b->ev_pub, b->env_head - n, n, env100);
+        if (end_sample) *end_sample = b->env_head;
+        if (afc_hz) *afc_hz = b->afc_pub;
     }
     pthread_mutex_unlock(&sc->lock);
     return n;
