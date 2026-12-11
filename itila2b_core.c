@@ -119,8 +119,11 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 
 /* Timing cost (itila_get_last_cost): COST_SCALE times the mean squared distance of marks and
  * element and letter gaps from the sender's centres, in COST_SD log units.  Clean keying is under 10,
- * noise over 30 (the Python gate's default limit); 999 when too little was timed or the marks are
- * all dits or all dahs. */
+ * noise over 30 (the Python gate's limit for itila2b); 999 when too little was timed (under
+ * COST_MIN_N marks and gaps) or the marks are all dits or all dahs.  999 fails the gate at any
+ * limit, and should: on the 40m CWT hour (2026-10-08, 9,321 windows) 391 windows read so, 382 of
+ * them only E I S H 5 or only T M O 0, the other 9 one to three letters (A, N, ET, Q O), none a
+ * call or an exchange.  The shortest words a spot needs (TU, a call) are timed and get a cost. */
 #define COST_SCALE   10.0     /* [guess] puts clean keying under 10 */
 #define COST_SD      0.22     /* [derived] the prior spread of a mark (SD0) */
 #define COST_MIN_N   5
