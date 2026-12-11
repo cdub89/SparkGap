@@ -19,7 +19,7 @@ void shim_push(ScBin *b, const double *v, int n)
 {
     for (int i = 0; i < n; i++) b->env100[b->env_tot++ % SC_ENV_CAP] = v[i];
 }
-void shim_consume(ScBin *b, int n) { b->env_tail += n; }
+void shim_consume(ScBin *b, int n) { b->env_tail += n; b->tail_w = b->env_tail; }   /* tail_w as block_start copies it */
 
 /* The events before the tail dropped, room made for the next block's. */
 void shim_prepare(ScBin *b) { ev_prepare(b, 1); }
