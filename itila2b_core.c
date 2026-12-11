@@ -27,7 +27,8 @@
  *      into the next call.  The Live Monitor (itila2_stream_step) commits by the same rule.
  *
  * Not from itila2: itila_feed's "call\n" result (there is one text per window, so no callsign-only
- * result); itila2_set_opts and itila2_set_monitor's per_over are accepted and do nothing.
+ * result); itila2_set_opts and itila2_set_monitor's per_over are accepted and do nothing, and so is
+ * ev_thresh (itila_feed, itila_feed_pow, itila2_stream_step): the gate decides.
  *
  * Compile:
  *   gcc -O3 -march=native -ffast-math -shared -fPIC -pthread -o libitila2b.so itila2b_core.c -lm
@@ -704,6 +705,10 @@ static void level_flat(scratch_t *sc, int a, int b, double level, double noise) 
         k = nxt - 1;
     }
     for (int k = 0; k < nb; k++) if (lev[k] < 0.0) lev[k] = -lev[k];
+    /* Aliased scratch (the keying search's arrays, written only after level_flat returns): bs holds
+     * each sample's block level; bm the elements' heights, pm_i their starts, ps_i their ends. */
+    double *blk_lev = sc->bs, *elem_h = sc->bm;
+    int *elem_a = sc->pm_i, *elem_b = sc->ps_i;
     for (int t = a; t < b; t++) {
         double x = (t - a - BLK / 2) / (double)BLK;      /* block centres */
         int k = x < 0.0 ? 0 : (int)x;
@@ -712,15 +717,11 @@ static void level_flat(scratch_t *sc, int a, int b, double level, double noise) 
         f = f < 0.0 ? 0.0 : f > 1.0 ? 1.0 : f;
         double l = nb > 1 ? lev[k] + (lev[k + 1] - lev[k]) * f : lev[0];
         sc->y[t] = sc->raw[t] * level / l;
-        sc->cs[t] = l;
+        blk_lev[t] = l;
     }
-    /* Elements: runs over the floor.  Aliased scratch (the keying search's arrays, written only
-     * after level_flat returns): bm holds their heights, pm_i their starts, ps_i their ends. */
-    double *elem_h = sc->bm;
-    int *elem_a = sc->pm_i, *elem_b = sc->ps_i;
-    int nr = 0, run = -1;
+    int nr = 0, run = -1;                       /* elements: runs over the floor */
     for (int t = a; t <= b; t++) {
-        double thr = t < b ? fmax(ELEM_FLOOR * sc->cs[t], ACT_X * noise) : 0.0;
+        double thr = t < b ? fmax(ELEM_FLOOR * blk_lev[t], ACT_X * noise) : 0.0;
         if (t < b && sc->raw[t] > thr) { if (run < 0) run = t; continue; }
         if (run >= 0 && t - run >= ELEM_MIN) {
             elem_a[nr] = run; elem_b[nr] = t;
@@ -863,20 +864,13 @@ static void carry_model(itila_state_t *st, const model_t *m, int src, int *at, i
     }
 }
 
-/* Decode sc->raw[0, n).  Evidence over by over; one sender model for the window (the carried
- * models raced against cold starts); an over with OVER_MARKS marks, where the window holds more
- * than one over, is read again with a model of its own; then the gate.  The window's keying is
- * left in sc->wsegs and the models in sc->models.  Without learn (the Live Monitor, between fits)
- * the models carried read the window as they are and none is carried from it.  Returns 1, 0 when
- * the window shows no CW. */
-static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thresh, int learn) {
-    over_t ov[MAX_OVERS];
-    int e_at[MAX_OVERS + 1];
+/* Evidence, over by over: sc->llr[0, n) and its running sum sc->cs.  Returns the overs with CW;
+ * an over without is marked level -1. */
+static int over_evidence(scratch_t *sc, int n, over_t *ov, int *no) {
     double noise;
-    int no = find_overs(sc, n, ov, &noise);
-    sc->n_wsegs = 0; sc->n_models = 0;
+    *no = find_overs(sc, n, ov, &noise);
     int n_live = 0;
-    for (int o = 0; o < no; o++) {
+    for (int o = 0; o < *no; o++) {
         int a = ov[o].a, b = ov[o].b;
         double sep = 0.0;
         if (b - a >= 2 * DMIN) {
@@ -891,55 +885,69 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     if (!n_live) return 0;
     sc->cs[0] = 0.0;
     for (int t = 0; t < n; t++) sc->cs[t + 1] = sc->cs[t] + sc->llr[t];
+    return n_live;
+}
+
+/* One sender model for the whole window: its keying into sc->wsegs, the model into sc->models[0].
+ * Returns 0 when it reads nothing. */
+static int window_fit(const itila_state_t *st, scratch_t *sc, const over_t *ov, int no, int n, int *e_at,
+                      int learn) {
     int E = find_edges(sc, ov, no, n, e_at), ns;
     model_t mw;
     int src_w;
-    double score = fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns, &src_w);
-    if (score < ev_thresh || ns == 0) return 0;
+    fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns, &src_w);
+    if (ns == 0) return 0;
     memcpy(sc->wsegs, sc->seg_best, (size_t)ns * sizeof(seg_t));
     sc->n_wsegs = ns;
     sc->models[0] = mw;
     sc->msrc[0] = (int8_t)src_w;
     sc->n_models = 1;
+    return 1;
+}
 
-    if (n_live > 1) {                           /* overs with a model of their own */
-        model_t cand[N_BANK + 1];
-        int nc = 0, nw = 0, w = 0;
-        for (int i = 0; i < st->n_bank; i++) cand[nc++] = st->bank[i];
-        cand[nc++] = mw;
-        for (int o = 0; o < no; o++) {
-            int a = ov[o].a, b = ov[o].b, marks = 0;
-            while (w < sc->n_wsegs && sc->wsegs[w].b <= a) w++;
-            for (int i = w; i < sc->n_wsegs && sc->wsegs[i].a < b; i++)
-                marks += sc->wsegs[i].cls < C_GE && (sc->wsegs[i].a + sc->wsegs[i].b) / 2 >= a
-                         && (sc->wsegs[i].a + sc->wsegs[i].b) / 2 < b;
-            if (ov[o].level >= 0.0 && marks >= OVER_MARKS && sc->n_models < MAX_OVERS) {
-                model_t mo;
-                int nso, src_o;
-                double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, learn, &mo, &nso, &src_o);
-                if (so > NEG && nso > 0) {
-                    sc->models[sc->n_models] = mo;
-                    sc->msrc[sc->n_models] = (int8_t)(src_o == nc - 1 ? src_w : src_o);   /* the last is mw */
-                    for (int i = 0; i < nso; i++) {
-                        seg_t g = sc->seg_best[i];
-                        g.mdl = sc->n_models;
-                        append_seg(sc, sc->wtmp, &nw, g);
-                    }
-                    sc->n_models++;
-                    continue;
+/* Each over with OVER_MARKS marks read again with a model of its own; the rest keep the window's keying. */
+static void over_refit(const itila_state_t *st, scratch_t *sc, const over_t *ov, int no, const int *e_at, int learn) {
+    const model_t mw = sc->models[0];
+    const int src_w = sc->msrc[0];
+    model_t cand[N_BANK + 1];
+    int nc = 0, nw = 0, w = 0;
+    for (int i = 0; i < st->n_bank; i++) cand[nc++] = st->bank[i];
+    cand[nc++] = mw;
+    for (int o = 0; o < no; o++) {
+        int a = ov[o].a, b = ov[o].b, marks = 0;
+        while (w < sc->n_wsegs && sc->wsegs[w].b <= a) w++;
+        for (int i = w; i < sc->n_wsegs && sc->wsegs[i].a < b; i++)
+            marks += sc->wsegs[i].cls < C_GE && (sc->wsegs[i].a + sc->wsegs[i].b) / 2 >= a
+                     && (sc->wsegs[i].a + sc->wsegs[i].b) / 2 < b;
+        if (ov[o].level >= 0.0 && marks >= OVER_MARKS && sc->n_models < MAX_OVERS) {
+            model_t mo;
+            int nso, src_o;
+            double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, learn, &mo, &nso, &src_o);
+            if (so > NEG && nso > 0) {
+                sc->models[sc->n_models] = mo;
+                sc->msrc[sc->n_models] = (int8_t)(src_o == nc - 1 ? src_w : src_o);   /* the last is mw */
+                for (int i = 0; i < nso; i++) {
+                    seg_t g = sc->seg_best[i];
+                    g.mdl = sc->n_models;
+                    append_seg(sc, sc->wtmp, &nw, g);
                 }
-            }
-            for (int i = w; i < sc->n_wsegs && sc->wsegs[i].a < b; i++) {   /* the window's keying, cut to the over */
-                seg_t g = sc->wsegs[i];
-                if (g.a < a) g.a = a;
-                if (g.b > b) g.b = b;
-                append_seg(sc, sc->wtmp, &nw, g);
+                sc->n_models++;
+                continue;
             }
         }
-        memcpy(sc->wsegs, sc->wtmp, (size_t)nw * sizeof(seg_t));
-        sc->n_wsegs = nw;
+        for (int i = w; i < sc->n_wsegs && sc->wsegs[i].a < b; i++) {   /* the window's keying, cut to the over */
+            seg_t g = sc->wsegs[i];
+            if (g.a < a) g.a = a;
+            if (g.b > b) g.b = b;
+            append_seg(sc, sc->wtmp, &nw, g);
+        }
     }
+    memcpy(sc->wsegs, sc->wtmp, (size_t)nw * sizeof(seg_t));
+    sc->n_wsegs = nw;
+}
 
+/* The gate, then the models carried.  Returns 0 when no mark survives the gate. */
+static int gate_and_carry(itila_state_t *st, scratch_t *sc, int learn) {
     gate_stretches(sc, sc->wsegs, sc->n_wsegs);
     int nw = 0, marks_of[MAX_OVERS] = { 0 }, total = 0;
     for (int i = 0; i < sc->n_wsegs; i++) {     /* gated stretches join the silence around them */
@@ -962,6 +970,23 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
         carry_model(st, &sc->models[k], sc->msrc[k], at, updated);
     }
     return 1;
+}
+
+/* Decode sc->raw[0, n).  Evidence over by over; one sender model for the window (the carried
+ * models raced against cold starts); an over with OVER_MARKS marks, where the window holds more
+ * than one over, is read again with a model of its own; then the gate.  The window's keying is
+ * left in sc->wsegs and the models in sc->models.  Without learn (the Live Monitor, between fits)
+ * the models carried read the window as they are and none is carried from it.  Returns 1, 0 when
+ * the window shows no CW. */
+static int decode_window(itila_state_t *st, scratch_t *sc, int n, int learn) {
+    over_t ov[MAX_OVERS];
+    int e_at[MAX_OVERS + 1], no;
+    sc->n_wsegs = 0; sc->n_models = 0;
+    int n_live = over_evidence(sc, n, ov, &no);
+    if (!n_live) return 0;
+    if (!window_fit(st, sc, ov, no, n, e_at, learn)) return 0;
+    if (n_live > 1) over_refit(st, sc, ov, no, e_at, learn);
+    return gate_and_carry(st, sc, learn);
 }
 
 /* ------------------------------------------------------------------ text */
@@ -1162,8 +1187,7 @@ void itila_free(itila_t h) {
 }
 
 /* itila_feed and itila_feed_pow: pow NULL or the window's linear power. */
-static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const double *pow, int n,
-                 double ev_thresh) {
+static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const double *pow, int n) {
     int carry = st->carry_n;
     st->carry_n = 0;
     if (n < st->sample_rate || n > MAX_ENV) return;
@@ -1175,7 +1199,7 @@ static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const
         memcpy(sc->pw + carry, pow, (size_t)n * sizeof(double));
     }
     n += carry;
-    if (!decode_window(st, sc, n, ev_thresh, 1)) return;
+    if (!decode_window(st, sc, n, 1)) return;
 
     int cut = commit_cut(sc, n);
     st->carry_n = n - cut;
@@ -1207,7 +1231,7 @@ static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const
 const char *itila_feed_pow(itila_t h, const double *envelope, const double *pow, int n,
                            double freq_khz, double ev_thresh) {
     itila_state_t *st = (itila_state_t *)h;
-    (void)freq_khz;
+    (void)freq_khz; (void)ev_thresh;
     st->result_buf[0] = '\0';
     st->last_mark_pow = NAN;
     st->last_cost = NO_COST;
@@ -1216,7 +1240,7 @@ const char *itila_feed_pow(itila_t h, const double *envelope, const double *pow,
     int owned;
     scratch_t *sc = scratch_get(&owned);
     if (!sc) { st->carry_n = 0; return st->result_buf; }
-    feed(st, sc, envelope, pow, n, ev_thresh);
+    feed(st, sc, envelope, pow, n);
     scratch_put(sc, owned);
     return st->result_buf;
 }
@@ -1265,8 +1289,7 @@ int itila2_set_monitor(itila_t h, int per_over, const char *words, double bonus)
 #define MARK_DITS    4.0          /* [def] dits a mark takes with the gap after it, on average (a dit 2, a dah 4,
                                    * letter and word gaps more) */
 static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int n, int commit_from,
-                       double ev_thresh, char *stable, char *live, int len, int *last_mark,
-                       double *seg_ev, int force_cut) {
+                       char *stable, char *live, int len, int *last_mark, double *seg_ev, int force_cut) {
     if (n < st->sample_rate || n > MAX_ENV || len < 2) return -1;
     if (commit_from < 0) commit_from = 0;
     if (commit_from > n) commit_from = n;
@@ -1280,10 +1303,10 @@ static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int 
     st->stream_fresh += fresh;
     int learn = st->n_bank == 0
         || st->stream_fresh >= OVER_MARKS * MARK_DITS * exp(st->bank[st->n_bank - 1].mu[C_DIT]);
-    if (!learn && !decode_window(st, sc, n, ev_thresh, 0)) learn = 1;   /* nothing read: fit afresh */
+    if (!learn && !decode_window(st, sc, n, 0)) learn = 1;   /* nothing read: fit afresh */
     if (learn) {
         st->stream_fresh = 0;
-        if (!decode_window(st, sc, n, ev_thresh, 1)) return -1;
+        if (!decode_window(st, sc, n, 1)) return -1;
     }
 
     int cut = commit_cut(sc, n);
@@ -1340,7 +1363,8 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
     int owned;
     scratch_t *sc = scratch_get(&owned);
     if (!sc) return -1;
-    int cut = stream_step(st, sc, env, n, commit_from, ev_thresh, stable, live, len, last_mark, seg_ev, force_cut);
+    (void)ev_thresh;
+    int cut = stream_step(st, sc, env, n, commit_from, stable, live, len, last_mark, seg_ev, force_cut);
     scratch_put(sc, owned);
     return cut;
 }
