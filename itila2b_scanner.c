@@ -449,6 +449,15 @@ static int cmp_peak_desc(const void *a, const void *b)
 }
 
 /* ---- energy scan ---- */
+/* Whether x is finite, from its bits: the library builds with -ffast-math, under which isfinite()
+ * and NaN compares may be folded to "finite", so a NaN marker (no reading) would read as a number. */
+static inline int finite_bits(double x)
+{
+    uint64_t u;
+    memcpy(&u, &x, sizeof u);
+    return (u & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
+}
+
 /* Whether f_hz lies in a live exclusion zone. Caller holds sc->lock. */
 static int sc_excluded(const ItilaSc *sc, double f_hz)
 {
@@ -491,7 +500,7 @@ static void noise_update(ItilaSc *sc, const double *re, const double *im, int N,
     if (m < 64 || sc->sum_w2 <= 0.0) return;
     double q = kth_smallest(sc->scan_pow, m, m * SC_NOISE_PCT / 100);
     double n0 = q / (-log(1.0 - SC_NOISE_PCT / 100.0)) / sc->sum_w2 / sc->sample_rate;
-    if (!(n0 > 0.0) || !isfinite(n0)) return;
+    if (!finite_bits(n0) || !(n0 > 0.0)) return;
     double a = 1.0 - exp(-(double)N / (sc->sample_rate * SC_NOISE_TAU_S));
     sc->n0 = sc->n0 > 0.0 ? sc->n0 + a * (n0 - sc->n0) : n0;
 }
@@ -1465,7 +1474,7 @@ int itila_sc_set_snr_marks(ItilaSc *sc, int on)
  * noise density taken with it: signal = mark power less the noise in the 100 Hz path's bandwidth. */
 static double snr_from_power(double mark_pow, double n0)
 {
-    if (!isfinite(mark_pow) || !isfinite(n0) || n0 <= 0.0) return NAN;
+    if (!finite_bits(mark_pow) || !finite_bits(n0) || n0 <= 0.0) return NAN;
     double s = mark_pow - n0 * SC_ENBW_100_HZ;
     return s > 0.0 ? 10.0 * log10(s / (SC_SNR_REF_HZ * n0)) : NAN;
 }
@@ -1939,8 +1948,9 @@ static int word_db(const ItilaSc *sc, void *h, double n0, signed char *out)
     if (n > WDB_MAX) return 0;                 /* more words than the record holds: none */
     for (int i = 0; i < n; i++) {
         double d = snr_from_power(wp[i], n0);
-        long v = isfinite(d) ? lround(d) : -128;
-        out[i] = (signed char)(v > 127 ? 127 : v < -127 ? (isfinite(d) ? -127 : -128) : v);
+        if (!finite_bits(d)) { out[i] = -128; continue; }       /* too short, or no power over the noise */
+        long v = lround(d);
+        out[i] = (signed char)(v > 127 ? 127 : v < -127 ? -127 : v);
     }
     return n;
 }
