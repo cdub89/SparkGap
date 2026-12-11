@@ -7,7 +7,7 @@
  *   - one bin per signal: spawn spacing 75 Hz on interpolated frequencies, bin at the mean of its candidate's peaks
  *   - per-bin DSP split over itila_decode_threads workers (itila_sc_set_threads)
  *   - fir_dot without the per-tap modulo
- *   - stage 1 (mix + FIR to 12 kHz) as one shared FFT per block (overlap-save), a small IFFT per bin
+ *   - stages 1 and 2 as one shared FFT per block (overlap-save), per bin one IFFT per path straight to 2 kHz
  * Bin keep-alive is the same as itila_scanner.c: spot evidence only (word keep-alive kept noise bins alive, removed 2026-10-06).
  *
  * Implements the complete per-feed pipeline:
@@ -82,10 +82,6 @@
 #define SC_MON_TRIM            2000    /* the monitor trims its envelope when within this of SC_ENV_CAP */
 #define SC_FOLD_M2             512     /* folded: 2 kHz outputs per block */
 #define SC_FOLD_P2             128     /* folded: outputs per block that are the filters' start-up */
-#define SC_FFT_ND              1024    /* unfolded: FFT bins, 12 kHz per bin */
-#define SC_FFT_OVERLAP         64      /* unfolded: output samples of overlap, times dec1 */
-#define SC_MASK_PASS_HZ        4800.0  /* mask is 1 up to this */
-#define SC_MASK_STOP_HZ        6000.0  /* mask is 0 from this, a cosine taper between */
 
 #include "itila_fir_coeffs.h"
 /* Hot loops built twice, AVX2/FMA and baseline, chosen at load time: portable builds keep
@@ -221,7 +217,7 @@ HOT_CLONES static void fft_exec(const FftPlan *p, double *re, double *im)
 /* Forward FFT of fN = 3 x n2 points (folded masks): three n2-point FFTs of the samples taken
  * every third, then one radix-3 pass.  Runs once per block on the feeding thread. */
 static void fft3_exec(const struct ItilaSc *sc, double *re, double *im);
-static int  front_init(struct ItilaSc *sc, int fold);
+static int  front_init(struct ItilaSc *sc);
 static void front_free(struct ItilaSc *sc);
 
 /* ---- per-bin state ---- */
@@ -230,20 +226,6 @@ typedef struct {
     int    active;
     double c_phase, s_phase;           /* oscillator state */
 
-    /* FIR stage 2: 12k→2k (complex I/Q, two paths); stage 2 and the Hann/wide filters run in float32 */
-    float  dl2_100i[2*FIR_S2_100_LEN];
-    float  dl2_100q[2*FIR_S2_100_LEN];
-    float  dl2_200i[2*FIR_S2_200_LEN];
-    float  dl2_200q[2*FIR_S2_200_LEN];
-    int    dl2_count;
-
-    /* Hann window on the 100 Hz path (2 kHz, complex I/Q) */
-    float  dlh_i[2*SC_HANN_LEN];
-    float  dlh_q[2*SC_HANN_LEN];
-    float  dlw_i[2*SC_WIDE_LEN];         /* channel filter on the 200 Hz path */
-    float  dlw_q[2*SC_WIDE_LEN];
-    int    dlw_count;
-    int    dlh_count;
     int    need_preroll;               /* feed the pre-roll IQ on the next process_bins */
     int64_t start_in;                  /* FFT front end: first input sample this bin is fed (pre-roll start) */
 
@@ -316,17 +298,13 @@ struct ItilaSc {
     double band_min_hz;
     double band_max_hz;
     double hann[SC_HANN_LEN];
-    float  hannf[SC_HANN_LEN], s2_100f[FIR_S2_100_LEN], s2_200f[FIR_S2_200_LEN], widef[SC_WIDE_LEN];  /* float32 taps */
     int     pre_len;           /* SC_PREROLL_SEC of IQ, in samples */
 
-    /* Shared FFT front end (stage 1).  Overlap-save: each block is fN input samples, the last
-     * fP of the previous block plus fL new ones; one forward FFT per block, then per bin the
-     * fNd = fN/dec1 FFT bins around it, times the channel mask fH, one inverse FFT of fNd
-     * gives fL/dec1 samples at 12 kHz.  The last ring_k block spectra are kept for pre-roll. */
-    int     fft_front;
-    int     fN, fNd, fP, fL;
-    FftPlan plan_N, plan_Nd;
-    double *fH;                /* [fNd] mask, FFT order (index m is offset m or m - fNd bins) */
+    /* Shared FFT front end (stages 1 and 2).  Overlap-save: each block is fN input samples, the last
+     * fP of the previous block plus fL new ones; one forward FFT per block, then per bin and path
+     * one inverse FFT of fM2 points (plan_Nd).  The last ring_k block spectra are kept for pre-roll. */
+    int     fN, fP, fL;
+    FftPlan plan_Nd;
     double *blk_i, *blk_q;     /* [fN] block being filled */
     int     blk_n;
     int64_t blk_start;         /* input sample index of blk[0] */
@@ -336,12 +314,12 @@ struct ItilaSc {
     int64_t *ring_a;           /* blk_start of each stored spectrum */
     double *scr_re[SC_MAX_THREADS], *scr_im[SC_MAX_THREADS];   /* per-stripe IFFT scratch */
     int     job_slot;
-    /* Folded masks (itila2_fold_mask, itila_sc_set_fold): stage 2 and the Hann / wide filters join the mask, and each
+    /* Folded masks (itila2_fold_mask): stage 2 and the Hann / wide filters join the mask, and each
      * path's inverse FFT gives 2 kHz directly.  fN = fM2 x fR (a 3 x 2^k block: forward FFT by
      * fft3_exec); the first fP2 outputs of each block hold the filters' start-up and are dropped.
      * fG: per path, the combined response with its delay fD taken out, every fG_step Hz from -SC_FOLD_FG;
      * fE: e^(-j 2 pi f D) at the FFT bins; fJ: bins either side of the bin the path can pass. */
-    int     fold, fM2, fP2, fR;
+    int     fM2, fP2, fR;
     FftPlan plan_n3;
     double *f3_wr, *f3_wi, *f3_re, *f3_im;
     double *fG_re[2], *fG_im[2], *fE_re[2], *fE_im[2], fD[2], fG_step;
@@ -363,7 +341,7 @@ struct ItilaSc {
 
     /* Locks, taken in this order.  feed_lock: one itila_sc_feed_iq at a time, and the calls that touch
      * its own state (scan and block buffers, the ring of block spectra, the front end, in_fed's meaning
-     * mid-feed): set_fold, monitor_open, free.  lock: state other threads read or write (bins, envelopes,
+     * mid-feed): monitor_open, free.  lock: state other threads read or write (bins, envelopes,
      * noise, candidates, exclusions, counters); feed_iq holds it only for the scan's bin stages and
      * process_bins, not for its FFTs. */
     pthread_mutex_t feed_lock;
@@ -647,20 +625,10 @@ HOT_CLONES static void scan_spectrum(ItilaSc *sc)
     scan_psd_db(sc, sc->energy_win);
 }
 
-/* The scan's bin stages on the spectrum scan_fft and scan_psd_db left: noise, peaks, candidates,
- * stale bins, spawns. Caller holds sc->lock. */
-HOT_CLONES static void run_scan(ItilaSc *sc)
+/* Each peak, strongest first, goes to the nearest active bin, else counts a hit on its candidate;
+ * a candidate with SC_CAND_HITS_REQUIRED hits spawns a bin. Caller holds sc->lock. */
+static inline __attribute__((always_inline)) void scan_spawn_bins(ItilaSc *sc, const ScPeak *peaks, int np)
 {
-    int N = sc->energy_win;
-    double bin_hz = (double)sc->sample_rate / N;
-
-    if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
-    int np = scan_cfar_peaks(sc, N, bin_hz);
-    ScPeak *peaks = sc->scan_peaks;
-    qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
-    scan_expire_candidates(sc);
-    scan_sweep_stale_bins(sc);
-
     /* Cluster (75 Hz), keep strongest per cluster, spawn new bins.
      * History (itila_scanner.c): started at 300 Hz, tightened to 150 Hz on 2026-04-22
      * (commit 45467f1 alongside FIR decimation work).  Tightened again
@@ -790,6 +758,23 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
     }
 }
 
+/* The scan's bin stages on the spectrum scan_fft and scan_psd_db left: noise, peaks, candidates,
+ * stale bins, spawns. Caller holds sc->lock. */
+HOT_CLONES static void run_scan(ItilaSc *sc)
+{
+    int N = sc->energy_win;
+    double bin_hz = (double)sc->sample_rate / N;
+
+    if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
+    int np = scan_cfar_peaks(sc, N, bin_hz);
+    ScPeak *peaks = sc->scan_peaks;
+    qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
+    scan_expire_candidates(sc);
+    scan_sweep_stale_bins(sc);
+    scan_spawn_bins(sc, peaks, np);
+
+}
+
 /* ---- FIR convolution helper: dot product of delay line with filter ---- */
 /* Delay lines are written twice (pos and pos + len), so the newest-first window is one
  * contiguous run: same taps in the same order as (pos - k + len) % len (cdub89/SparkGap#19 A3). */
@@ -797,15 +782,6 @@ static double fir_dot(const double *dl, int pos, const double *h, int len)
 {
     const double *x = dl + pos + len;
     double acc = 0.0;
-    for (int k = 0; k < len; k++)
-        acc += x[-k] * h[k];
-    return acc;
-}
-
-static float fir_dotf(const float *dl, int pos, const float *h, int len)
-{
-    const float *x = dl + pos + len;
-    float acc = 0.0f;
     for (int k = 0; k < len; k++)
         acc += x[-k] * h[k];
     return acc;
@@ -1042,98 +1018,11 @@ static inline __attribute__((always_inline)) int bin_push_2k(ItilaSc *sc, ScBin 
     return 0;
 }
 
-/* Stages 2 and 3 for one 12 kHz sample of a bin: FIR2 (100/200 Hz paths) to 2 kHz, Hann and
- * channel filter, envelope, FIR3 to 200 Hz.  Returns 1 when the envelope buffer was full. */
-HOT_CLONES static int bin_push_12k(ItilaSc *sc, ScBin *b, double s1_i, double s1_q)
-{
-    /* Stage 2: push into FIR2 delay lines (100 Hz + 200 Hz paths), decimate 6:1 */
-    int pos2_100 = b->dl2_count % FIR_S2_100_LEN;
-    int pos2_200 = b->dl2_count % FIR_S2_200_LEN;
-    b->dl2_100i[pos2_100] = b->dl2_100i[pos2_100 + FIR_S2_100_LEN] = s1_i;
-    b->dl2_100q[pos2_100] = b->dl2_100q[pos2_100 + FIR_S2_100_LEN] = s1_q;
-    b->dl2_200i[pos2_200] = b->dl2_200i[pos2_200 + FIR_S2_200_LEN] = s1_i;
-    b->dl2_200q[pos2_200] = b->dl2_200q[pos2_200 + FIR_S2_200_LEN] = s1_q;
-    if (++b->dl2_count == FIR_S2_100_LEN * FIR_S2_200_LEN * SC_DEC2) b->dl2_count = 0;
-
-    if (b->dl2_count % SC_DEC2 != 0) return 0;
-    /* Output one 2k sample per path */
-    double s2_100i = fir_dotf(b->dl2_100i, pos2_100, sc->s2_100f, FIR_S2_100_LEN);
-    double s2_100q = fir_dotf(b->dl2_100q, pos2_100, sc->s2_100f, FIR_S2_100_LEN);
-    double s2_200i = fir_dotf(b->dl2_200i, pos2_200, sc->s2_200f, FIR_S2_200_LEN);
-    double s2_200q = fir_dotf(b->dl2_200q, pos2_200, sc->s2_200f, FIR_S2_200_LEN);
-
-    /* Hann window on the 100 Hz path before the magnitude */
-    int ph = b->dlh_count;
-    b->dlh_i[ph] = b->dlh_i[ph + SC_HANN_LEN] = s2_100i;
-    b->dlh_q[ph] = b->dlh_q[ph + SC_HANN_LEN] = s2_100q;
-    if (++b->dlh_count == SC_HANN_LEN) b->dlh_count = 0;
-    s2_100i = fir_dotf(b->dlh_i, ph, sc->hannf, SC_HANN_LEN);
-    s2_100q = fir_dotf(b->dlh_q, ph, sc->hannf, SC_HANN_LEN);
-
-    int pw = b->dlw_count;
-    b->dlw_i[pw] = b->dlw_i[pw + SC_WIDE_LEN] = s2_200i;
-    b->dlw_q[pw] = b->dlw_q[pw + SC_WIDE_LEN] = s2_200q;
-    if (++b->dlw_count == SC_WIDE_LEN) b->dlw_count = 0;
-    s2_200i = fir_dotf(b->dlw_i, pw, sc->widef, SC_WIDE_LEN);
-    s2_200q = fir_dotf(b->dlw_q, pw, sc->widef, SC_WIDE_LEN);
-    return bin_push_2k(sc, b, s2_100i, s2_100q, s2_200i, s2_200q);
-}
-
-/* Stage 1 from the shared FFT: one block of a bin.  The fNd FFT bins around the bin, times the
- * mask, inverse FFT.  The mask is zero-phase, so an output needs input on both sides of it: half
- * the overlap (fP/2) is dropped at each end of the block, else the last outputs wrap around to
- * the start of the block (a strong carrier nearby then leaks a burst every block).  The block FFT
- * mixes by k0 FFT bins relative to blk_start, so a phase term makes the mix continuous from
- * block to block; the residual (under half an FFT bin) is mixed out at 12 kHz by the bin's
- * oscillator, after the mask, which is flat far beyond it. */
-HOT_CLONES static int process_bin_fft(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
-{
-    const double *xr = sc->ring_re[slot], *xi = sc->ring_im[slot];
-    int N = sc->fN, Nd = sc->fNd;
-    double df  = (double)sc->sample_rate / N;
-    double off = b->f_hz - sc->center_hz;
-    long k0 = lround(off / df);
-    double r = off - k0 * df;
-    for (int m = 0; m < Nd; m++) {
-        long mm = m < Nd / 2 ? m : m - Nd;
-        long src = ((k0 + mm) % N + N) % N;
-        /* conjugate in, conjugate out: the forward FFT computes the inverse */
-        yr[m] =  xr[src] * sc->fH[m];
-        yi[m] = -xi[src] * sc->fH[m];
-    }
-    fft_exec(&sc->plan_Nd, yr, yi);
-    long ph = (long)(((int64_t)k0 % N * (sc->ring_a[slot] % N)) % N);
-    double th = -2.0 * M_PI * (double)ph / N;
-    double pc = cos(th) / N, ps = sin(th) / N;          /* 1/N: unnormalised forward + inverse */
-    double step = -2.0 * M_PI * (sc->afc ? r + b->afc_hz : r) * sc->dec1 / sc->sample_rate;   /* itila2_afc adds its offset */
-    double c_step = cos(step), s_step = sin(step);
-    double cp = b->c_phase, sp = b->s_phase;
-    int drops = 0;
-    int t0 = sc->fP / sc->dec1 / 2, t1 = Nd - t0;                  /* half the overlap off each end */
-    int64_t first = sc->ring_a[slot] + (int64_t)t0 * sc->dec1;     /* input sample of output t0 */
-    if (first < b->start_in) {                                     /* pre-roll starts mid-block */
-        int64_t skip = (b->start_in - first + sc->dec1 - 1) / sc->dec1;
-        t0 = skip >= t1 - t0 ? t1 : t0 + (int)skip;
-    }
-    for (int t = t0; t < t1; t++) {
-        double zr = yr[t], zi = -yi[t];
-        double ar = zr*pc - zi*ps, ai = zr*ps + zi*pc;
-        double s1_i = ar*cp - ai*sp, s1_q = ar*sp + ai*cp;
-        double cn = cp*c_step - sp*s_step;
-        sp = sp*c_step + cp*s_step; cp = cn;
-        drops += bin_push_12k(sc, b, s1_i, s1_q);
-    }
-    double norm = 1.0 / sqrt(cp*cp + sp*sp);
-    b->c_phase = cp * norm;
-    b->s_phase = sp * norm;
-    return drops;
-}
-
 /* Folded masks: one block of a bin.  Per path, the FFT bins either side of the bin times the
  * combined response of stage 2 and the Hann / wide filter, shifted by the residual offset (and
  * itila2_afc) so the filter sits on the tone, then one inverse FFT of fM2 points straight to 2 kHz.
  * The response is causal, so the first fP2 outputs (its start-up, which wraps round) are dropped;
- * the oscillator then mixes the residual out at 2 kHz, as the 12 kHz chain does before stage 2. */
+ * the oscillator then mixes the residual out at 2 kHz. */
 HOT_CLONES static int process_bin_fold(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
 {
     const double *xr = sc->ring_re[slot], *xi = sc->ring_im[slot];
@@ -1218,7 +1107,7 @@ static int preroll_fft(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
     int drops = 0;
     for (int age = sc->ring_cnt - 1; age >= 1; age--) {
         int k = ((slot - age) % sc->ring_k + sc->ring_k) % sc->ring_k;
-        drops += sc->fold ? process_bin_fold(sc, b, k, yr, yi) : process_bin_fft(sc, b, k, yr, yi);
+        drops += process_bin_fold(sc, b, k, yr, yi);
     }
     return drops;
 }
@@ -1231,8 +1120,7 @@ static int process_one(ItilaSc *sc, ScBin *b, int stripe)
         b->need_preroll = 0;
         drops += preroll_fft(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe]);
     }
-    return drops + (sc->fold ? process_bin_fold(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe])
-                             : process_bin_fft(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe]));
+    return drops + process_bin_fold(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe]);
 }
 
 /* One stripe of the bins: every n_threads-th bin from `stripe`.  A bin's
@@ -1422,26 +1310,12 @@ void itila_sc_tone_lock_stats(ItilaSc *sc, unsigned long long *words, unsigned l
     *blanked = sc ? __atomic_load_n(&sc->tl_blanked, __ATOMIC_RELAXED) : 0;
 }
 
-/* itila2_fold_mask: stage 2 and the Hann / wide filters folded into the FFT mask, each path's
- * inverse FFT straight to 2 kHz (off: the 12 kHz mask and the time-domain filters).  Only before
- * the first IQ is fed; returns the state in force. */
+/* itila2_fold_mask: always on (the scanner is made folded), kept for the API.  Returns the state
+ * in force, 1: off is refused. */
 int itila_sc_set_fold(ItilaSc *sc, int on)
 {
-    if (!sc) return 0;
-    pthread_mutex_lock(&sc->feed_lock);
-    pthread_mutex_lock(&sc->lock);
-    on = on != 0;
-    if (sc->fft_front && sc->in_fed == 0 && sc->n_bins == 0 && on != sc->fold) {
-        front_free(sc);
-        if (!front_init(sc, on)) {          /* out of memory: back to the 12 kHz mask */
-            front_free(sc);
-            if (!front_init(sc, 0)) { front_free(sc); sc->fft_front = 0; }
-        }
-    }
-    int r = sc->fold;
-    pthread_mutex_unlock(&sc->lock);
-    pthread_mutex_unlock(&sc->feed_lock);
-    return r;
+    (void)on;
+    return sc != NULL;
 }
 
 /* itila2_afc: the offset a bin applies, tone above its frequency in Hz (0 for no such bin). */
@@ -1519,8 +1393,7 @@ static int fold_init(ItilaSc *sc)
         const double *h2 = p ? FIR_S2_200 : FIR_S2_100, *hw = p ? WIDE_TAPS : sc->hann;
         int l2 = p ? FIR_S2_200_LEN : FIR_S2_100_LEN, lw = p ? SC_WIDE_LEN : SC_HANN_LEN;
         sc->fD[p] = 0.5 * (l2 - 1) / 12000.0 + 0.5 * (lw - 1) / TL_FS;
-        if ((l2 - 1) / (double)SC_DEC2 + lw > sc->fP2) return 0;   /* the response must fit the dropped
-                                                                     * outputs, else the 12 kHz mask */
+        if ((l2 - 1) / (double)SC_DEC2 + lw > sc->fP2) return 0;   /* the response must fit the dropped outputs */
         sc->fG_re[p] = (double *)malloc((size_t)sc->fG_n * sizeof(double));
         sc->fG_im[p] = (double *)malloc((size_t)sc->fG_n * sizeof(double));
         if (!sc->fG_re[p] || !sc->fG_im[p]) return 0;
@@ -1556,65 +1429,44 @@ static int fold_init(ItilaSc *sc)
     return 1;
 }
 
-/* The shared FFT front end's blocks, plans, ring and masks: the 12 kHz mask, or the folded masks
- * to 2 kHz (fold).  Returns 0 when out of memory; front_free then releases what was made. */
-static int front_init(ItilaSc *sc, int fold)
+/* The shared FFT front end's blocks, plans, ring and folded masks.  Returns 0 when out of memory;
+ * front_free then releases what was made. */
+static int front_init(ItilaSc *sc)
 {
-    /* 11.7 Hz FFT bins at every rate; 1024 bins = 12 kHz per bin; 64 output samples of overlap
-     * (5.3 ms), 32 dropped at each end, hold the zero-phase mask's impulse response on both
-     * sides; 960 new 12 kHz samples per block, 2.7 ms behind the input. */
-    sc->fold = fold;
-    if (sc->fold) {
-        /* 2 kHz per path: 512 outputs per block, 128 (64 ms) of them the filters' start-up */
-        sc->fR  = SC_DEC2 * sc->dec1;
-        sc->fM2 = SC_FOLD_M2;
-        sc->fP2 = SC_FOLD_P2;
-        sc->fNd = sc->fM2;
-        sc->fN  = sc->fM2 * sc->fR;
-        sc->fP  = sc->fP2 * sc->fR;
-    } else {
-        sc->fNd = SC_FFT_ND;
-        sc->fN  = sc->fNd * sc->dec1;
-        sc->fP  = SC_FFT_OVERLAP * sc->dec1;
-    }
+    /* 2 kHz per path: 512 outputs per block, 128 (64 ms) of them the filters' start-up */
+    sc->fR  = SC_DEC2 * sc->dec1;
+    sc->fM2 = SC_FOLD_M2;
+    sc->fP2 = SC_FOLD_P2;
+    sc->fN  = sc->fM2 * sc->fR;
+    sc->fP  = sc->fP2 * sc->fR;
     sc->fL  = sc->fN - sc->fP;
     sc->ring_k = (sc->pre_len + sc->fL - 1) / sc->fL + 1;
-    int ok = (sc->fold ? fft_plan_init(&sc->plan_n3, sc->fN / 3) : fft_plan_init(&sc->plan_N, sc->fN))
-             && fft_plan_init(&sc->plan_Nd, sc->fNd);
-    if (ok && sc->fold) ok = fold_init(sc);
-    sc->fH    = (double *)calloc(sc->fNd, sizeof(double));
+    int ok = fft_plan_init(&sc->plan_n3, sc->fN / 3) && fft_plan_init(&sc->plan_Nd, sc->fM2);
+    if (ok) ok = fold_init(sc);
     sc->blk_i = (double *)calloc(sc->fN, sizeof(double));
     sc->blk_q = (double *)calloc(sc->fN, sizeof(double));
     sc->ring_re = (double **)calloc(sc->ring_k, sizeof(double *));
     sc->ring_im = (double **)calloc(sc->ring_k, sizeof(double *));
     sc->ring_a  = (int64_t *)calloc(sc->ring_k, sizeof(int64_t));
-    ok = ok && sc->fH && sc->blk_i && sc->blk_q && sc->ring_re && sc->ring_im && sc->ring_a;
+    ok = ok && sc->blk_i && sc->blk_q && sc->ring_re && sc->ring_im && sc->ring_a;
     for (int k = 0; ok && k < sc->ring_k; k++) {
         sc->ring_re[k] = (double *)malloc((size_t)sc->fN * sizeof(double));
         sc->ring_im[k] = (double *)malloc((size_t)sc->fN * sizeof(double));
         ok = sc->ring_re[k] && sc->ring_im[k];
     }
     for (int k = 0; ok && k < SC_MAX_THREADS; k++) {
-        sc->scr_re[k] = (double *)malloc((size_t)(2 * sc->fNd) * sizeof(double));     /* two paths when folded */
-        sc->scr_im[k] = (double *)malloc((size_t)(2 * sc->fNd) * sizeof(double));
+        sc->scr_re[k] = (double *)malloc((size_t)(2 * sc->fM2) * sizeof(double));     /* two paths */
+        sc->scr_im[k] = (double *)malloc((size_t)(2 * sc->fM2) * sizeof(double));
         ok = sc->scr_re[k] && sc->scr_im[k];
     }
     if (!ok) return 0;
-    /* Channel mask: flat to +-4.8 kHz, raised-cosine to zero at +-6 kHz (the 12 kHz edges).
-     * Stage 1 droops < 0.03 dB at 300 Hz; downstream FIR2 only passes +-200 Hz. */
-    double df = (double)sc->sample_rate / sc->fN;
-    for (int m = 0; m < sc->fNd; m++) {
-        double f = fabs((m < sc->fNd / 2 ? m : m - sc->fNd) * df);
-        sc->fH[m] = f <= SC_MASK_PASS_HZ ? 1.0 : f >= SC_MASK_STOP_HZ ? 0.0 : 0.5 * (1.0 + cos(M_PI * (f - SC_MASK_PASS_HZ) / (SC_MASK_STOP_HZ - SC_MASK_PASS_HZ)));
-    }
-    sc->blk_n = sc->fold ? sc->fP : sc->fP / 2;     /* silence before input sample 0: the first output is sample 0 */
+    sc->blk_n = sc->fP;     /* silence before input sample 0: the first output is sample 0 */
     sc->blk_start = -sc->blk_n;
     return 1;
 }
 
 static void front_free(ItilaSc *sc)
 {
-    fft_plan_free(&sc->plan_N);
     fft_plan_free(&sc->plan_Nd);
     fft_plan_free(&sc->plan_n3);
     for (int k = 0; k < sc->ring_k; k++) {
@@ -1624,8 +1476,8 @@ static void front_free(ItilaSc *sc)
     free(sc->ring_re); free(sc->ring_im); free(sc->ring_a);
     sc->ring_re = sc->ring_im = NULL; sc->ring_a = NULL;
     for (int k = 0; k < SC_MAX_THREADS; k++) { free(sc->scr_re[k]); free(sc->scr_im[k]); sc->scr_re[k] = sc->scr_im[k] = NULL; }
-    free(sc->fH); free(sc->blk_i); free(sc->blk_q);
-    sc->fH = sc->blk_i = sc->blk_q = NULL;
+    free(sc->blk_i); free(sc->blk_q);
+    sc->blk_i = sc->blk_q = NULL;
     free(sc->f3_wr); free(sc->f3_wi); free(sc->f3_re); free(sc->f3_im);
     sc->f3_wr = sc->f3_wi = sc->f3_re = sc->f3_im = NULL;
     for (int p = 0; p < 2; p++) {
@@ -1633,7 +1485,6 @@ static void front_free(ItilaSc *sc)
         sc->fG_re[p] = sc->fG_im[p] = sc->fE_re[p] = sc->fE_im[p] = NULL;
     }
     sc->ring_k = sc->ring_w = sc->ring_cnt = 0;
-    sc->fold = 0;
 }
 
 ItilaSc *itila_sc_create(int sample_rate, double center_hz,
@@ -1680,10 +1531,6 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
     double sum = 0.0;
     for (int k = 0; k < SC_HANN_LEN; k++) { sc->hann[k] = 0.5 - 0.5 * cos(2.0 * M_PI * (k + 0.5) / SC_HANN_LEN); sum += sc->hann[k]; }
     for (int k = 0; k < SC_HANN_LEN; k++) sc->hann[k] /= sum;
-    for (int k = 0; k < SC_HANN_LEN; k++) sc->hannf[k] = (float)sc->hann[k];
-    for (int k = 0; k < FIR_S2_100_LEN; k++) sc->s2_100f[k] = (float)FIR_S2_100[k];
-    for (int k = 0; k < FIR_S2_200_LEN; k++) sc->s2_200f[k] = (float)FIR_S2_200[k];
-    for (int k = 0; k < SC_WIDE_LEN; k++) sc->widef[k] = (float)WIDE_TAPS[k];
 
     sc->scan_i = (double *)calloc(energy_win, sizeof(double));
     sc->scan_q = (double *)calloc(energy_win, sizeof(double));
@@ -1703,8 +1550,7 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
         itila_sc_free(sc); return NULL;
     }
 
-    sc->fft_front = 1;
-    if (!front_init(sc, 0)) { itila_sc_free(sc); return NULL; }
+    if (!front_init(sc)) { itila_sc_free(sc); return NULL; }
 
     return sc;
 }
@@ -1743,7 +1589,7 @@ void itila_sc_free(ItilaSc *sc)
     free(sc->scan_q);
     free(sc->scan_win); free(sc->scan_re); free(sc->scan_im); free(sc->scan_psd); free(sc->scan_peaks);
     fft_plan_free(&sc->plan_scan);
-    if (sc->fft_front) front_free(sc);
+    front_free(sc);
     free(sc);
 }
 
@@ -1828,11 +1674,6 @@ void itila_sc_feed_iq(ItilaSc *sc,
         }
     }
 
-    if (!sc->fft_front) {                      /* set_fold could not rebuild the front end: no stage 1 */
-        pthread_mutex_unlock(&sc->feed_lock);
-        return;
-    }
-
     /* --- stage 1 by blocks: fill, FFT, store the spectrum, run the bins --- */
     int pos = 0;
     while (pos < n) {
@@ -1846,8 +1687,7 @@ void itila_sc_feed_iq(ItilaSc *sc,
         int slot = sc->ring_w;
         memcpy(sc->ring_re[slot], sc->blk_i, sc->fN * sizeof(double));
         memcpy(sc->ring_im[slot], sc->blk_q, sc->fN * sizeof(double));
-        if (sc->fold) fft3_exec(sc, sc->ring_re[slot], sc->ring_im[slot]);
-        else fft_exec(&sc->plan_N, sc->ring_re[slot], sc->ring_im[slot]);
+        fft3_exec(sc, sc->ring_re[slot], sc->ring_im[slot]);
         sc->ring_a[slot] = sc->blk_start;
         sc->ring_w = (slot + 1) % sc->ring_k;
         if (sc->ring_cnt < sc->ring_k) sc->ring_cnt++;
