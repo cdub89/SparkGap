@@ -156,6 +156,7 @@ typedef struct {
     seg_t  wsegs[MAX_ENV + 2], wtmp[MAX_ENV + 2]; /* the window's keying, all overs */
     int    n_wsegs;
     model_t models[MAX_OVERS];                   /* the model each over was read with */
+    int8_t msrc[MAX_OVERS];                      /* the carried model each came from (its place), -1 a cold start */
     int    n_models;
     double lp[N_CLS][DTAB + 1];
     int    idle;                                 /* idle_len of the model lp was made for */
@@ -170,7 +171,7 @@ typedef struct {
     double *carry_env;          /* CARRY_MAX: envelope after the last committed word */
     double *carry_pow;          /* CARRY_MAX, allocated by the first itila_feed_pow */
     int    carry_n;
-    model_t bank[N_BANK];       /* sender models carried, newest last */
+    model_t bank[N_BANK];       /* sender models carried, one a sender, the last read last (carry_model) */
     int    n_bank;
     char   result_buf[RESULT_BUF];
     double last_wpm, last_cost, last_mark_pow;
@@ -543,12 +544,13 @@ static void refit(const seg_t *segs, int n, const model_t *m0, model_t *m) {
 
 /* Fit edges [e0, e1].  With learn (always when nothing is carried): the carried models and the three
  * starts at the dit whose standard model scores best, each refitted while its score rises.
- * Without: the carried models as they are.  Leaves the winner in *best and its keying in
- * sc->seg_best; returns its score. */
+ * Without: the carried models as they are.  Leaves the winner in *best, its keying in
+ * sc->seg_best and in *src the place in bank of the model it came from (-1 a cold start); returns
+ * its score. */
 static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank, int learn,
-                  model_t *best, int *n_best) {
+                  model_t *best, int *n_best, int *src) {
     model_t cand[N_STARTS + N_BANK + 1];
-    int nc = 0;
+    int nc = 0, n_cold;
     if (n_bank == 0) learn = 1;
     if (learn) {
         double dit = 1.2 * BAYES_RATE / 20.0, top = NEG;
@@ -561,9 +563,11 @@ static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank
         }
         for (int s = 0; s < N_STARTS; s++) model_start(&cand[nc++], dit, s);
     }
+    n_cold = nc;
     for (int b = 0; b < n_bank && nc < N_STARTS + N_BANK + 1; b++) cand[nc++] = bank[b];
     double top = NEG;
     *n_best = 0;
+    *src = -1;
     for (int c = 0; c < nc; c++) {
         model_t m = cand[c];
         int n, n2;
@@ -578,6 +582,7 @@ static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank
         }
         if (s > top) {
             top = s; *best = m; *n_best = n;
+            *src = c < n_cold ? -1 : c - n_cold;
             memcpy(sc->seg_best, sc->seg_a, (size_t)n * sizeof(seg_t));
         }
     }
@@ -809,6 +814,36 @@ static void gate_stretches(scratch_t *sc, seg_t *segs, int n) {
     }
 }
 
+/* Whether two models are one sender: every centre within a prior spread of the other's. */
+static int same_sender(const model_t *a, const model_t *b) {
+    for (int c = 0; c < N_CLS; c++)
+        if (fabs(a->mu[c] - b->mu[c]) > SD0[c]) return 0;
+    return 1;
+}
+
+/* Carry m, read last.  It takes the place of the carried model it came from (src, a place at the
+ * window's start; at[] maps those to now) or, failing that, of one that is the same sender;
+ * otherwise it is a new sender, and with N_BANK carried the one read longest ago goes.  A second
+ * model from one source in a window (updated[]) replaces the first only when the same sender. */
+static void carry_model(itila_state_t *st, const model_t *m, int src, int *at, int *updated) {
+    int t = -1;
+    if (src >= 0 && src < N_BANK && at[src] >= 0 && (!updated[src] || same_sender(m, &st->bank[at[src]]))) {
+        t = at[src];
+        updated[src] = 1;
+    }
+    for (int i = 0; t < 0 && i < st->n_bank; i++)
+        if (same_sender(m, &st->bank[i])) t = i;
+    if (t < 0 && st->n_bank < N_BANK) { st->bank[st->n_bank++] = *m; return; }
+    const int gone = t < 0;                     /* full: the one read longest ago goes */
+    if (gone) t = 0;
+    memmove(st->bank + t, st->bank + t + 1, (size_t)(st->n_bank - 1 - t) * sizeof(model_t));
+    st->bank[st->n_bank - 1] = *m;
+    for (int i = 0; i < N_BANK; i++) {          /* the places after t moved down one; t's is the last */
+        if (at[i] == t) at[i] = gone ? -1 : st->n_bank - 1;
+        else if (at[i] > t) at[i]--;
+    }
+}
+
 /* Decode sc->raw[0, n).  Evidence over by over; one sender model for the window (the carried
  * models raced against cold starts); an over with OVER_MARKS marks, where the window holds more
  * than one over, is read again with a model of its own; then the gate.  The window's keying is
@@ -839,11 +874,13 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     for (int t = 0; t < n; t++) sc->cs[t + 1] = sc->cs[t] + sc->llr[t];
     int E = find_edges(sc, ov, no, n, e_at), ns;
     model_t mw;
-    double score = fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns);
+    int src_w;
+    double score = fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns, &src_w);
     if (score < ev_thresh || ns == 0) return 0;
     memcpy(sc->wsegs, sc->seg_best, (size_t)ns * sizeof(seg_t));
     sc->n_wsegs = ns;
     sc->models[0] = mw;
+    sc->msrc[0] = (int8_t)src_w;
     sc->n_models = 1;
 
     if (n_live > 1) {                           /* overs with a model of their own */
@@ -859,10 +896,11 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
                          && (sc->wsegs[i].a + sc->wsegs[i].b) / 2 < b;
             if (ov[o].level >= 0.0 && marks >= OVER_MARKS && sc->n_models < MAX_OVERS) {
                 model_t mo;
-                int nso;
-                double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, learn, &mo, &nso);
+                int nso, src_o;
+                double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, learn, &mo, &nso, &src_o);
                 if (so > NEG && nso > 0) {
                     sc->models[sc->n_models] = mo;
+                    sc->msrc[sc->n_models] = (int8_t)(src_o == nc - 1 ? src_w : src_o);   /* the last is mw */
                     for (int i = 0; i < nso; i++) {
                         seg_t g = sc->seg_best[i];
                         g.mdl = sc->n_models;
@@ -895,17 +933,14 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     if (!total) return 0;
     if (!learn) return 1;                       /* read with the models carried: nothing new to carry */
     /* A lone model with an empty bank is carried whatever its marks; otherwise a model is carried
-     * only when its sender was read OVER_MARKS times.  With one model the loop runs once, so the
-     * bank is as counted here. */
+     * only when its sender was read OVER_MARKS times. */
     const int lone_first = sc->n_models == 1 && st->n_bank == 0;
-    for (int k = sc->n_models > 1 ? 1 : 0; k < sc->n_models; k++) {   /* carry the senders read: newest last */
+    int at[N_BANK], updated[N_BANK] = { 0 };    /* where each model carried at entry is now; updated this window */
+    for (int i = 0; i < N_BANK; i++) at[i] = i < st->n_bank ? i : -1;
+    for (int k = sc->n_models > 1 ? 1 : 0; k < sc->n_models; k++) {
         const int read_enough = marks_of[k] >= OVER_MARKS;
         if (!read_enough && !lone_first) continue;
-        if (st->n_bank == N_BANK) {             /* full: the oldest goes */
-            memmove(st->bank, st->bank + 1, (N_BANK - 1) * sizeof(model_t));
-            st->n_bank--;
-        }
-        st->bank[st->n_bank++] = sc->models[k];
+        carry_model(st, &sc->models[k], sc->msrc[k], at, updated);
     }
     return 1;
 }
@@ -1312,7 +1347,8 @@ int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double l
     over_t whole = { 0, T, 0.0 };
     int e_at[2], E = find_edges(sc, &whole, 1, T, e_at), ns;
     model_t m;
-    fit(sc, 0, E, NULL, 0, 1, &m, &ns);
+    int src;
+    fit(sc, 0, E, NULL, 0, 1, &m, &ns, &src);
     sc->n_models = 1; sc->models[0] = m;
     sc->n_wsegs = ns;
     memcpy(sc->wsegs, sc->seg_best, (size_t)ns * sizeof(seg_t));
