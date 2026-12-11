@@ -27,7 +27,8 @@
  *      into the next call.  The Live Monitor (itila2_stream_step) commits by the same rule.
  *
  * Not from itila2: itila_feed's "call\n" result (there is one text per window, so no callsign-only
- * result); itila2_set_opts and itila2_set_monitor's per_over are accepted and do nothing.
+ * result); itila2_set_opts and itila2_set_monitor's per_over are accepted and do nothing, and so is
+ * ev_thresh (itila_feed, itila_feed_pow, itila2_stream_step): the gate decides.
  *
  * Compile:
  *   gcc -O3 -march=native -ffast-math -shared -fPIC -pthread -o libitila2b.so itila2b_core.c -lm
@@ -890,12 +891,12 @@ static int over_evidence(scratch_t *sc, int n, over_t *ov, int *no) {
 /* One sender model for the whole window: its keying into sc->wsegs, the model into sc->models[0].
  * Returns 0 when it reads nothing. */
 static int window_fit(const itila_state_t *st, scratch_t *sc, const over_t *ov, int no, int n, int *e_at,
-                      double ev_thresh, int learn) {
+                      int learn) {
     int E = find_edges(sc, ov, no, n, e_at), ns;
     model_t mw;
     int src_w;
-    double score = fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns, &src_w);
-    if (score < ev_thresh || ns == 0) return 0;
+    fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns, &src_w);
+    if (ns == 0) return 0;
     memcpy(sc->wsegs, sc->seg_best, (size_t)ns * sizeof(seg_t));
     sc->n_wsegs = ns;
     sc->models[0] = mw;
@@ -977,13 +978,13 @@ static int gate_and_carry(itila_state_t *st, scratch_t *sc, int learn) {
  * left in sc->wsegs and the models in sc->models.  Without learn (the Live Monitor, between fits)
  * the models carried read the window as they are and none is carried from it.  Returns 1, 0 when
  * the window shows no CW. */
-static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thresh, int learn) {
+static int decode_window(itila_state_t *st, scratch_t *sc, int n, int learn) {
     over_t ov[MAX_OVERS];
     int e_at[MAX_OVERS + 1], no;
     sc->n_wsegs = 0; sc->n_models = 0;
     int n_live = over_evidence(sc, n, ov, &no);
     if (!n_live) return 0;
-    if (!window_fit(st, sc, ov, no, n, e_at, ev_thresh, learn)) return 0;
+    if (!window_fit(st, sc, ov, no, n, e_at, learn)) return 0;
     if (n_live > 1) over_refit(st, sc, ov, no, e_at, learn);
     return gate_and_carry(st, sc, learn);
 }
@@ -1186,8 +1187,7 @@ void itila_free(itila_t h) {
 }
 
 /* itila_feed and itila_feed_pow: pow NULL or the window's linear power. */
-static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const double *pow, int n,
-                 double ev_thresh) {
+static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const double *pow, int n) {
     int carry = st->carry_n;
     st->carry_n = 0;
     if (n < st->sample_rate || n > MAX_ENV) return;
@@ -1199,7 +1199,7 @@ static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const
         memcpy(sc->pw + carry, pow, (size_t)n * sizeof(double));
     }
     n += carry;
-    if (!decode_window(st, sc, n, ev_thresh, 1)) return;
+    if (!decode_window(st, sc, n, 1)) return;
 
     int cut = commit_cut(sc, n);
     st->carry_n = n - cut;
@@ -1231,7 +1231,7 @@ static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const
 const char *itila_feed_pow(itila_t h, const double *envelope, const double *pow, int n,
                            double freq_khz, double ev_thresh) {
     itila_state_t *st = (itila_state_t *)h;
-    (void)freq_khz;
+    (void)freq_khz; (void)ev_thresh;
     st->result_buf[0] = '\0';
     st->last_mark_pow = NAN;
     st->last_cost = NO_COST;
@@ -1240,7 +1240,7 @@ const char *itila_feed_pow(itila_t h, const double *envelope, const double *pow,
     int owned;
     scratch_t *sc = scratch_get(&owned);
     if (!sc) { st->carry_n = 0; return st->result_buf; }
-    feed(st, sc, envelope, pow, n, ev_thresh);
+    feed(st, sc, envelope, pow, n);
     scratch_put(sc, owned);
     return st->result_buf;
 }
@@ -1289,8 +1289,7 @@ int itila2_set_monitor(itila_t h, int per_over, const char *words, double bonus)
 #define MARK_DITS    4.0          /* [def] dits a mark takes with the gap after it, on average (a dit 2, a dah 4,
                                    * letter and word gaps more) */
 static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int n, int commit_from,
-                       double ev_thresh, char *stable, char *live, int len, int *last_mark,
-                       double *seg_ev, int force_cut) {
+                       char *stable, char *live, int len, int *last_mark, double *seg_ev, int force_cut) {
     if (n < st->sample_rate || n > MAX_ENV || len < 2) return -1;
     if (commit_from < 0) commit_from = 0;
     if (commit_from > n) commit_from = n;
@@ -1304,10 +1303,10 @@ static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int 
     st->stream_fresh += fresh;
     int learn = st->n_bank == 0
         || st->stream_fresh >= OVER_MARKS * MARK_DITS * exp(st->bank[st->n_bank - 1].mu[C_DIT]);
-    if (!learn && !decode_window(st, sc, n, ev_thresh, 0)) learn = 1;   /* nothing read: fit afresh */
+    if (!learn && !decode_window(st, sc, n, 0)) learn = 1;   /* nothing read: fit afresh */
     if (learn) {
         st->stream_fresh = 0;
-        if (!decode_window(st, sc, n, ev_thresh, 1)) return -1;
+        if (!decode_window(st, sc, n, 1)) return -1;
     }
 
     int cut = commit_cut(sc, n);
@@ -1364,7 +1363,8 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
     int owned;
     scratch_t *sc = scratch_get(&owned);
     if (!sc) return -1;
-    int cut = stream_step(st, sc, env, n, commit_from, ev_thresh, stable, live, len, last_mark, seg_ev, force_cut);
+    (void)ev_thresh;
+    int cut = stream_step(st, sc, env, n, commit_from, stable, live, len, last_mark, seg_ev, force_cut);
     scratch_put(sc, owned);
     return cut;
 }
