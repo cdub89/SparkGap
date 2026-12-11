@@ -2712,10 +2712,11 @@ _SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanne
                  'itila2b': './libitila2b_scanner.so'}
 _scanner_lib_path = _SCANNER_LIBS['itila']
 _scanner_loaded = False
+_two_paths = True   # itila2b decodes the narrow (100 Hz) path only
 
 def _select_cw_decoder(name):
     """Choose the decoder and scanner libraries (config key cw_decoder)."""
-    global _itila_lib_path, _scanner_lib_path
+    global _itila_lib_path, _scanner_lib_path, _two_paths
     if name not in _ITILA_LIBS:
         raise ValueError("cw_decoder must be one of %s, got %r" % (sorted(_ITILA_LIBS), name))
     if _itila_lib and _itila_lib_path != _ITILA_LIBS[name]:
@@ -2724,6 +2725,7 @@ def _select_cw_decoder(name):
         raise RuntimeError("cw_decoder cannot change after %s is loaded" % _scanner_lib_path)
     _itila_lib_path = _ITILA_LIBS[name]
     _scanner_lib_path = _SCANNER_LIBS[name]
+    _two_paths = name != 'itila2b'
     log.info("CW decoder: %s (%s, %s)", name, _itila_lib_path, _scanner_lib_path)
     return _itila_lib_path
 
@@ -4554,7 +4556,7 @@ class _ItilaChannel:
         lib = _get_itila_lib()
         if lib:
             self._h100 = _ct.c_void_p(lib.itila_create(200, 100.0))
-            self._h200 = _ct.c_void_p(lib.itila_create(200, 200.0))
+            self._h200 = _ct.c_void_p(lib.itila_create(200, 200.0)) if _two_paths else None
         else:
             self._h100 = self._h200 = None
         self._lib = lib
@@ -4769,7 +4771,7 @@ class _ItilaScanner:
         if lib:
             rate = self._envelope_rate
             h100 = _ct.c_void_p(lib.itila_create(rate, 100.0))
-            h200 = _ct.c_void_p(lib.itila_create(rate, 200.0))
+            h200 = _ct.c_void_p(lib.itila_create(rate, 200.0)) if _two_paths else None
         self._bins[f_hz] = {
             'h100': h100, 'h200': h200, 'pending': [], 'wpm': 0, 'snr': 0.0,
             'text_buf': '',       # rolling accumulated raw decode text

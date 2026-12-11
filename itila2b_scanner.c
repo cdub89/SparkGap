@@ -2189,7 +2189,6 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
             ScBin *b = &sc->bins[bi];
             if (!b->active || b->env_n < win) continue;
             if (!b->h100) b->h100 = sc->dec_create(200, 100.0);
-            if (!b->h200) b->h200 = sc->dec_create(200, 200.0);
             ScDecJob *j = &jobs[nj++];
             j->b = b;
             j->f_hz = b->f_hz;
