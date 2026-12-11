@@ -46,7 +46,7 @@ def test_monitor_reads_the_narrow_arm_alone() -> None:
     """The Live Monitor on itila2b: one 100 Hz arm, read without a 200 Hz envelope, copies "RN"."""
     from test_scanner_fft_front import CENTER, FS, _keyed_iq
 
-    from itila2_monitor import NARROW_ARM, Monitor
+    from itila2_monitor import Monitor
 
     dec_path = _LIB.parent / "libitila2b.so"
     if not dec_path.exists():
@@ -61,7 +61,8 @@ def test_monitor_reads_the_narrow_arm_alone() -> None:
     h = lib.itila_sc_create(FS, CENTER, 64, 12.0, WINDOW_SAMPLES, ENERGY_WIN, 50.0,
                             14_000_000.0, 14_070_000.0)
     assert h
-    mon = Monitor(lib, h, ct.CDLL(str(dec_path)), ev_thresh=1.5, arms=NARROW_ARM)
+    mon = Monitor(lib, h, ct.CDLL(str(dec_path)), ev_thresh=1.5)
+    assert len(lib.itila_sc_monitor_read.argtypes) == 5     # one envelope, by the library
     assert mon.open(14_028_063.0 / 1000.0)
     i, q = _keyed_iq(seconds=30.0)
     block, feed = FS // 10, 960

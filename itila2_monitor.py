@@ -14,6 +14,7 @@ import re
 import threading
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 
@@ -22,6 +23,7 @@ WINDOW_S = 30.0        # decoded each step, as a batch window
 STEP_S = 0.5           # audio between steps
 ARMS = (("wide", 200.0), ("narrow", 100.0))   # as the scanner's h200 and h100; wide sets the cut
 NARROW_ARM = (("narrow", 100.0),)   # itila2b: its scanner makes the 100 Hz envelope only
+ONE_ARM_SCANNER = "libitila2b_scanner.so"   # its itila_sc_monitor_read takes that one envelope
 TEXT_LEN = 1024
 SEG_EV_MIN = 300.0     # a stretch's own evidence below this: noise between overs (net 10-07, log)
 NO_FIT = 999.0         # itila_get_last_cost when there was nothing to time
@@ -49,7 +51,12 @@ class Word:
     other: str = ""           # the other arm's reading, for the log
 
 
-def _bind(sc_lib: ct.CDLL, dec_lib: ct.CDLL, two_arms: bool) -> bool:
+def _lib_arms(sc_lib: ct.CDLL) -> tuple[tuple[str, float], ...]:
+    """The arms a scanner library's monitor feeds, by the library: never a wrong read signature."""
+    return NARROW_ARM if Path(sc_lib._name or "").name == ONE_ARM_SCANNER else ARMS
+
+
+def _bind(sc_lib: ct.CDLL, dec_lib: ct.CDLL) -> bool:
     names = ('itila_sc_monitor_open', 'itila_sc_monitor_close', 'itila_sc_monitor_read')
     if not all(hasattr(sc_lib, n) for n in names) or not all(
             hasattr(dec_lib, n) for n in ('itila2_set_monitor', 'itila2_stream_step')):
@@ -59,6 +66,7 @@ def _bind(sc_lib: ct.CDLL, dec_lib: ct.CDLL, two_arms: bool) -> bool:
     sc_lib.itila_sc_monitor_close.restype = None
     sc_lib.itila_sc_monitor_close.argtypes = [ct.c_void_p]
     sc_lib.itila_sc_monitor_read.restype = ct.c_int
+    two_arms = len(_lib_arms(sc_lib)) == 2
     sc_lib.itila_sc_monitor_read.argtypes = [ct.c_void_p, P, *([P] if two_arms else []), ct.c_int,
                                              ct.POINTER(ct.c_longlong), P]
     dec_lib.itila_create.restype = ct.c_void_p
@@ -152,10 +160,9 @@ def shown(text: str, ev: float | None) -> bool:
 class Monitor:
     """One monitor on one scanner.  feed(now) after each IQ block; words collects the commits."""
 
-    def __init__(self, sc_lib: ct.CDLL, sc_handle: int, dec_lib: ct.CDLL, ev_thresh: float,
-                 arms: tuple[tuple[str, float], ...] = ARMS) -> None:
-        self._arm_specs = arms     # ARMS (wide sets the cut, narrow may win) or NARROW_ARM alone
-        if not _bind(sc_lib, dec_lib, len(arms) == 2):
+    def __init__(self, sc_lib: ct.CDLL, sc_handle: int, dec_lib: ct.CDLL, ev_thresh: float) -> None:
+        self._arm_specs = _lib_arms(sc_lib)   # ARMS (wide sets the cut) or NARROW_ARM alone
+        if not _bind(sc_lib, dec_lib):
             raise RuntimeError("no monitor in these libraries (itila2, cdub89/SparkGap#63)")
         self._sc_lib, self._sc, self._dec_lib = sc_lib, sc_handle, dec_lib
         self._ev = ev_thresh
@@ -350,9 +357,8 @@ class MonitorHub:
     """The one monitor of a process.  request() from any thread (the feed's loop); step() on the
     thread that owns the scanners, which also opens, moves and closes the monitor there."""
 
-    def __init__(self, dec_lib: ct.CDLL, arms: tuple[tuple[str, float], ...] = ARMS) -> None:
+    def __init__(self, dec_lib: ct.CDLL) -> None:
         self._dec_lib = dec_lib
-        self._arms = arms
         self._want: tuple[float | None] | None = None   # a request not yet applied
         self._want_lock = threading.Lock()     # request() and step() run on different threads
         self.mon: Monitor | None = None
@@ -447,7 +453,7 @@ class MonitorHub:
             return
         for sc_lib, sc_h, ev in scanners:
             try:
-                mon = Monitor(sc_lib, sc_h, self._dec_lib, ev, self._arms)
+                mon = Monitor(sc_lib, sc_h, self._dec_lib, ev)
             except RuntimeError as e:
                 log.warning("MONITOR %.2f kHz: %s", khz, e)
                 return
