@@ -1,7 +1,7 @@
 /*
  * itila2b_scanner.c: itila2_scanner.c for the itila2b decoder (cw_decoder: "itila2b"), built as
  * libitila2b_scanner.so. Same symbols as itila_scanner.c, except itila_sc_create takes no IIR (SOS)
- * arguments. Changes from itila_scanner.c:
+ * arguments, and itila_sc_decode_ready and the itila2 hooks are added. Changes from itila_scanner.c:
  *   - 40 ms Hann window on the 100 Hz path I/Q at 2 kHz, before the magnitude
  *   - a new bin is fed the last 1 s of IQ (pre-roll) so the first characters are not lost
  *   - one bin per signal: spawn spacing 75 Hz on interpolated frequencies, bin at the mean of its candidate's peaks
@@ -22,10 +22,9 @@
  *
  * Compile:
  *   gcc -O3 -march=native -ffast-math -shared -fPIC \
- *       -o libitila2_scanner.so itila2_scanner.c -lm
+ *       -o libitila2b_scanner.so itila2b_scanner.c -lm
  */
 
-#define ITILA2B_SCANNER
 #include "itila2b_scanner.h"
 #include <stdio.h>
 #include <math.h>
@@ -40,13 +39,13 @@
 #define SC_DEC2       6       /* 12 kHz → 2 kHz    (FIR stage 2) */
 #define SC_DEC3       10      /* 2 kHz → 200 Hz    (FIR stage 3) */
 #define SC_ENV_CAP    15000   /* 75s at 200 Hz - 1.25 decode windows */
-/* itila2_snr_decoder: noise bandwidths of the two envelope paths, from their taps (FIR_S2_200 at
- * 12 kHz then WIDE_TAPS at 2 kHz; FIR_S2_100 then the 40 ms Hann), recomputed in tests/test_itila2_snr.py */
+/* itila2_snr_decoder: noise bandwidth of the decoded envelope path, from its taps (FIR_S2_100 at
+ * 12 kHz then the 40 ms Hann at 2 kHz), recomputed in tests/test_itila2_snr.py */
 #define SC_ENBW_100_HZ    36.5
 #define SC_SNR_REF_HZ    500.0   /* SNR is quoted in 500 Hz, as CW Skimmer does */
 #define SC_NOISE_PCT     25      /* noise density from this percentile of the band's FFT bins */
 #define SC_NOISE_TAU_S   20.0    /* ...smoothed over this long */
-/* itila2_afc: each bin re-centres both paths on the keyed tone, so a station off the bin's frequency
+/* itila2_afc: each bin re-centres on the keyed tone, so a station off the bin's frequency
  * (the other side of a QSO in the same bin, or drift) stays inside the narrow path. Each 200 Hz step
  * measures the tone from the wide path's phase step over that step alone, and moves by it in
  * proportion to the step's power above the noise floor against the recent key-down peak: silence and
@@ -252,7 +251,7 @@ typedef struct {
      * bin with the scanner lock released.  Eviction sites (in feed_iq path)
      * check this and skip the bin if it's mid-decode -- otherwise
      * bin_free_decoders would free h100 while the decode thread is
-     * using them.  Cleared when decode_ready re-acquires the lock and is
+     * using it.  Cleared when decode_ready re-acquires the lock and is
      * done with the bin. */
     int    in_decode;
 
@@ -302,7 +301,6 @@ struct ItilaSc {
     double hann[SC_HANN_LEN];
     float  hannf[SC_HANN_LEN], s2_100f[FIR_S2_100_LEN], s2_200f[FIR_S2_200_LEN], widef[SC_WIDE_LEN];  /* float32 taps */
     int     pre_len;           /* SC_PREROLL_SEC of IQ, in samples */
-    /* IIR SOS removed - replaced by per-bin FIR delay lines */
 
     /* Shared FFT front end (stage 1).  Overlap-save: each block is fN input samples, the last
      * fP of the previous block plus fL new ones; one forward FFT per block, then per bin the
@@ -377,15 +375,15 @@ struct ItilaSc {
      * stripe k % n_threads; stripe 0 runs on the calling thread. */
     int      n_threads;
     int      dec_threads;   /* itila_sc_set_decode_threads: bins decoded at once by decode_ready; 1 = the calling thread only */
-    /* itila2_parallel_decode's pool: dec_threads - 1 threads made once, so each keeps its decoder scratch;
-     * dec_call holds one decode_ready_parallel at a time (it owns dec_jobs and dec_buf) */
+    /* decode pool: dec_threads - 1 threads made once, so each keeps its decoder scratch;
+     * dec_call holds one itila_sc_decode_ready at a time (it owns dec_jobs and dec_buf) */
     pthread_t dec_workers[SC_MAX_THREADS];
     struct ScDecWorker { struct ItilaSc *sc; uint64_t seen; } dec_arg[SC_MAX_THREADS];
     pthread_mutex_t dec_call, dec_lock;
     pthread_cond_t  dec_go, dec_done;
     uint64_t dec_gen;
     int      dec_pending, dec_stop;
-    struct ScDecRun *dec_run;
+    struct ScDecRound *dec_round;
     struct ScDecJob *dec_jobs;
     double  *dec_buf;
     int      dec_cap_jobs, dec_cap_win;
@@ -649,8 +647,8 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
     scan_expire_candidates(sc);
     scan_sweep_stale_bins(sc);
 
-    /* Cluster (50 Hz), keep strongest per cluster, spawn new bins.
-     * History: started at 300 Hz, tightened to 150 Hz on 2026-04-22
+    /* Cluster (75 Hz), keep strongest per cluster, spawn new bins.
+     * History (itila_scanner.c): started at 300 Hz, tightened to 150 Hz on 2026-04-22
      * (commit 45467f1 alongside FIR decimation work).  Tightened again
      * to 50 Hz on 2026-05-24 after RBN cross-reference triage showed
      * K1GU @ 7041.3 and KC7V @ 7039.3 were co-channel-blocked by
@@ -723,7 +721,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
         sc->spawn_promoted++;
 
         /* Evict stale bins if at capacity: bins that never produced evidence
-         * after 120s, or produced evidence but went silent for 300s */
+         * after 300s, or produced evidence but went silent for 300s */
         if (sc->n_bins >= sc->max_bins) {
             int evicted = -1;
             int64_t oldest_age = 0;
@@ -734,7 +732,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
                 if (sc->bins[b].in_decode) continue;
                 int64_t age = sc->total_samples - sc->bins[b].created_sample;
                 int64_t since_ev = sc->total_samples - sc->bins[b].last_evidence;
-                /* Never produced evidence and >120s old
+                /* Never produced evidence and >300s old
                  * total_samples counts in 12kHz units (n/SC_DEC1) */
                 int rate_12k = sc->sample_rate / sc->dec1;
                 if (sc->bins[b].last_evidence == 0 &&
@@ -775,7 +773,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
         bin->snr_db  = peaks[i].snr;
         bin->snr_scan = sc->scan_counter;
         bin->need_preroll = 1;
-        bin->start_in = sc->in_fed - sc->pre_len;     /* as the per-bin path: the 1 s before this feed */
+        bin->start_in = sc->in_fed - sc->pre_len;     /* the 1 s before this feed */
         sc->n_bins++;
     }
 }
@@ -1336,8 +1334,8 @@ int itila_sc_set_threads(ItilaSc *sc, int n)
     return started;
 }
 
-/* itila2_parallel_decode: decode_ready decodes up to n bins at once (1, the default, decodes on the
- * calling thread alone).  Each bin's two paths stay on one thread, in order; separate bins share nothing (every decoder
+/* decode_ready decodes up to n bins at once (1, the default, decodes on the calling thread alone).
+ * Each bin's windows stay on one thread, in order; separate bins share nothing (every decoder
  * handle owns its state and result buffer).  Returns the count set. */
 static void *dec_pool_worker(void *arg);
 static void stop_dec_workers(ItilaSc *sc);
@@ -1347,7 +1345,7 @@ int itila_sc_set_decode_threads(ItilaSc *sc, int n)
     if (!sc) return 0;
     if (n < 1) n = 1;
     if (n > SC_MAX_THREADS) n = SC_MAX_THREADS;
-    pthread_mutex_lock(&sc->dec_call);          /* no decode_ready_parallel in flight */
+    pthread_mutex_lock(&sc->dec_call);          /* no itila_sc_decode_ready in flight */
     stop_dec_workers(sc);
     int started = 1;
     for (int k = 1; k < n; k++) {
@@ -1588,7 +1586,7 @@ static int front_init(ItilaSc *sc, int fold)
     }
     if (!ok) return 0;
     /* Channel mask: flat to +-4.8 kHz, raised-cosine to zero at +-6 kHz (the 12 kHz edges).
-     * The old FIR1 droops < 0.03 dB at 300 Hz; downstream FIR2 only passes +-200 Hz. */
+     * Stage 1 droops < 0.03 dB at 300 Hz; downstream FIR2 only passes +-200 Hz. */
     double df = (double)sc->sample_rate / sc->fN;
     for (int m = 0; m < sc->fNd; m++) {
         double f = fabs((m < sc->fNd / 2 ? m : m - sc->fNd) * df);
@@ -1924,7 +1922,7 @@ void itila_sc_set_cost_fn(ItilaSc *sc, double (*get_last_cost_fn)(void*)) {
     pthread_mutex_unlock(&sc->lock);
 }
 
-/* itila2_snr_decoder on the C decode path: decode_ready feeds each path's power (itila_feed_pow) and
+/* itila2_snr_decoder on the C decode path: decode_ready feeds the bin's power (itila_feed_pow) and
  * reports the SNR in 500 Hz in ScDecodeResult.snr500. Needs itila_sc_set_snr_marks first. */
 void itila_sc_set_decoder_pow(ItilaSc *sc,
                               const char *(*feed_pow_fn)(void*, const double*, const double*, int, double, double),
@@ -1973,17 +1971,7 @@ typedef struct ScDecodeResult {
 } ScDecodeResult;                    /* 304 bytes: RESULT_SIZE in hpsdr_fast.c, sparkgap.py */
 _Static_assert(sizeof(ScDecodeResult) == 304, "ScDecodeResult: RESULT_SIZE in hpsdr_fast.c and sparkgap.py");
 
-static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results);
-
-/* Every ready window, decoded in rounds by the calling thread plus dec_threads - 1 pool threads. */
-int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
-                           ScDecodeResult *results, int max_results) {
-    if (!sc->dec_create || !sc->dec_feed) return 0;
-    if (window_samples <= 0 || window_samples > SC_ENV_CAP) return 0;
-    return decode_ready_parallel(sc, window_samples, results, max_results);
-}
-
-/* One ready window of one bin, decoded off the lock by decode_ready_parallel. */
+/* One ready window of one bin, decoded off the lock by itila_sc_decode_ready. */
 typedef struct ScDecJob {
     ScBin  *b;
     double  f_hz, snr, n0;
@@ -1996,14 +1984,14 @@ typedef struct ScDecJob {
     int     n_wdb;
 } ScDecJob;
 
-typedef struct ScDecRun {
+typedef struct ScDecRound {
     ItilaSc  *sc;
     ScDecJob *jobs;
     int       n_jobs, next, win, use_pow;
     double    ev_thresh;
-} ScDecRun;
+} ScDecRound;
 
-static void dec_job(const ScDecRun *r, ScDecJob *j)
+static void dec_job(const ScDecRound *r, ScDecJob *j)
 {
     ItilaSc *sc = r->sc;
     j->has = 0;
@@ -2025,16 +2013,16 @@ static void dec_job(const ScDecRun *r, ScDecJob *j)
     j->has = len > 0;
 }
 
-static void *dec_run_worker(void *arg)
+static void *dec_round_worker(void *arg)
 {
-    ScDecRun *r = (ScDecRun *)arg;
+    ScDecRound *r = (ScDecRound *)arg;
     int k;
     while ((k = __atomic_fetch_add(&r->next, 1, __ATOMIC_RELAXED)) < r->n_jobs)
         dec_job(r, &r->jobs[k]);
     return NULL;
 }
 
-/* A pool thread: one share of each round decode_ready_parallel hands out (dec_gen), until dec_stop. */
+/* A pool thread: one share of each round itila_sc_decode_ready hands out (dec_gen), until dec_stop. */
 static void *dec_pool_worker(void *arg)
 {
     struct ScDecWorker *w = (struct ScDecWorker *)arg;
@@ -2046,9 +2034,9 @@ static void *dec_pool_worker(void *arg)
             pthread_cond_wait(&sc->dec_go, &sc->dec_lock);
         if (sc->dec_stop) break;
         seen = sc->dec_gen;
-        ScDecRun *r = sc->dec_run;
+        ScDecRound *r = sc->dec_round;
         pthread_mutex_unlock(&sc->dec_lock);
-        dec_run_worker(r);
+        dec_round_worker(r);
         pthread_mutex_lock(&sc->dec_lock);
         if (--sc->dec_pending == 0) pthread_cond_signal(&sc->dec_done);
     }
@@ -2071,13 +2059,16 @@ static void stop_dec_workers(ItilaSc *sc)
     sc->dec_stop = 0;
 }
 
-/* decode_ready, in rounds: under the lock take one ready window from each of up to 2 x dec_threads
+/* Every ready window, decoded in rounds: under the lock take one ready window from each of up to 2 x dec_threads
  * bins, mark them in_decode, release the lock and decode them on the pool (the calling thread
  * included; dec_threads 1 is the calling thread alone); then, locked again, post the results in bin
  * order and shift each bin's envelope.  A bin with more than one window waiting gets the next one in
  * the next round. */
-static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results)
+int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
+                           ScDecodeResult *results, int max_results)
 {
+    if (!sc->dec_create || !sc->dec_feed) return 0;
+    if (window_samples <= 0 || window_samples > SC_ENV_CAP) return 0;
     const int win = window_samples;
     pthread_mutex_lock(&sc->dec_call);
     const int nthreads = __atomic_load_n(&sc->dec_threads, __ATOMIC_ACQUIRE);
@@ -2126,15 +2117,15 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
             b->in_decode = 1;      /* feed_iq's eviction skips it while we are unlocked */
         }
         if (!nj) break;
-        ScDecRun run = { sc, jobs, nj, 0, win, use_pow, sc->ev_thresh };
+        ScDecRound run = { sc, jobs, nj, 0, win, use_pow, sc->ev_thresh };
         pthread_mutex_unlock(&sc->lock);
         pthread_mutex_lock(&sc->dec_lock);         /* hand the round to the pool */
-        sc->dec_run = &run;
+        sc->dec_round = &run;
         sc->dec_pending = nthreads - 1;
         sc->dec_gen++;
         pthread_cond_broadcast(&sc->dec_go);
         pthread_mutex_unlock(&sc->dec_lock);
-        dec_run_worker(&run);
+        dec_round_worker(&run);
         pthread_mutex_lock(&sc->dec_lock);
         while (sc->dec_pending > 0)
             pthread_cond_wait(&sc->dec_done, &sc->dec_lock);

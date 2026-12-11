@@ -5,14 +5,16 @@
  *
  *   1. Overs (find_overs): the window is cut where the key-down level steps (another sender) or
  *      the band falls quiet; the quiet stretches between are overs too.
- *   2. Evidence, per over: its fades are taken out (level_flat: the key-down level followed in
- *      0.5 s blocks, an element clear of the noise scaled by its own height); a two-level
+ *   2. Evidence, per over: its fades are taken out (level_flat: each element clear of the noise
+ *      scaled by its own height, the gaps by their neighbours'; where none stands clear, the
+ *      key-down level followed in 0.5 s blocks); a two-level
  *      Gaussian fit (fit_levels: key down, key up, one variance) then gives each sample a log
  *      likelihood ratio (LLR), mark over space.  An over whose levels do not separate (SEP_MIN)
  *      is silence.
  *   3. Sender model (fit): five log-normal durations (dit, dah, element gap, letter gap, word
  *      gap).  An explicit-duration (semi-Markov) Viterbi over the LLR's zero crossings finds the
- *      keying; the durations are refitted from it (hard EM, standard ratios as a prior).  The
+ *      keying; the durations are refitted from it (hard EM, held to the model it came from by
+ *      PRIOR_N).  The
  *      models carried from earlier windows race cold starts at standard, wide and tight spacing
  *      at the speed that scores best; the best score wins.  One model reads the window; an over
  *      with OVER_MARKS marks, where the window holds several, is read again with its own.
@@ -514,7 +516,8 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
 }
 
 /* The model refitted from a keying: each class's centre and spread from its own durations, held
- * at m0's by PRIOR_N.  The first and last segment are cut by the window and not counted. */
+ * by PRIOR_N to m0's centre (the model that read the keying) and to SD0's spread.  The first and
+ * last segment are cut by the window and not counted. */
 static void refit(const seg_t *segs, int n, const model_t *m0, model_t *m) {
     *m = *m0;
     for (int c = 0; c < N_CLS; c++) {
@@ -661,10 +664,11 @@ static int find_overs(scratch_t *sc, int n, over_t *ov, double *noise) {
 }
 
 /* y[a, b): the over's envelope with its fades taken out.  Each block's key-down level (BLK_PCT),
- * quiet blocks taking their neighbours', is joined block centre to block centre; an element that
- * stands clear of the noise (ACT_X) and within ELEM_FLOOR of that level is scaled by its own
- * height instead, the gaps between by their neighbours' (W1AW's elements fade 3 to 4 times within
- * a character).  A quiet over (level 0) is left as received. */
+ * quiet blocks taking their neighbours', is joined block centre to block centre and sets the
+ * element floor (ELEM_FLOOR); every element over that floor and clear of the noise (ACT_X) is then
+ * scaled by its own height, the gaps between by their neighbours' (W1AW's elements fade 3 to 4
+ * times within a character).  Only an over with no such element keeps the block-following scaling.
+ * A quiet over (level 0) is left as received. */
 static void level_flat(scratch_t *sc, int a, int b, double level, double noise) {
     memcpy(sc->y + a, sc->raw + a, (size_t)(b - a) * sizeof(double));
     if (!(level > 0.0) || b - a < 2 * BLK) return;
@@ -1330,7 +1334,8 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
 
 /* ------------------------------------------------------------------ test hook */
 
-/* Test hook: the text of key runs (is_mark, dur in samples) read by the sender model and the beam,
+/* Test-only export (tests/test_itila2b_core.py): the text of key runs (is_mark, dur in samples)
+ * read by the sender model and the beam,
  * with ideal evidence of llr nats per sample.  Returns the text length, -1 on error. */
 int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double llr, char *out, int out_len) {
     int owned;
