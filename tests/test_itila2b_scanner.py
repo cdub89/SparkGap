@@ -1,0 +1,42 @@
+"""itila2b scanner: itila_sc_create takes no IIR (SOS) arguments, and sparkgap's loader
+calls it that way."""
+import ctypes as ct
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+import sparkgap
+
+_LIB = Path(__file__).resolve().parent.parent / "libitila2b_scanner.so"
+if not _LIB.exists():
+    pytest.skip("libitila2b_scanner.so not built", allow_module_level=True)
+
+SAMPLE_RATE = 96_000
+CENTER_HZ = 7_030_000.0
+WINDOW_SAMPLES = 6_000
+ENERGY_WIN = 4_096
+
+
+def test_create_takes_nine_arguments() -> None:
+    lib = ct.CDLL(str(_LIB))
+    lib.itila_sc_create.restype = ct.c_void_p
+    lib.itila_sc_create.argtypes = [ct.c_int, ct.c_double, ct.c_int, ct.c_double, ct.c_int,
+                                    ct.c_int, ct.c_double, ct.c_double, ct.c_double]
+    lib.itila_sc_free.argtypes = [ct.c_void_p]
+    h = lib.itila_sc_create(SAMPLE_RATE, CENTER_HZ, 50, 12.0, WINDOW_SAMPLES, ENERGY_WIN, 50.0,
+                            7_006_000.0, 7_054_000.0)
+    assert h
+    lib.itila_sc_free(h)
+
+
+def test_loader_creates_the_itila2b_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sparkgap, "_scanner_lib_path", str(_LIB))
+    monkeypatch.setattr(sparkgap, "_SCANNER_LIBS", {**sparkgap._SCANNER_LIBS, "itila2b": str(_LIB)})
+    monkeypatch.setattr(sparkgap, "_scanner_loaded", False)
+    unused = np.zeros((3, 6))
+    sc = sparkgap._get_itila_scanner(SAMPLE_RATE, CENTER_HZ, 50, 12.0, WINDOW_SAMPLES, ENERGY_WIN,
+                                     50.0, 7_006_000.0, 7_054_000.0, unused, unused)
+    assert sc is not None
+    assert len(sc._lib.itila_sc_create.argtypes) == 9
+    sc.free()

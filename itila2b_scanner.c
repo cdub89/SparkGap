@@ -1,6 +1,7 @@
 /*
- * itila2_scanner.c: itila_scanner.c plus WX7V's scanner changes (selected with cw_decoder: "itila2").
- * Same API and symbols as itila_scanner.c; built as libitila2_scanner.so. Changes:
+ * itila2b_scanner.c: itila2_scanner.c for the itila2b decoder (cw_decoder: "itila2b"), built as
+ * libitila2b_scanner.so. Same symbols as itila_scanner.c, except itila_sc_create takes no IIR (SOS)
+ * arguments. Changes from itila_scanner.c:
  *   - 40 ms Hann window on the 100 Hz path I/Q at 2 kHz, before the magnitude
  *   - a new bin is fed the last 1 s of IQ (pre-roll) so the first characters are not lost
  *   - one bin per signal: spawn spacing 75 Hz on interpolated frequencies, bin at the mean of its candidate's peaks
@@ -25,7 +26,7 @@
  */
 
 #define ITILA2B_SCANNER
-#include "itila_scanner.h"
+#include "itila2b_scanner.h"
 #include <stdio.h>
 #include <math.h>
 #include <pthread.h>
@@ -1659,12 +1660,8 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
                           int max_bins, double min_snr,
                           int window_samples, int energy_win,
                           double grid_hz,
-                          double band_min_hz, double band_max_hz,
-                          const double *sos100_flat, int n_sos,
-                          const double *sos200_flat)
+                          double band_min_hz, double band_max_hz)
 {
-    /* SOS coefficients ignored: the FIR chain replaced the IIR. */
-    (void)sos100_flat; (void)n_sos; (void)sos200_flat;
     if (max_bins > SC_MAX_BINS) max_bins = SC_MAX_BINS;
     if (energy_win < 4) energy_win = 4096;
 

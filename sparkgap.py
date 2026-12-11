@@ -4223,13 +4223,14 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
     try:
         lib = _ct.CDLL(_scanner_lib_path)
         _scanner_loaded = True
+        sos_args = _scanner_lib_path != _SCANNER_LIBS['itila2b']   # itila2b's scanner takes no IIR (SOS) arguments
         lib.itila_sc_create.restype  = _ct.c_void_p
         lib.itila_sc_create.argtypes = [
             _ct.c_int, _ct.c_double, _ct.c_int, _ct.c_double,
             _ct.c_int, _ct.c_int, _ct.c_double,
-            _ct.c_double, _ct.c_double,
-            _ct.POINTER(_ct.c_double), _ct.c_int,
-            _ct.POINTER(_ct.c_double)]
+            _ct.c_double, _ct.c_double]
+        if sos_args:
+            lib.itila_sc_create.argtypes += [_ct.POINTER(_ct.c_double), _ct.c_int, _ct.POINTER(_ct.c_double)]
         lib.itila_sc_free.restype    = None
         lib.itila_sc_free.argtypes   = [_ct.c_void_p]
         lib.itila_sc_feed_iq.restype  = None
@@ -4296,18 +4297,17 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             _ct.c_void_p, _ct.c_int,
             _ct.c_void_p, _ct.c_int]
 
-        n_sos = sos100.shape[0]
-        s100  = np.ascontiguousarray(sos100, dtype=np.float64)
-        s200  = np.ascontiguousarray(sos200, dtype=np.float64)
-        p100  = s100.ctypes.data_as(_ct.POINTER(_ct.c_double))
-        p200  = s200.ctypes.data_as(_ct.POINTER(_ct.c_double))
-        h = lib.itila_sc_create(
-            _ct.c_int(sample_rate), _ct.c_double(center_hz),
-            _ct.c_int(max_bins),    _ct.c_double(min_snr),
-            _ct.c_int(window_samples), _ct.c_int(energy_win),
-            _ct.c_double(grid_hz),
-            _ct.c_double(band_min_hz), _ct.c_double(band_max_hz),
-            p100, _ct.c_int(n_sos), p200)
+        args = [_ct.c_int(sample_rate), _ct.c_double(center_hz),
+                _ct.c_int(max_bins),    _ct.c_double(min_snr),
+                _ct.c_int(window_samples), _ct.c_int(energy_win),
+                _ct.c_double(grid_hz),
+                _ct.c_double(band_min_hz), _ct.c_double(band_max_hz)]
+        if sos_args:
+            s100  = np.ascontiguousarray(sos100, dtype=np.float64)
+            s200  = np.ascontiguousarray(sos200, dtype=np.float64)
+            args += [s100.ctypes.data_as(_ct.POINTER(_ct.c_double)), _ct.c_int(sos100.shape[0]),
+                     s200.ctypes.data_as(_ct.POINTER(_ct.c_double))]
+        h = lib.itila_sc_create(*args)
         if not h:
             log.warning("itila_sc_create returned NULL")
             return None
