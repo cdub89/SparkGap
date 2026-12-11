@@ -34,6 +34,7 @@
  */
 
 #include "itila.h"
+#include "itila2b_core.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -46,11 +47,11 @@
 #define CARRY_MAX    4000     /* 20 s: longest unfinished word carried into the next window */
 #define MAX_TEXT     2048
 #define RESULT_BUF   2048
-#define MAX_SYM      8
-#define MAX_BEAM     64       /* working beam before pruning */
-#define MAX_TEXTS    32       /* hypotheses kept */
-#define MAX_WORD_POW 64
-#define STREAM_TAIL  64       /* samples of a monitor step's end kept to find it in the next step's window */
+#define MAX_SYM      8        /* [guess] symbol buffer: longest Morse character is 6 marks */
+#define MAX_BEAM     64       /* [guess] working beam before pruning */
+#define MAX_TEXTS    32       /* [guess] hypotheses kept */
+#define MAX_WORD_POW 64       /* [guess] words with a power reading kept per window */
+#define STREAM_TAIL  64       /* [guess] samples of a monitor step's end kept to find it in the next step's window */
 
 /* The decoder's speed range, a design limit (WX7V: everyday CW is never above 35 WPM; the decoder's
  * ceiling is 35).  Letting OVER_MARKS dits carry a model past it was tried 2026-12-11: no scored
@@ -58,7 +59,7 @@
 #define WPM_MIN      8.0
 #define WPM_MAX      35.0
 #define DTAB         1024     /* samples: the duration tables' length (memory only; idle_len is the timing) */
-#define DMIN         2        /* samples: shortest mark or gap */
+#define DMIN         2        /* [derived] samples: shortest mark or gap (10 ms) the Viterbi and tables allow */
 #define N_CLS        5
 enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 
@@ -99,11 +100,20 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
                                * (4); anything shorter is a spike, not an element */
 #define ELEM_PCT     80.0     /* [itila2] an element's height: this percentile of its samples (HALF_EDGE_PCT) */
 #define EM_ITERS     12       /* [guess] two-level fit iterations */
+#define NOISE_PCT    20.0     /* [guess] the window's noise level is this percentile of its samples */
+#define FIT_UP_PCT   25.0     /* [guess] two-level fit start: key-up level at this percentile of the stretch ... */
+#define FIT_DN_PCT   90.0     /* [guess] ... key-down level at this one */
+#define FIT_SD0      0.2      /* [guess] two-level fit start: sigma as a share of the level separation */
+#define START_WPM    20.0     /* [guess] speed of the cold-start dit when no grid start scores (any score beats NEG, so it is the fallback) */
+#define EXP_CLAMP    50.0     /* [derived] the fit's exp argument is held to +-this so exp stays finite */
+/* Numeric guards (1e-9, 1e-6, 1e-30 in fit_levels and fit) only keep a divide or a compare off zero;
+ * they are not tuned and stay literal. */
 
 /* Gates */
 #define SEP_MIN       2.3     /* [measured] key-down this many sigmas over key-up, or no CW: the two-level fit
                                * of noise alone gives 1.5 to 2.2, weak ARRL copy 3.3 and up (stage dumps of
                                * selftx2, qso1210, two SSN nets and the synthetic ARRL IQ files, 2026-12-10) */
+#define GATE_LEN_MIN 0.1      /* [guess] seconds: shortest stretch length the rate is divided by */
 #define GATE_RATE_MIN 300.0   /* [measured] nats per second a stretch must earn (gate_stretches): noise beside a
                                * strong signal earns 80 to 260, weak ARRL copy 480 and up (the same dumps);
                                * itila2's SEG_RATE_MIN is 300 too, on its own evidence scale, by coincidence */
@@ -116,8 +126,11 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 #define BRANCH       3.0      /* [itila2] keep a class within this many nats of the best (GAP_BRANCH) */
 #define TOKEN_PRIOR  2.0      /* [itila2] log bonus for a callsign-shaped token or a common word */
 #define SYM_BAD      2.0      /* [itila2] log penalty for a symbol that is no character */
-#define KNOWN_LEN    12
-#define KNOWN_MIN_LEN 4
+#define KNOWN_LEN    12       /* [itila2] longest known call kept */
+#define KNOWN_MIN_LEN 4       /* [itila2] shortest token a known call can bonus */
+#define CALL_MIN_LEN 3        /* [itila2] shortest and longest callsign-shaped token */
+#define CALL_MAX_LEN 7
+#define HEARD_MAX_LEN 16      /* [itila2] longest monitor word matched (w[] in heard_word holds it) */
 
 /* Timing cost (itila_get_last_cost): COST_SCALE times the mean squared distance of marks and
  * element and letter gaps from the sender's centres, in COST_SD log units.  Clean keying is under 10,
@@ -128,7 +141,7 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
  * call or an exchange.  The shortest words a spot needs (TU, a call) are timed and get a cost. */
 #define COST_SCALE   10.0     /* [guess] puts clean keying under 10 */
 #define COST_SD      0.22     /* [derived] the prior spread of a mark (SD0) */
-#define COST_MIN_N   5
+#define COST_MIN_N   5        /* [guess] marks and gaps below this: too little timed to cost */
 #define NO_COST      999.0
 
 #define NEG          (-1e18)
@@ -172,7 +185,6 @@ typedef struct {
 
 typedef struct {
     int    sample_rate;
-    double lpf_hz;
     double *carry_env;          /* CARRY_MAX: envelope after the last committed word */
     double *carry_pow;          /* CARRY_MAX, allocated by the first itila_feed_pow */
     int    carry_n;
@@ -262,7 +274,7 @@ static int append_sym(char *txt, int tl, const char *sym) {
 
 static int is_callsign(const char *s) {
     int n = (int)strlen(s);
-    if (n < 3 || n > 7) return 0;
+    if (n < CALL_MIN_LEN || n > CALL_MAX_LEN) return 0;
     for (int i = 0; i < n; i++)
         if (!((s[i] >= 'A' && s[i] <= 'Z') || (s[i] >= '0' && s[i] <= '9'))) return 0;
     for (int dig = 1; dig <= 2 && dig < n - 1; dig++)
@@ -336,7 +348,7 @@ int itila_set_known_calls(const char *calls, int len, double bonus) {
 
 static int heard_word(const itila_state_t *st, const char *t) {
     size_t n = strlen(t);
-    if (!st->words || n == 0 || n > 16) return 0;
+    if (!st->words || n == 0 || n > HEARD_MAX_LEN) return 0;
     char w[20];
     w[0] = '\n'; memcpy(w + 1, t, n); w[n + 1] = '\n'; w[n + 2] = '\0';
     return strstr(st->words, w) != NULL;
@@ -559,7 +571,7 @@ static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank
     int nc = 0, n_cold;
     if (n_bank == 0) learn = 1;
     if (learn) {
-        double dit = 1.2 * BAYES_RATE / 20.0, top = NEG;
+        double dit = 1.2 * BAYES_RATE / START_WPM, top = NEG;
         int n;
         for (int g = 0; g < N_GRID; g++) {
             model_t m;
@@ -602,7 +614,7 @@ static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank
  * between, of REST_MIN_BLK or more, are overs of their own, so a weak sender between strong ones
  * is fitted at its own level.  A window with no signal over is one over.  Returns the count; *noise the window's noise level. */
 static int find_overs(scratch_t *sc, int n, over_t *ov, double *noise) {
-    double nz = percentile(sc->raw, n, 20.0, sc->tmp);
+    double nz = percentile(sc->raw, n, NOISE_PCT, sc->tmp);
     *noise = nz;
     int nb = (n + BLK - 1) / BLK;
     if (nb > MAX_ENV / BLK) nb = MAX_ENV / BLK;
@@ -733,14 +745,14 @@ static void level_flat(scratch_t *sc, int a, int b, double level, double noise) 
 static double fit_levels(scratch_t *sc, int a, int b) {
     const double *y = sc->y;
     int n = b - a;
-    double nm = percentile(y + a, n, 25.0, sc->tmp), A = percentile(y + a, n, 90.0, sc->tmp);
+    double nm = percentile(y + a, n, FIT_UP_PCT, sc->tmp), A = percentile(y + a, n, FIT_DN_PCT, sc->tmp);
     if (!(A > nm)) { for (int t = a; t < b; t++) sc->llr[t] = -1.0; return 0.0; }
-    double s = 0.2 * (A - nm);
+    double s = FIT_SD0 * (A - nm);
     for (int it = 0; it < EM_ITERS; it++) {
         double g1 = 1e-9, g0 = 1e-9, s1 = 0.0, s0 = 0.0, v = 0.0, k = 0.5 / (s * s);
         for (int t = a; t < b; t++) {
             double d1 = y[t] - A, d0 = y[t] - nm, x = (d1 * d1 - d0 * d0) * k;
-            double g = 1.0 / (1.0 + exp(x > 50.0 ? 50.0 : x < -50.0 ? -50.0 : x));
+            double g = 1.0 / (1.0 + exp(x > EXP_CLAMP ? EXP_CLAMP : x < -EXP_CLAMP ? -EXP_CLAMP : x));
             g1 += g; g0 += 1.0 - g; s1 += g * y[t]; s0 += (1.0 - g) * y[t];
             v += g * d1 * d1 + (1.0 - g) * d0 * d0;
         }
@@ -813,7 +825,7 @@ static void gate_stretches(scratch_t *sc, seg_t *segs, int n) {
             score += seg_lp(&sc->models[segs[j].mdl], segs[j].cls, d);
         }
         double len = (segs[last].b - segs[i].a) / (double)BAYES_RATE;
-        double rate = score / (len > 0.1 ? len : 0.1);
+        double rate = score / (len > GATE_LEN_MIN ? len : GATE_LEN_MIN);
         int n_mark = n_dit + n_dah, few = n_dit < n_dah ? n_dit : n_dah;
         if (rate < GATE_RATE_MIN || (n_mark >= ONE_CLASS_MARKS && few < ONE_CLASS_FRAC * n_mark))
             for (int q = i; q <= last; q++) segs[q].cls = C_GW;
@@ -1077,8 +1089,8 @@ static double timing_cost(const scratch_t *sc, int i0, int i1) {
 }
 
 /* Mean linear power over key-down samples, SNR_EDGE in from each edge (as itila2). */
-#define SNR_EDGE      2
-#define SNR_MARK_MIN 20
+#define SNR_EDGE      2       /* [itila2] samples left out at each mark edge */
+#define SNR_MARK_MIN 20       /* [itila2] key-down samples a power reading needs */
 static double mark_power(const double *pow, const int8_t *marks, int n) {
     double sum = 0.0; int m = 0, run = 0;
     for (int i = 0; i < n; i++) {
@@ -1128,10 +1140,11 @@ static void word_powers(itila_state_t *st, scratch_t *sc, int i1, int n_dec) {
 /* ------------------------------------------------------------------ public API */
 
 itila_t itila_create(int sample_rate, double lpf_hz) {
+    (void)lpf_hz;
+    if (sample_rate != BAYES_RATE) return NULL;   /* the core assumes 200 Hz throughout */
     itila_state_t *st = (itila_state_t *)calloc(1, sizeof(itila_state_t));
     if (!st) return NULL;
     st->sample_rate = sample_rate;
-    st->lpf_hz = lpf_hz;
     st->last_cost = NO_COST;
     st->last_mark_pow = NAN;
     st->carry_env = (double *)malloc(CARRY_MAX * sizeof(double));

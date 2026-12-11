@@ -34,7 +34,7 @@ libitila2.so: itila2_core.c fb_core.c itila.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2_core.c fb_core.c -lm $(FASTMATH_CRT)
 
-libitila2b.so: itila2b_core.c itila.h
+libitila2b.so: itila2b_core.c itila.h itila2b_core.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2b_core.c -lm $(FASTMATH_CRT)
 
