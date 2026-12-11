@@ -36,6 +36,7 @@
 
 #include "itila.h"
 #include "itila2b_core.h"
+#include "itila2b_bits.h"
 #include <math.h>
 #include <string.h>
 #include <stdlib.h>
@@ -202,13 +203,6 @@ typedef struct {
 } itila_state_t;
 
 /* ------------------------------------------------------------------ helpers */
-
-/* Whether x is a number: by its bits, since -ffast-math drops x == x. */
-static inline int is_num(double x) {
-    uint64_t u;
-    memcpy(&u, &x, sizeof u);
-    return (u & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
-}
 
 static double select_kth(double *a, int n, int k) {
     int lo = 0, hi = n - 1;
@@ -1121,7 +1115,7 @@ static double mark_power(const double *pow, const int8_t *marks, int n) {
     for (int i = 0; i < n; i++) {
         run = marks[i] ? run + 1 : 0;
         int c = i - SNR_EDGE;
-        if (run >= 2 * SNR_EDGE + 1 && is_num(pow[c])) { sum += pow[c]; m++; }
+        if (run >= 2 * SNR_EDGE + 1 && finite_bits(pow[c])) { sum += pow[c]; m++; }
     }
     return m >= SNR_MARK_MIN ? sum / m : NAN;
 }
@@ -1193,7 +1187,7 @@ static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const
     if (n < st->sample_rate || n > MAX_ENV) return;
     if (carry + n > MAX_ENV) carry = 0;
     memcpy(sc->raw, st->carry_env, (size_t)carry * sizeof(double));
-    for (int i = 0; i < n; i++) sc->raw[carry + i] = is_num(envelope[i]) ? envelope[i] : 0.0;
+    for (int i = 0; i < n; i++) sc->raw[carry + i] = finite_bits(envelope[i]) ? envelope[i] : 0.0;
     if (pow) {
         memcpy(sc->pw, st->carry_pow, (size_t)carry * sizeof(double));
         memcpy(sc->pw + carry, pow, (size_t)n * sizeof(double));
@@ -1293,7 +1287,7 @@ static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int 
     if (n < st->sample_rate || n > MAX_ENV || len < 2) return -1;
     if (commit_from < 0) commit_from = 0;
     if (commit_from > n) commit_from = n;
-    for (int i = 0; i < n; i++) sc->raw[i] = is_num(env[i]) ? env[i] : 0.0;
+    for (int i = 0; i < n; i++) sc->raw[i] = finite_bits(env[i]) ? env[i] : 0.0;
     /* The window mostly repeats the last step's.  The models are fitted again only when the new
      * audio since the last fit could teach one: as long as OVER_MARKS marks at the carried speed. */
     int fresh = n;                              /* samples since the last step: where its tail lies now */

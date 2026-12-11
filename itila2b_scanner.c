@@ -26,6 +26,7 @@
  */
 
 #include "itila2b_scanner.h"
+#include "itila2b_bits.h"
 #include <stdio.h>
 #include <math.h>
 #include <pthread.h>
@@ -440,14 +441,6 @@ static int cmp_peak_desc(const void *a, const void *b)
 }
 
 /* ---- energy scan ---- */
-/* Whether x is finite, from its bits: the library builds with -ffast-math, under which isfinite()
- * and NaN compares may be folded to "finite", so a NaN marker (no reading) would read as a number. */
-static inline int finite_bits(double x)
-{
-    uint64_t u;
-    memcpy(&u, &x, sizeof u);
-    return (u & 0x7ff0000000000000ULL) != 0x7ff0000000000000ULL;
-}
 
 /* Whether f_hz lies in a live exclusion zone. Caller holds sc->lock. */
 static int sc_excluded(const ItilaSc *sc, double f_hz)

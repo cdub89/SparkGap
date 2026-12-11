@@ -34,11 +34,11 @@ libitila2.so: itila2_core.c fb_core.c itila.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2_core.c fb_core.c -lm $(FASTMATH_CRT)
 
-libitila2b.so: itila2b_core.c itila.h itila2b_core.h
+libitila2b.so: itila2b_core.c itila.h itila2b_core.h itila2b_bits.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2b_core.c -lm $(FASTMATH_CRT)
 
-libitila2b_scanner.so: itila2b_scanner.c itila2b_scanner.h itila_fir_coeffs.h
+libitila2b_scanner.so: itila2b_scanner.c itila2b_scanner.h itila_fir_coeffs.h itila2b_bits.h
 	gcc -O3 $(ARCHFLAG) -ffast-math -shared -fPIC -pthread \
 	    -o $@ itila2b_scanner.c -lm $(FASTMATH_CRT)
 
