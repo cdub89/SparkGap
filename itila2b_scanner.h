@@ -39,21 +39,7 @@ void itila_sc_free(ItilaSc *sc);
 void itila_sc_feed_iq(ItilaSc *sc,
                        const double *i_arr, const double *q_arr, int n);
 
-/*
- * Fill f_hz_out[] with the absolute frequencies of bins that currently
- * hold >= window_samples env samples (ready for decoding).
- * Returns the count written (≤ max_out).
- */
-int itila_sc_ready_bins(ItilaSc *sc, double *f_hz_out, int max_out);
-
-/*
- * Drain up to max_n samples from one bin.
- * Returns count written (0 if bin not found or empty).
- */
-int itila_sc_drain_env(ItilaSc *sc, double f_hz,
-                        double *env100_out, double *env200_out, int max_n);
-
-/* Mark a bin as having produced evidence (call after itila_feed returns non-empty). */
+/* Mark a bin as having produced evidence (a window copied a known runner). */
 void itila_sc_mark_evidence(ItilaSc *sc, double f_hz);
 int  itila_sc_set_pause(ItilaSc *sc, int on);   /* no new bins while on */
 
@@ -93,14 +79,8 @@ int    itila_sc_set_fold(ItilaSc *sc, int on);
 double itila_sc_set_tone_lock(ItilaSc *sc, double gate_hz);
 void   itila_sc_tone_lock_stats(ItilaSc *sc, unsigned long long *words, unsigned long long *blanked);
 int    itila_sc_set_snr_marks(ItilaSc *sc, int on);
-double itila_sc_get_snr(ItilaSc *sc, double f_hz);
-double itila_sc_snr_from_power(double mark_pow, double n0, int wide);
 
-/* Env drains and the Live Monitor feed. */
-int itila_sc_drain_env_pow(ItilaSc *sc, double f_hz, double *env100_out, double *env200_out,
-                           double *p100_out, double *p200_out, int max_n, double *n0_out);
-int itila_sc_peek_env(ItilaSc *sc, double f_hz,
-                      double *env100_out, double *env200_out, int max_n);
+/* The Live Monitor feed. */
 int  itila_sc_monitor_open(ItilaSc *sc, double f_hz);
 void itila_sc_monitor_close(ItilaSc *sc);
 int  itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
@@ -112,9 +92,6 @@ int itila_sc_bin_count(ItilaSc *sc);
 /* Diagnostic counters: env-cap drops since start, peak active bin count. */
 unsigned long long itila_sc_env_drops(ItilaSc *sc);
 int                itila_sc_bins_peak(ItilaSc *sc);
-
-/* Env samples buffered for a specific bin (0 if not found). */
-int itila_sc_env_n(ItilaSc *sc, double f_hz);
 
 /*
  * Fill f_hz_out[] with all active bin frequencies.

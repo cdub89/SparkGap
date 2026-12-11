@@ -17,8 +17,8 @@
  *   of chunk boundaries. Replaces Butterworth IIR (nonlinear phase,
  *   chunk-dependent state was the root cause of file-vs-live decode gap).
  *
- * Python calls only: itila_sc_feed_iq(), itila_sc_ready_bins(),
- * itila_sc_drain_env().  itila_feed() (the decoder) stays in Python.
+ * Python calls itila_sc_feed_iq() and itila_sc_decode_ready(): the scanner owns the decoder handles
+ * and decodes ready windows itself (itila_sc_set_decoder).
  *
  * Compile:
  *   gcc -O3 -march=native -ffast-math -shared -fPIC \
@@ -1479,38 +1479,9 @@ int itila_sc_set_snr_marks(ItilaSc *sc, int on)
     return ok;
 }
 
-/* drain_env plus each path's power (p100_out, p200_out) and the band's noise density at this
- * moment (*n0_out, 0 before the first scan), all under one lock. -1 when itila2_snr_decoder is off. */
-int itila_sc_drain_env_pow(ItilaSc *sc, double f_hz, double *env100_out, double *env200_out,
-                           double *p100_out, double *p200_out, int max_n, double *n0_out)
-{
-    int n = 0;
-    pthread_mutex_lock(&sc->lock);
-    if (!sc->pow) { pthread_mutex_unlock(&sc->lock); return -1; }
-    *n0_out = sc->n0;
-    for (int i = 0; i < SC_MAX_BINS; i++) {
-        ScBin *b = &sc->bins[i];
-        if (!b->active || fabs(b->f_hz - f_hz) >= 1.0) continue;
-        struct ScPow *pw = &sc->pow[i];
-        n = b->env_n < max_n ? b->env_n : max_n;
-        memcpy(env100_out, b->env100, n * sizeof(double));
-        memcpy(env200_out, b->env200, n * sizeof(double));
-        pow_take(pw, 0, n, p100_out);
-        pow_take(pw, 1, n, p200_out);
-        int rem = b->env_n - n;
-        memmove(b->env100, b->env100 + n, rem * sizeof(double));
-        memmove(b->env200, b->env200 + n, rem * sizeof(double));
-        pow_shift(pw, n);
-        b->env_n = rem;
-        break;
-    }
-    pthread_mutex_unlock(&sc->lock);
-    return n;
-}
-
 /* itila2_snr_decoder: SNR in 500 Hz from a window's key-down power on one path (itila_get_mark_power)
  * and the noise density drained with it: signal = mark power less the noise in the path's bandwidth. */
-double itila_sc_snr_from_power(double mark_pow, double n0, int wide)
+static double snr_from_power(double mark_pow, double n0, int wide)
 {
     if (!isfinite(mark_pow) || !isfinite(n0) || n0 <= 0.0) return NAN;
     double s = mark_pow - n0 * (wide ? SC_ENBW_200_HZ : SC_ENBW_100_HZ);
@@ -1767,20 +1738,6 @@ void itila_sc_free(ItilaSc *sc)
     free(sc);
 }
 
-double itila_sc_get_snr(ItilaSc *sc, double f_hz)
-{
-    double snr = 0.0;
-    pthread_mutex_lock(&sc->lock);
-    for (int i = 0; i < SC_MAX_BINS; i++) {
-        if (sc->bins[i].active && fabs(sc->bins[i].f_hz - f_hz) < 1.0) {
-            snr = sc->bins[i].snr_db;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&sc->lock);
-    return snr;
-}
-
 void itila_sc_mark_evidence(ItilaSc *sc, double f_hz)
 {
     pthread_mutex_lock(&sc->lock);
@@ -1899,56 +1856,6 @@ void itila_sc_feed_iq(ItilaSc *sc,
     pthread_mutex_unlock(&sc->feed_lock);
 }
 
-int itila_sc_ready_bins(ItilaSc *sc, double *f_hz_out, int max_out)
-{
-    int count = 0;
-    pthread_mutex_lock(&sc->lock);
-    for (int i = 0; i < SC_MAX_BINS && count < max_out; i++) {
-        if (sc->bins[i].active && sc->bins[i].env_n >= sc->window_samples)
-            f_hz_out[count++] = sc->bins[i].f_hz;
-    }
-    pthread_mutex_unlock(&sc->lock);
-    return count;
-}
-
-int itila_sc_drain_env(ItilaSc *sc, double f_hz,
-                        double *env100_out, double *env200_out, int max_n)
-{
-    int n = 0;
-    pthread_mutex_lock(&sc->lock);
-    for (int i = 0; i < SC_MAX_BINS; i++) {
-        ScBin *b = &sc->bins[i];
-        if (!b->active || fabs(b->f_hz - f_hz) >= 1.0) continue;
-        n = b->env_n < max_n ? b->env_n : max_n;
-        memcpy(env100_out, b->env100, n * sizeof(double));
-        memcpy(env200_out, b->env200, n * sizeof(double));
-        int rem = b->env_n - n;
-        memmove(b->env100, b->env100 + n, rem * sizeof(double));
-        memmove(b->env200, b->env200 + n, rem * sizeof(double));
-        b->env_n = rem;
-        break;
-    }
-    pthread_mutex_unlock(&sc->lock);
-    return n;
-}
-
-int itila_sc_peek_env(ItilaSc *sc, double f_hz,
-                       double *env100_out, double *env200_out, int max_n)
-{
-    int n = 0;
-    pthread_mutex_lock(&sc->lock);
-    for (int i = 0; i < SC_MAX_BINS; i++) {
-        ScBin *b = &sc->bins[i];
-        if (!b->active || fabs(b->f_hz - f_hz) >= 1.0) continue;
-        n = b->env_n < max_n ? b->env_n : max_n;
-        memcpy(env100_out, b->env100, n * sizeof(double));
-        memcpy(env200_out, b->env200, n * sizeof(double));
-        break;
-    }
-    pthread_mutex_unlock(&sc->lock);
-    return n;
-}
-
 int itila_sc_bin_count(ItilaSc *sc)
 {
     pthread_mutex_lock(&sc->lock);
@@ -1963,20 +1870,6 @@ int      itila_sc_bins_peak(ItilaSc *sc)
 {
     pthread_mutex_lock(&sc->lock);
     int n = (int)sc->bins_at_max;
-    pthread_mutex_unlock(&sc->lock);
-    return n;
-}
-
-int itila_sc_env_n(ItilaSc *sc, double f_hz)
-{
-    int n = 0;
-    pthread_mutex_lock(&sc->lock);
-    for (int i = 0; i < SC_MAX_BINS; i++) {
-        if (sc->bins[i].active && fabs(sc->bins[i].f_hz - f_hz) < 1.0) {
-            n = sc->bins[i].env_n;
-            break;
-        }
-    }
     pthread_mutex_unlock(&sc->lock);
     return n;
 }
@@ -2063,7 +1956,7 @@ static int word_db(const ItilaSc *sc, void *h, double n0, int path, signed char 
     int n = sc->dec_get_word_pow(h, wp, WDB_MAX + 1);
     if (n > WDB_MAX) return 0;                 /* more words than the record holds: none */
     for (int i = 0; i < n; i++) {
-        double d = itila_sc_snr_from_power(wp[i], n0, path);
+        double d = snr_from_power(wp[i], n0, path);
         long v = isfinite(d) ? lround(d) : -128;
         out[i] = (signed char)(v > 127 ? 127 : v < -127 ? (isfinite(d) ? -127 : -128) : v);
     }
@@ -2122,7 +2015,7 @@ static void dec_job(const ScDecRun *r, ScDecJob *j)
         const char *raw = r->use_pow
             ? sc->dec_feed_pow(j->h[p], j->env[p], j->pow[p], r->win, j->f_hz / 1000.0, r->ev_thresh)
             : sc->dec_feed(j->h[p], j->env[p], r->win, j->f_hz / 1000.0, r->ev_thresh);
-        j->snr500[p] = r->use_pow ? itila_sc_snr_from_power(sc->dec_get_mark_pow(j->h[p]), j->n0, p) : NAN;
+        j->snr500[p] = r->use_pow ? snr_from_power(sc->dec_get_mark_pow(j->h[p]), j->n0, p) : NAN;
         j->n_wdb[p] = r->use_pow ? word_db(sc, j->h[p], j->n0, p, j->wdb[p]) : 0;
         j->cost[p] = sc->dec_get_last_cost ? sc->dec_get_last_cost(j->h[p]) : 999.0;
         j->wpm[p] = (int)(sc->dec_get_wpm(j->h[p]) + 0.5);
