@@ -113,7 +113,7 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 #define NEG          (-1e18)
 
 typedef struct { double mu[N_CLS], sd[N_CLS]; } model_t;
-typedef struct { int cls, a, b, mdl; } seg_t;          /* class, [a, b) in window samples, model index */
+typedef struct { int16_t a, b; int8_t cls, mdl; } seg_t;   /* [a, b) in window samples, class, model index */
 typedef struct { int a, b; double level; } over_t;
 
 typedef struct {
@@ -124,8 +124,11 @@ typedef struct {
 
 #define MAX_OVERS 64
 
-/* Per-thread decode scratch: written before it is read within one call, so one set serves
- * every handle the thread decodes. */
+/* Memory, one rule.  The handle (itila_state_t) owns everything that outlives a call: the carry,
+ * the sender models, the results.  The calling thread's scratch (scratch_t, scratch_get) owns
+ * everything a call writes and then reads: it carries nothing from one call to the next, so one
+ * set serves every handle the thread decodes; the library allocates it at the thread's first
+ * decode and frees it when the thread exits. */
 typedef struct {
     double raw[MAX_ENV], y[MAX_ENV], pw[MAX_ENV], llr[MAX_ENV], cs[MAX_ENV + 1], tmp[MAX_ENV];
     int    epos[MAX_ENV + 2];                    /* LLR zero crossings of the over in hand */
@@ -139,7 +142,6 @@ typedef struct {
     model_t models[MAX_OVERS];                   /* the model each over was read with */
     int    n_models;
     double lp[N_CLS][DMAX + 1];
-    double logd[DMAX + 1];
     int8_t marks[MAX_ENV];
     beam_state_t beam[MAX_BEAM], next[MAX_BEAM];
     char   text[MAX_TEXT];
@@ -151,7 +153,6 @@ typedef struct {
     double *carry_env;          /* CARRY_MAX: envelope after the last committed word */
     double *carry_pow;          /* CARRY_MAX, allocated by the first itila_feed_pow */
     int    carry_n;
-    const double *pow_in;       /* the new window's power during an itila_feed_pow call */
     model_t bank[N_BANK];       /* sender models carried, newest last */
     int    n_bank;
     char   result_buf[RESULT_BUF];
@@ -333,25 +334,30 @@ static double token_prior(const itila_state_t *st, const char *txt) {
 
 /* ------------------------------------------------------------------ scratch */
 
+static double g_logd[DMAX + 1];                 /* log d, d = 1..DMAX: written once, then read only */
 static _Thread_local scratch_t *tl_scratch;
 static pthread_key_t scratch_key;
-static pthread_once_t scratch_key_once = PTHREAD_ONCE_INIT;
+static pthread_once_t scratch_once = PTHREAD_ONCE_INIT;
 static int scratch_key_ok;
-static void scratch_key_make(void) { scratch_key_ok = pthread_key_create(&scratch_key, free) == 0; }
+static void scratch_init(void) {
+    for (int d = 1; d <= DMAX; d++) g_logd[d] = log((double)d);
+    scratch_key_ok = pthread_key_create(&scratch_key, free) == 0;
+}
 
-/* This thread's scratch, freed when the thread exits; NULL when out of memory. */
-static scratch_t *get_scratch(void) {
-    scratch_t *sc = tl_scratch;
-    if (sc) return sc;
-    sc = (scratch_t *)malloc(sizeof *sc);
+/* The calling thread's scratch, NULL when out of memory.  *owned: no thread-exit hook could be
+ * made (no key left), so this one is the call's own and scratch_put frees it. */
+static scratch_t *scratch_get(int *owned) {
+    *owned = 0;
+    if (tl_scratch) return tl_scratch;
+    if (pthread_once(&scratch_once, scratch_init) != 0) return NULL;
+    scratch_t *sc = (scratch_t *)malloc(sizeof *sc);
     if (!sc) return NULL;
-    sc->logd[0] = 0.0;
-    for (int d = 1; d <= DMAX; d++) sc->logd[d] = log((double)d);
-    tl_scratch = sc;
-    if (pthread_once(&scratch_key_once, scratch_key_make) == 0 && scratch_key_ok)
-        pthread_setspecific(scratch_key, sc);
+    if (scratch_key_ok && pthread_setspecific(scratch_key, sc) == 0) tl_scratch = sc;
+    else *owned = 1;
     return sc;
 }
+
+static void scratch_put(scratch_t *sc, int owned) { if (owned) free(sc); }
 
 /* ------------------------------------------------------------------ sender model */
 
@@ -374,9 +380,9 @@ static void dur_table(scratch_t *sc, const model_t *m) {
     for (int c = 0; c < N_CLS; c++) {
         double k = LOG_W[c] - log(m->sd[c]);
         for (int d = 1; d <= DMAX; d++) {
-            double z = (sc->logd[d] - m->mu[c]) / m->sd[c];
+            double z = (g_logd[d] - m->mu[c]) / m->sd[c];
             if (c == C_GW && z > 0.0) z = 0.0;
-            sc->lp[c][d] = d < DMIN ? NEG : k - 0.5 * z * z - sc->logd[d];
+            sc->lp[c][d] = d < DMIN ? NEG : k - 0.5 * z * z - g_logd[d];
         }
         sc->lp[c][0] = NEG;
     }
@@ -437,7 +443,7 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
                 if ((sc->esgn[i] && i != e0) || d < DMIN || bm[i] <= NEG) continue;
                 double base = bm[i];
                 if (i == e0 || j == e1) {                       /* cut by the range: its length is not known */
-                    double x = sc->logd[d];
+                    double x = g_logd[d];
                     int c = x >= m->mu[C_GW] || x - m->mu[C_GL] > m->mu[C_GW] - x ? C_GW
                           : x - m->mu[C_GE] > m->mu[C_GL] - x ? C_GL : C_GE;
                     if (base > best) { best = base; bi = i; bc = c; }
@@ -706,20 +712,20 @@ static double fit_levels(scratch_t *sc, int a, int b) {
 }
 
 /* Log duration density of one segment under m (dur_table's value). */
-static double seg_lp(const scratch_t *sc, const model_t *m, int c, int d) {
+static double seg_lp(const model_t *m, int c, int d) {
     if (d > DMAX) d = DMAX;
     if (d < 1) d = 1;
-    double z = (sc->logd[d] - m->mu[c]) / m->sd[c];
+    double z = (g_logd[d] - m->mu[c]) / m->sd[c];
     if (c == C_GW && z > 0.0) z = 0.0;
-    return LOG_W[c] - log(m->sd[c]) - 0.5 * z * z - sc->logd[d];
+    return LOG_W[c] - log(m->sd[c]) - 0.5 * z * z - g_logd[d];
 }
 
 /* The likelier class of a mark or a gap of d samples under m. */
-static int best_class(const scratch_t *sc, const model_t *m, int mark, int d) {
+static int best_class(const model_t *m, int mark, int d) {
     int c0 = mark ? C_DIT : C_GE, c1 = mark ? C_DAH : C_GW, best = c0;
     if (!mark && d > DMAX) return C_GW;
     for (int c = c0 + 1; c <= c1; c++)
-        if (seg_lp(sc, m, c, d) > seg_lp(sc, m, best, d)) best = c;
+        if (seg_lp(m, c, d) > seg_lp(m, best, d)) best = c;
     return best;
 }
 
@@ -731,7 +737,7 @@ static void append_seg(const scratch_t *sc, seg_t *dst, int *n, seg_t g) {
         seg_t *p = &dst[*n - 1];
         p->b = g.b;
         p->mdl = g.mdl;
-        p->cls = best_class(sc, &sc->models[p->mdl], p->cls < C_GE, p->b - p->a);
+        p->cls = best_class(&sc->models[p->mdl], p->cls < C_GE, p->b - p->a);
         return;
     }
     dst[(*n)++] = g;
@@ -757,7 +763,7 @@ static void gate_stretches(scratch_t *sc, seg_t *segs, int n) {
                 last = j;
                 if (segs[j].cls == C_DIT) n_dit++; else n_dah++;
             }
-            score += seg_lp(sc, &sc->models[segs[j].mdl], segs[j].cls, d);
+            score += seg_lp(&sc->models[segs[j].mdl], segs[j].cls, d);
         }
         double len = (segs[last].b - segs[i].a) / (double)BAYES_RATE;
         double rate = score / (len > 0.1 ? len : 0.1);
@@ -1062,43 +1068,36 @@ void itila_free(itila_t h) {
     free(st);
 }
 
-/* Text of the window up to its last word gap; the envelope after it is kept and decoded with the
- * next window.  "" when the window shows no CW. */
-const char *itila_feed(itila_t h, const double *envelope, int n, double freq_khz, double ev_thresh) {
-    itila_state_t *st = (itila_state_t *)h;
-    (void)freq_khz;
-    st->result_buf[0] = '\0';
-    st->last_mark_pow = NAN;
-    st->last_cost = NO_COST;
-    st->n_word_pow = 0;
-    scratch_t *sc = get_scratch();
+/* itila_feed and itila_feed_pow: pow NULL or the window's linear power. */
+static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const double *pow, int n,
+                 double ev_thresh) {
     int carry = st->carry_n;
     st->carry_n = 0;
-    if (!sc || n < st->sample_rate || n > MAX_ENV) return st->result_buf;
+    if (n < st->sample_rate || n > MAX_ENV) return;
     if (carry + n > MAX_ENV) carry = 0;
     memcpy(sc->raw, st->carry_env, (size_t)carry * sizeof(double));
     for (int i = 0; i < n; i++) sc->raw[carry + i] = is_num(envelope[i]) ? envelope[i] : 0.0;
-    if (st->pow_in) {
+    if (pow) {
         memcpy(sc->pw, st->carry_pow, (size_t)carry * sizeof(double));
-        memcpy(sc->pw + carry, st->pow_in, (size_t)n * sizeof(double));
+        memcpy(sc->pw + carry, pow, (size_t)n * sizeof(double));
     }
     n += carry;
-    if (!decode_window(st, sc, n, ev_thresh)) return st->result_buf;
+    if (!decode_window(st, sc, n, ev_thresh)) return;
 
     int cut = commit_cut(sc, n);
     st->carry_n = n - cut;
     memcpy(st->carry_env, sc->raw + cut, (size_t)st->carry_n * sizeof(double));
-    if (st->pow_in) memcpy(st->carry_pow, sc->pw + cut, (size_t)st->carry_n * sizeof(double));
+    if (pow) memcpy(st->carry_pow, sc->pw + cut, (size_t)st->carry_n * sizeof(double));
     int i1 = 0;
     while (i1 < sc->n_wsegs && sc->wsegs[i1].b <= cut) i1++;    /* a gap across the cut ends the text */
     beam_text(st, sc, 0, i1);
-    if (!sc->text[0]) return st->result_buf;
+    if (!sc->text[0]) return;
 
     int last_mdl = 0;
     for (int i = 0; i < i1; i++) if (sc->wsegs[i].cls < C_GE) last_mdl = sc->wsegs[i].mdl;
     st->last_wpm = model_wpm(&sc->models[last_mdl]);
     st->last_cost = timing_cost(sc, 0, i1);
-    if (st->pow_in) {
+    if (pow) {
         memset(sc->marks, 0, (size_t)n);
         for (int i = 0; i < i1; i++)
             if (sc->wsegs[i].cls < C_GE) memset(sc->marks + sc->wsegs[i].a, 1, (size_t)(sc->wsegs[i].b - sc->wsegs[i].a));
@@ -1107,19 +1106,30 @@ const char *itila_feed(itila_t h, const double *envelope, int n, double freq_khz
     }
     strncpy(st->result_buf, sc->text, RESULT_BUF - 1);
     st->result_buf[RESULT_BUF - 1] = '\0';
-    return st->result_buf;
 }
 
-/* itila_feed with the window's linear power (same n samples), carried with the envelope. */
+/* Text of the window up to its last word gap; the envelope after it is kept and decoded with the
+ * next window.  "" when the window shows no CW.  With pow, the window's linear power (same n
+ * samples), carried with the envelope, for the mark and word powers. */
 const char *itila_feed_pow(itila_t h, const double *envelope, const double *pow, int n,
                            double freq_khz, double ev_thresh) {
     itila_state_t *st = (itila_state_t *)h;
-    if (!st->carry_pow) st->carry_pow = (double *)calloc(CARRY_MAX, sizeof(double));
-    if (!st->carry_pow) return itila_feed(h, envelope, n, freq_khz, ev_thresh);
-    st->pow_in = pow;
-    const char *r = itila_feed(h, envelope, n, freq_khz, ev_thresh);
-    st->pow_in = NULL;
-    return r;
+    (void)freq_khz;
+    st->result_buf[0] = '\0';
+    st->last_mark_pow = NAN;
+    st->last_cost = NO_COST;
+    st->n_word_pow = 0;
+    if (pow && !st->carry_pow && !(st->carry_pow = (double *)calloc(CARRY_MAX, sizeof(double)))) pow = NULL;
+    int owned;
+    scratch_t *sc = scratch_get(&owned);
+    if (!sc) { st->carry_n = 0; return st->result_buf; }
+    feed(st, sc, envelope, pow, n, ev_thresh);
+    scratch_put(sc, owned);
+    return st->result_buf;
+}
+
+const char *itila_feed(itila_t h, const double *envelope, int n, double freq_khz, double ev_thresh) {
+    return itila_feed_pow(h, envelope, NULL, n, freq_khz, ev_thresh);
 }
 
 int itila2_get_word_pow(itila_t h, double *out, int max) {
@@ -1159,16 +1169,10 @@ int itila2_set_monitor(itila_t h, int per_over, const char *words, double bonus)
  * *seg_ev: the committed stretch's evidence in nats (its marks' LLR).  Returns the commit point,
  * -1 when the window shows no CW. */
 #define STREAM_FALLBACK_S 3.0     /* no word gap for this long: commit at the window's cut */
-int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, double ev_thresh,
-                       char *stable, char *live, int len, int *last_mark, double *seg_ev,
-                       int force_cut) {
-    itila_state_t *st = (itila_state_t *)h;
-    if (last_mark) *last_mark = -1;
-    if (seg_ev) *seg_ev = NAN;
-    st->last_cost = NO_COST;
-    if (len > 0) { stable[0] = '\0'; live[0] = '\0'; }
-    scratch_t *sc = get_scratch();
-    if (!sc || n < st->sample_rate || n > MAX_ENV || len < 2) return -1;
+static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int n, int commit_from,
+                       double ev_thresh, char *stable, char *live, int len, int *last_mark,
+                       double *seg_ev, int force_cut) {
+    if (n < st->sample_rate || n > MAX_ENV || len < 2) return -1;
     if (commit_from < 0) commit_from = 0;
     if (commit_from > n) commit_from = n;
     for (int i = 0; i < n; i++) sc->raw[i] = is_num(env[i]) ? env[i] : 0.0;
@@ -1217,15 +1221,33 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
     return cut;
 }
 
+int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, double ev_thresh,
+                       char *stable, char *live, int len, int *last_mark, double *seg_ev,
+                       int force_cut) {
+    itila_state_t *st = (itila_state_t *)h;
+    if (last_mark) *last_mark = -1;
+    if (seg_ev) *seg_ev = NAN;
+    st->last_cost = NO_COST;
+    if (len > 0) { stable[0] = '\0'; live[0] = '\0'; }
+    int owned;
+    scratch_t *sc = scratch_get(&owned);
+    if (!sc) return -1;
+    int cut = stream_step(st, sc, env, n, commit_from, ev_thresh, stable, live, len, last_mark, seg_ev, force_cut);
+    scratch_put(sc, owned);
+    return cut;
+}
+
 /* ------------------------------------------------------------------ test hook */
 
 /* Test hook: the text of key runs (is_mark, dur in samples) read by the sender model and the beam,
  * with ideal evidence of llr nats per sample.  Returns the text length, -1 on error. */
 int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double llr, char *out, int out_len) {
-    scratch_t *sc = get_scratch();
+    int owned;
+    scratch_t *sc = scratch_get(&owned);
     itila_state_t st;
     memset(&st, 0, sizeof st);
-    if (!sc || out_len < 1) return -1;
+    if (!sc) return -1;
+    if (out_len < 1) { scratch_put(sc, owned); return -1; }
     int T = 0;
     sc->cs[0] = 0.0;
     for (int r = 0; r < n; r++)
@@ -1233,7 +1255,7 @@ int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double l
             sc->llr[T] = is_mark[r] ? llr : -llr;
             sc->cs[T + 1] = sc->cs[T] + sc->llr[T];
         }
-    if (T < 2 * DMIN) { out[0] = '\0'; return 0; }
+    if (T < 2 * DMIN) { out[0] = '\0'; scratch_put(sc, owned); return 0; }
     over_t whole = { 0, T, 0.0 };
     int e_at[2], E = find_edges(sc, &whole, 1, T, e_at), ns;
     model_t m;
@@ -1244,5 +1266,6 @@ int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double l
     beam_text(&st, sc, 0, ns);
     strncpy(out, sc->text, (size_t)out_len - 1);
     out[out_len - 1] = '\0';
+    scratch_put(sc, owned);
     return (int)strlen(out);
 }
