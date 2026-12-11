@@ -242,7 +242,8 @@ typedef struct {
     int    env_n;
     int64_t created_sample;           /* 12 kHz units; int64 so long runs never wrap */
     int64_t last_evidence;
-    double snr_db;
+    double snr_db;                    /* the strongest scan peak assigned to it in its latest scan */
+    int64_t snr_scan;                 /* scan_counter of that scan */
 
     /* ITILA decoder handle on the 100 Hz envelope, created lazily */
     void  *h100;
@@ -661,16 +662,19 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
     for (int i = 0; i < np; i++) {
         double f_hz = peaks[i].f_hz;
 
-        /* Skip if within cluster_hz of any active bin - but update its SNR.
-         * Bin and peak both at the interpolated frequency, so one signal is one bin. */
-        int found = 0;
+        /* A peak within cluster_hz of an active bin is that bin's: the nearest one takes it, and
+         * keeps the strongest of the scan (peaks come strongest first), so a skirt or neighbour
+         * peak never lowers it.  Bin and peak both at the interpolated frequency. */
+        ScBin *near = NULL;
+        double gap = cluster_hz;
         for (int b = 0; b < SC_MAX_BINS; b++) {
-            if (sc->bins[b].active && fabs(sc->bins[b].f_hz - peaks[i].f_exact) <= cluster_hz) {
-                sc->bins[b].snr_db = peaks[i].snr;
-                found = 1; break;
-            }
+            double d = fabs(sc->bins[b].f_hz - peaks[i].f_exact);
+            if (sc->bins[b].active && d <= gap) { near = &sc->bins[b]; gap = d; }
         }
-        if (found) continue;
+        if (near) {
+            if (near->snr_scan != sc->scan_counter) { near->snr_db = peaks[i].snr; near->snr_scan = sc->scan_counter; }
+            continue;
+        }
         if (sc->paused) continue;
 
         /* Lazy spawn gate: require SC_CAND_HITS_REQUIRED scans at this
@@ -769,6 +773,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
         bin->c_phase = 1.0;
         bin->s_phase = 0.0;
         bin->snr_db  = peaks[i].snr;
+        bin->snr_scan = sc->scan_counter;
         bin->need_preroll = 1;
         bin->start_in = sc->in_fed - sc->pre_len;     /* as the per-bin path: the 1 s before this feed */
         sc->n_bins++;
