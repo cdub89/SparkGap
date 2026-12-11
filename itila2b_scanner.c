@@ -126,9 +126,9 @@ typedef struct { int n, odd; int *rev; double *wr, *wi; } FftPlan;   /* odd: an 
 static int fft_plan_init(FftPlan *p, int n)
 {
     p->n = n;
-    p->rev = (int *)malloc(n * sizeof(int));
-    p->wr = (double *)malloc(n * sizeof(double));
-    p->wi = (double *)malloc(n * sizeof(double));
+    p->rev = (int *)malloc((size_t)n * sizeof(int));
+    p->wr = (double *)malloc((size_t)n * sizeof(double));
+    p->wi = (double *)malloc((size_t)n * sizeof(double));
     if (!p->rev || !p->wr || !p->wi) return 0;
     int bits = 0;
     while ((1 << bits) < n) bits++;
@@ -516,8 +516,8 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
      * and its immediate neighbors). Self-calibrates to local QRM conditions. */
     ScPeak *peaks = (ScPeak *)sc->scan_peaks;
     int np = 0;
-    int guard = 3;   /* bins to exclude around candidate */
-    int window = 20; /* bins each side for local noise estimate */
+    const int guard = 3;   /* bins to exclude around candidate */
+    const int window = 20; /* bins each side for local noise estimate */
     const int n_near = 2 * (window - guard);   /* neighbours in the local noise estimate */
     for (int k = 1; k < N - 1; k++) {
         if (psd[k] <= psd[k-1] || psd[k] <= psd[k+1]) continue;  /* not a peak */
@@ -1047,7 +1047,7 @@ HOT_CLONES static int bin_push_12k(const ItilaSc *sc, ScBin *b, double s1_i, dou
  * mixes by k0 FFT bins relative to blk_start, so a phase term makes the mix continuous from
  * block to block; the residual (under half an FFT bin) is mixed out at 12 kHz by the bin's
  * oscillator, after the mask, which is flat far beyond it. */
-HOT_CLONES static int process_bin_fft(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
+HOT_CLONES static int process_bin_fft(const ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
 {
     const double *xr = sc->ring_re[slot], *xi = sc->ring_im[slot];
     int N = sc->fN, Nd = sc->fNd;
@@ -1095,7 +1095,7 @@ HOT_CLONES static int process_bin_fft(ItilaSc *sc, ScBin *b, int slot, double *y
  * itila2_afc) so the filter sits on the tone, then one inverse FFT of fM2 points straight to 2 kHz.
  * The response is causal, so the first fP2 outputs (its start-up, which wraps round) are dropped;
  * the oscillator then mixes the residual out at 2 kHz, as the 12 kHz chain does before stage 2. */
-HOT_CLONES static int process_bin_fold(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
+HOT_CLONES static int process_bin_fold(const ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
 {
     const double *xr = sc->ring_re[slot], *xi = sc->ring_im[slot];
     int N = sc->fN, M = sc->fM2;
@@ -1497,10 +1497,10 @@ static int fold_init(ItilaSc *sc)
 {
     int N = sc->fN, M = sc->fM2;
     double df = (double)sc->sample_rate / N;
-    sc->f3_wr = (double *)malloc(N * sizeof(double));
-    sc->f3_wi = (double *)malloc(N * sizeof(double));
-    sc->f3_re = (double *)malloc(N * sizeof(double));
-    sc->f3_im = (double *)malloc(N * sizeof(double));
+    sc->f3_wr = (double *)malloc((size_t)N * sizeof(double));
+    sc->f3_wi = (double *)malloc((size_t)N * sizeof(double));
+    sc->f3_re = (double *)malloc((size_t)N * sizeof(double));
+    sc->f3_im = (double *)malloc((size_t)N * sizeof(double));
     if (!sc->f3_wr || !sc->f3_wi || !sc->f3_re || !sc->f3_im) return 0;
     for (int k = 0; k < N; k++) { sc->f3_wr[k] = cos(-2.0 * M_PI * k / N); sc->f3_wi[k] = sin(-2.0 * M_PI * k / N); }
     sc->fG_step = df / 8.0;
@@ -1511,8 +1511,8 @@ static int fold_init(ItilaSc *sc)
         sc->fD[p] = 0.5 * (l2 - 1) / 12000.0 + 0.5 * (lw - 1) / 2000.0;
         if ((l2 - 1) / (double)SC_DEC2 + lw > sc->fP2) return 0;   /* the response must fit the dropped
                                                                      * outputs, else the 12 kHz mask */
-        sc->fG_re[p] = (double *)malloc(sc->fG_n * sizeof(double));
-        sc->fG_im[p] = (double *)malloc(sc->fG_n * sizeof(double));
+        sc->fG_re[p] = (double *)malloc((size_t)sc->fG_n * sizeof(double));
+        sc->fG_im[p] = (double *)malloc((size_t)sc->fG_n * sizeof(double));
         if (!sc->fG_re[p] || !sc->fG_im[p]) return 0;
         double peak = 0.0, f_cut = 0.0;
         for (int i = 0; i < sc->fG_n; i++) {
@@ -1535,8 +1535,8 @@ static int fold_init(ItilaSc *sc)
         if (J > M / 2 - 1) J = M / 2 - 1;
         if ((J + 1) * df + SC_AFC_MAX_HZ + df >= SC_FOLD_FG) return 0;      /* the table must cover the shift */
         sc->fJ[p] = J;
-        sc->fE_re[p] = (double *)malloc((2 * J + 1) * sizeof(double));
-        sc->fE_im[p] = (double *)malloc((2 * J + 1) * sizeof(double));
+        sc->fE_re[p] = (double *)malloc((size_t)(2 * J + 1) * sizeof(double));
+        sc->fE_im[p] = (double *)malloc((size_t)(2 * J + 1) * sizeof(double));
         if (!sc->fE_re[p] || !sc->fE_im[p]) return 0;
         for (int mm = -J; mm <= J; mm++) {
             sc->fE_re[p][mm + J] = cos(-2.0 * M_PI * mm * df * sc->fD[p]);
@@ -1580,13 +1580,13 @@ static int front_init(ItilaSc *sc, int fold)
     sc->ring_a  = (int64_t *)calloc(sc->ring_k, sizeof(int64_t));
     ok = ok && sc->fH && sc->blk_i && sc->blk_q && sc->ring_re && sc->ring_im && sc->ring_a;
     for (int k = 0; ok && k < sc->ring_k; k++) {
-        sc->ring_re[k] = (double *)malloc(sc->fN * sizeof(double));
-        sc->ring_im[k] = (double *)malloc(sc->fN * sizeof(double));
+        sc->ring_re[k] = (double *)malloc((size_t)sc->fN * sizeof(double));
+        sc->ring_im[k] = (double *)malloc((size_t)sc->fN * sizeof(double));
         ok = sc->ring_re[k] && sc->ring_im[k];
     }
     for (int k = 0; ok && k < SC_MAX_THREADS; k++) {
-        sc->scr_re[k] = (double *)malloc(2 * sc->fNd * sizeof(double));     /* two paths when folded */
-        sc->scr_im[k] = (double *)malloc(2 * sc->fNd * sizeof(double));
+        sc->scr_re[k] = (double *)malloc((size_t)(2 * sc->fNd) * sizeof(double));     /* two paths when folded */
+        sc->scr_im[k] = (double *)malloc((size_t)(2 * sc->fNd) * sizeof(double));
         ok = sc->scr_re[k] && sc->scr_im[k];
     }
     if (!ok) return 0;
@@ -1680,11 +1680,11 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
 
     sc->scan_i = (double *)calloc(energy_win, sizeof(double));
     sc->scan_q = (double *)calloc(energy_win, sizeof(double));
-    sc->scan_win = (double *)malloc(energy_win * sizeof(double));
-    sc->scan_re  = (double *)malloc(energy_win * sizeof(double));
-    sc->scan_im  = (double *)malloc(energy_win * sizeof(double));
-    sc->scan_psd = (double *)malloc(energy_win * sizeof(double));
-    sc->scan_peaks = malloc(energy_win * sizeof(ScPeak));
+    sc->scan_win = (double *)malloc((size_t)energy_win * sizeof(double));
+    sc->scan_re  = (double *)malloc((size_t)energy_win * sizeof(double));
+    sc->scan_im  = (double *)malloc((size_t)energy_win * sizeof(double));
+    sc->scan_psd = (double *)malloc((size_t)energy_win * sizeof(double));
+    sc->scan_peaks = malloc((size_t)energy_win * sizeof(ScPeak));
     if (!sc->scan_win || !sc->scan_re || !sc->scan_im || !sc->scan_psd || !sc->scan_peaks ||
         !fft_plan_init(&sc->plan_scan, energy_win)) {
         itila_sc_free(sc); return NULL;
@@ -2017,7 +2017,7 @@ void itila_sc_set_word_pow(ItilaSc *sc, int (*fn)(void *h, double *out, int max)
     pthread_mutex_unlock(&sc->lock);
 }
 
-static int word_db(ItilaSc *sc, void *h, double n0, int path, signed char *out)
+static int word_db(const ItilaSc *sc, void *h, double n0, int path, signed char *out)
 {
     if (!sc->dec_get_word_pow) return 0;
     double wp[WDB_MAX + 1];                    /* one spare: it tells more words than the record holds */
