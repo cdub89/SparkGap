@@ -21,6 +21,7 @@ RATE_HZ = 200          # envelope samples per second
 WINDOW_S = 30.0        # decoded each step, as a batch window
 STEP_S = 0.5           # audio between steps
 ARMS = (("wide", 200.0), ("narrow", 100.0))   # as the scanner's h200 and h100; wide sets the cut
+NARROW_ARM = (("narrow", 100.0),)   # itila2b: its scanner makes the 100 Hz envelope only
 TEXT_LEN = 1024
 SEG_EV_MIN = 300.0     # a stretch's own evidence below this: noise between overs (net 10-07, log)
 NO_FIT = 999.0         # itila_get_last_cost when there was nothing to time
@@ -48,7 +49,7 @@ class Word:
     other: str = ""           # the other arm's reading, for the log
 
 
-def _bind(sc_lib: ct.CDLL, dec_lib: ct.CDLL) -> bool:
+def _bind(sc_lib: ct.CDLL, dec_lib: ct.CDLL, two_arms: bool) -> bool:
     names = ('itila_sc_monitor_open', 'itila_sc_monitor_close', 'itila_sc_monitor_read')
     if not all(hasattr(sc_lib, n) for n in names) or not all(
             hasattr(dec_lib, n) for n in ('itila2_set_monitor', 'itila2_stream_step')):
@@ -58,7 +59,7 @@ def _bind(sc_lib: ct.CDLL, dec_lib: ct.CDLL) -> bool:
     sc_lib.itila_sc_monitor_close.restype = None
     sc_lib.itila_sc_monitor_close.argtypes = [ct.c_void_p]
     sc_lib.itila_sc_monitor_read.restype = ct.c_int
-    sc_lib.itila_sc_monitor_read.argtypes = [ct.c_void_p, P, P, ct.c_int,
+    sc_lib.itila_sc_monitor_read.argtypes = [ct.c_void_p, P, *([P] if two_arms else []), ct.c_int,
                                              ct.POINTER(ct.c_longlong), P]
     dec_lib.itila_create.restype = ct.c_void_p
     dec_lib.itila_create.argtypes = [ct.c_int, ct.c_double]
@@ -151,8 +152,10 @@ def shown(text: str, ev: float | None) -> bool:
 class Monitor:
     """One monitor on one scanner.  feed(now) after each IQ block; words collects the commits."""
 
-    def __init__(self, sc_lib: ct.CDLL, sc_handle: int, dec_lib: ct.CDLL, ev_thresh: float) -> None:
-        if not _bind(sc_lib, dec_lib):
+    def __init__(self, sc_lib: ct.CDLL, sc_handle: int, dec_lib: ct.CDLL, ev_thresh: float,
+                 arms: tuple[tuple[str, float], ...] = ARMS) -> None:
+        self._arm_specs = arms     # ARMS (wide sets the cut, narrow may win) or NARROW_ARM alone
+        if not _bind(sc_lib, dec_lib, len(arms) == 2):
             raise RuntimeError("no monitor in these libraries (itila2, cdub89/SparkGap#63)")
         self._sc_lib, self._sc, self._dec_lib = sc_lib, sc_handle, dec_lib
         self._ev = ev_thresh
@@ -171,13 +174,14 @@ class Monitor:
         self.close()
         if not self._sc_lib.itila_sc_monitor_open(self._sc, khz * 1000.0):
             return False
-        self._arms = [_Arm(self._dec_lib, lpf) for _, lpf in ARMS]
+        self._arms = [_Arm(self._dec_lib, lpf) for _, lpf in self._arm_specs]
         if not all(a.h for a in self._arms):
             self.close(scanner_gone=False, opened=True)
             return False
         self.khz, self.live, self._commit, self._next_step, self._passes = khz, "", 0, 0.0, 0
         end = ct.c_longlong(0)
-        self.seeded_s = self._sc_lib.itila_sc_monitor_read(self._sc, None, None, 1 << 30,
+        nulls = [None] * len(self._arms)
+        self.seeded_s = self._sc_lib.itila_sc_monitor_read(self._sc, *nulls, 1 << 30,
                                                            ct.byref(end), None) / RATE_HZ
         return True
 
@@ -202,10 +206,11 @@ class Monitor:
         if not self._arms or now < self._next_step:
             return []
         self._next_step = now + STEP_S
-        wide, narrow = self._arms
+        first = self._arms[0]       # sets the cut: wide of two arms, else the one arm
+        narrow = self._arms[-1]
         end, afc = ct.c_longlong(0), ct.c_double(0.0)
-        n = self._sc_lib.itila_sc_monitor_read(self._sc, narrow.env.ctypes.data_as(P),
-                                               wide.env.ctypes.data_as(P), len(wide.env),
+        envs = [narrow.env.ctypes.data_as(P)] + ([first.env.ctypes.data_as(P)] if len(self._arms) == 2 else [])
+        n = self._sc_lib.itila_sc_monitor_read(self._sc, *envs, len(first.env),
                                                ct.byref(end), ct.byref(afc))
         if n < 0:                   # its bin is gone: the scanner was replaced (same address)
             self.gone = True
@@ -214,7 +219,7 @@ class Monitor:
             return []
         start = end.value - n
         commit_from = max(0, self._commit - start)
-        w = wide.step(n, commit_from, self._ev)
+        w = first.step(n, commit_from, self._ev)
         if w is None:
             self._passes, self.live = 0, ""
             self._commit = max(self._commit, end.value - int(HOLD_BACK_S * RATE_HZ))
@@ -222,10 +227,12 @@ class Monitor:
         self._passes += 1
         if self._passes < HOLD_STEPS:
             return []               # the commit waits: the first word comes once it holds
-        nr = narrow.step(n, commit_from, self._ev, force_cut=w.cut)   # the same stretch
-        best, other, arm = w, nr, ARMS[0][0]
-        if nr is not None and narrow_wins(w.text, w.cost, nr.text, nr.cost, self.known):
-            best, other, arm = nr, w, ARMS[1][0]
+        best, other, arm = w, None, self._arm_specs[0][0]
+        if len(self._arms) == 2:
+            nr = narrow.step(n, commit_from, self._ev, force_cut=w.cut)   # the same stretch
+            other = nr
+            if nr is not None and narrow_wins(w.text, w.cost, nr.text, nr.cost, self.known):
+                best, other, arm = nr, w, self._arm_specs[1][0]
         self._commit = start + w.cut
         self.live = best.live
         if not best.text:
@@ -343,8 +350,9 @@ class MonitorHub:
     """The one monitor of a process.  request() from any thread (the feed's loop); step() on the
     thread that owns the scanners, which also opens, moves and closes the monitor there."""
 
-    def __init__(self, dec_lib: ct.CDLL) -> None:
+    def __init__(self, dec_lib: ct.CDLL, arms: tuple[tuple[str, float], ...] = ARMS) -> None:
         self._dec_lib = dec_lib
+        self._arms = arms
         self._want: tuple[float | None] | None = None   # a request not yet applied
         self._want_lock = threading.Lock()     # request() and step() run on different threads
         self.mon: Monitor | None = None
@@ -439,7 +447,7 @@ class MonitorHub:
             return
         for sc_lib, sc_h, ev in scanners:
             try:
-                mon = Monitor(sc_lib, sc_h, self._dec_lib, ev)
+                mon = Monitor(sc_lib, sc_h, self._dec_lib, ev, self._arms)
             except RuntimeError as e:
                 log.warning("MONITOR %.2f kHz: %s", khz, e)
                 return

@@ -83,7 +83,7 @@ int    itila_sc_set_snr_marks(ItilaSc *sc, int on);
 /* The Live Monitor feed. */
 int  itila_sc_monitor_open(ItilaSc *sc, double f_hz);
 void itila_sc_monitor_close(ItilaSc *sc);
-int  itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
+int  itila_sc_monitor_read(ItilaSc *sc, double *env100, int max,
                            long long *end_sample, double *afc_hz);
 
 /* Current number of active bins. */

@@ -10212,8 +10212,8 @@ def _monitor_hub(config, tracker, forced=False):
     None unless the GUI feed is on (was live_monitor: on with gui_feed) or a replay asks for it (--monitor-khz)."""
     if not (_gui_feed is not None or forced):
         return None
-    from itila2_monitor import MonitorHub
-    hub = MonitorHub(_get_itila_lib())
+    from itila2_monitor import ARMS, NARROW_ARM, MonitorHub
+    hub = MonitorHub(_get_itila_lib(), ARMS if _two_paths else NARROW_ARM)
     known = set(tracker.valid_calls or ())
     known |= _rbn_known(config, lambda c: c in tracker.valid_calls)   # itila_known_calls rbn: always
     hub.set_known(known)

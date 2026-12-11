@@ -42,7 +42,6 @@
 #define SC_ENV_CAP    15000   /* 75s at 200 Hz - 1.25 decode windows */
 /* itila2_snr_decoder: noise bandwidths of the two envelope paths, from their taps (FIR_S2_200 at
  * 12 kHz then WIDE_TAPS at 2 kHz; FIR_S2_100 then the 40 ms Hann), recomputed in tests/test_itila2_snr.py */
-#define SC_ENBW_200_HZ   197.1
 #define SC_ENBW_100_HZ    36.5
 #define SC_SNR_REF_HZ    500.0   /* SNR is quoted in 500 Hz, as CW Skimmer does */
 #define SC_NOISE_PCT     25      /* noise density from this percentile of the band's FFT bins */
@@ -234,26 +233,24 @@ typedef struct {
     int    need_preroll;               /* feed the pre-roll IQ on the next process_bins */
     int64_t start_in;                  /* FFT front end: first input sample this bin is fed (pre-roll start) */
 
-    /* FIR stage 3: 2k→200Hz (60 taps, real envelope, two paths) */
+    /* FIR stage 3: 2k→200Hz (60 taps, real envelope, the 100 Hz path; the 200 Hz path is AFC's
+     * and tone lock's sensor only, never an envelope) */
     double dl3_100[2*FIR_STAGE3_LEN];
-    double dl3_200[2*FIR_STAGE3_LEN];
     int    dl3_count;
 
     double env100[SC_ENV_CAP];
-    double env200[SC_ENV_CAP];
     int    env_n;
     int64_t created_sample;           /* 12 kHz units; int64 so long runs never wrap */
     int64_t last_evidence;
     double snr_db;
 
-    /* ITILA decoder handles - created lazily, one per LPF path */
+    /* ITILA decoder handle on the 100 Hz envelope, created lazily */
     void  *h100;
-    void  *h200;
 
     /* Set non-zero while itila_sc_decode_ready is inside dec_feed for this
      * bin with the scanner lock released.  Eviction sites (in feed_iq path)
      * check this and skip the bin if it's mid-decode -- otherwise
-     * bin_free_decoders would free h100/h200 while the decode thread is
+     * bin_free_decoders would free h100 while the decode thread is
      * using them.  Cleared when decode_ready re-acquires the lock and is
      * done with the bin. */
     int    in_decode;
@@ -280,9 +277,9 @@ typedef struct {
         int64_t over_k0[24], over_k1[24], over_end;
         int     over_s0[24];           /* each word's start in the saved copy; -1 not blanked */
         int     over_kept;             /* the over passed TL_OVER_MAX: restored, its later words left alone */
-        int     over_wide;             /* the over is more than TL_NARROW_HZ off the lock: blank the 200 Hz path only */
+        int     over_wide;             /* the over is more than TL_NARROW_HZ off the lock: nothing to blank */
         double  over_tone;
-        float  *sv100, *sv200;         /* the held over's original envelope (TL_SAVE samples, made on first use) */
+        float  *sv100;                 /* the held over's original envelope (TL_SAVE samples, made on first use) */
         int     sv_n;
     } tl;
 } ScBin;
@@ -356,14 +353,14 @@ struct ItilaSc {
     pthread_mutex_t feed_lock;
     pthread_mutex_t lock;
 
-    /* itila2_snr_decoder (itila_sc_set_snr_marks): per bin, the linear power of each path at 200 Hz,
-     * in step with env100/env200, and the band's noise density per Hz. NULL / 0 while off. */
+    /* itila2_snr_decoder (itila_sc_set_snr_marks): per bin, the linear power of the 100 Hz path at
+     * 200 Hz, in step with env100, and the band's noise density per Hz. NULL / 0 while off. */
     struct ScPow {
-        double dl3[2][2*FIR_STAGE3_LEN];
-        int    n;              /* samples held in p, from the start of env100/env200 */
-        float *p[2];           /* pow_cap each, in pow_buf */
+        double dl3[2*FIR_STAGE3_LEN];
+        int    n;              /* samples held in p, from the start of env100 */
+        float *p;              /* pow_cap, in pow_buf */
     } *pow;
-    float  *pow_buf;       /* SC_MAX_BINS x 2 x pow_cap; a slot takes memory once a bin uses it */
+    float  *pow_buf;       /* SC_MAX_BINS x pow_cap; a slot takes memory once a bin uses it */
     int     pow_cap;       /* 1.5 decode windows: power past it is not kept (NAN), the envelope is */
     double *scan_pow;      /* energy_win linear bin powers for the noise percentile */
     double  sum_w2;        /* sum of scan_win^2 */
@@ -753,9 +750,9 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
         if (slot < 0) continue;
 
         ScBin *bin = &sc->bins[slot];
-        float *sv100 = bin->tl.sv100, *sv200 = bin->tl.sv200;   /* the tone lock's buffers outlive the slot's use */
+        float *sv100 = bin->tl.sv100;   /* the tone lock's buffer outlives the slot's use */
         memset(bin, 0, sizeof(ScBin));
-        bin->tl.sv100 = sv100; bin->tl.sv200 = sv200;
+        bin->tl.sv100 = sv100;
         if (sc->pow) { memset(sc->pow[slot].dl3, 0, sizeof(sc->pow[slot].dl3)); sc->pow[slot].n = 0; }
         bin->f_hz           = sc->cand[cand_idx].f_sum / sc->cand[cand_idx].n_avg;
         bin->created_sample = sc->total_samples;
@@ -795,7 +792,7 @@ static float fir_dotf(const float *dl, int pos, const float *h, int len)
  * often some hertz off it.  The bin measures the tone of each word on its wide path (the phase
  * steps over each element's key-down), keeps a decaying histogram of key-down time by tone, and
  * locks on its peak.  A short "over" (a caller's call or exchange) sent further than the gate from
- * the lock is blanked from both envelopes as each word is judged (before a window can take it),
+ * the lock is blanked from the envelope as each word is judged (before a window can take it),
  * so the caller's call never reaches the spot rule as a copy at the runner's frequency.  Two stations taking turns (a
  * QSO, a net) are left alone: the lock must key TL_DOM times any other tone, and an over longer
  * than TL_OVER_MAX is the other side of a conversation: put back as it was.  A caller within the gate (zero beat)
@@ -816,8 +813,8 @@ static float fir_dotf(const float *dl, int pos, const float *h, int len)
 #define TL_FIR3_DELAY  3       /* envelope samples the 200 Hz smoother lags the wide path */
 #define TL_SAVE        3000    /* envelope samples of a held over kept to put back (15 s) */
 #define TL_NARROW_HZ   50.0    /* an over further off the lock than this barely reaches the 100 Hz path: it is
-                                * blanked from the 200 Hz path only, so a runner keying under a neighbour's
-                                * words (they need not wait for him, as a caller does) keeps his copy there */
+                                * not blanked, so a runner keying under a neighbour's words (they need not
+                                * wait for him, as a caller does) keeps his copy */
 
 /* Blank word w of the held over, held at the level just before it, keeping the original to put back. */
 static void tone_blank(ScBin *b, int w)
@@ -828,19 +825,14 @@ static void tone_blank(ScBin *b, int w)
     if (k1 > b->env_tot) k1 = b->env_tot;
     if (k0 < base + 1) k0 = base + 1;                    /* already drained, or the first sample */
     t->over_s0[w] = -1;
-    if (k0 >= k1) return;
-    if (!t->sv100) {
-        t->sv100 = malloc(TL_SAVE * sizeof(float));
-        t->sv200 = malloc(TL_SAVE * sizeof(float));
-        if (!t->sv100 || !t->sv200) { free(t->sv100); free(t->sv200); t->sv100 = t->sv200 = NULL; return; }
-    }
+    if (k0 >= k1 || t->over_wide) return;
+    if (!t->sv100 && !(t->sv100 = malloc(TL_SAVE * sizeof(float)))) return;
     if (t->sv_n + (k1 - k0) > TL_SAVE) return;           /* no room to put it back: leave it */
     t->over_k0[w] = k0; t->over_k1[w] = k1; t->over_s0[w] = t->sv_n;
-    double h100 = b->env100[k0 - 1 - base], h200 = b->env200[k0 - 1 - base];
+    double h100 = b->env100[k0 - 1 - base];
     for (int64_t k = k0; k < k1; k++) {
-        t->sv100[t->sv_n] = (float)b->env100[k - base]; t->sv200[t->sv_n] = (float)b->env200[k - base]; t->sv_n++;
-        if (!t->over_wide) b->env100[k - base] = h100;
-        b->env200[k - base] = h200;
+        t->sv100[t->sv_n++] = (float)b->env100[k - base];
+        b->env100[k - base] = h100;
     }
 }
 
@@ -854,7 +846,7 @@ static void tone_restore(ScBin *b)
         for (int64_t k = t->over_k0[w]; k < t->over_k1[w]; k++)
             if (k >= base) {
                 int j = t->over_s0[w] + (int)(k - t->over_k0[w]);
-                b->env100[k - base] = t->sv100[j]; b->env200[k - base] = t->sv200[j];
+                b->env100[k - base] = t->sv100[j];
             }
         t->over_s0[w] = -1;
     }
@@ -982,17 +974,13 @@ static inline __attribute__((always_inline)) int bin_push_2k(const ItilaSc *sc, 
 
     /* Envelope at 2 kHz */
     double env2_100 = sqrt(s2_100i*s2_100i + s2_100q*s2_100q);
-    double env2_200 = sqrt(s2_200i*s2_200i + s2_200q*s2_200q);
 
     /* Stage 3: push envelope into FIR3 delay lines, decimate 10:1 */
     int pos3 = b->dl3_count % FIR_STAGE3_LEN;
     b->dl3_100[pos3] = b->dl3_100[pos3 + FIR_STAGE3_LEN] = env2_100;
-    b->dl3_200[pos3] = b->dl3_200[pos3 + FIR_STAGE3_LEN] = env2_200;
     struct ScPow *spw = sc->pow && b != sc->mon ? &sc->pow[b - sc->bins] : NULL;
-    if (spw) {      /* itila2_snr_decoder: the same smoother on linear power, before the magnitude */
-        spw->dl3[0][pos3] = spw->dl3[0][pos3 + FIR_STAGE3_LEN] = s2_100i*s2_100i + s2_100q*s2_100q;
-        spw->dl3[1][pos3] = spw->dl3[1][pos3 + FIR_STAGE3_LEN] = s2_200i*s2_200i + s2_200q*s2_200q;
-    }
+    if (spw)        /* itila2_snr_decoder: the same smoother on linear power, before the magnitude */
+        spw->dl3[pos3] = spw->dl3[pos3 + FIR_STAGE3_LEN] = s2_100i*s2_100i + s2_100q*s2_100q;
     if (++b->dl3_count == FIR_STAGE3_LEN * SC_DEC3) b->dl3_count = 0;
 
     if (b->dl3_count % SC_DEC3 != 0) return 0;
@@ -1012,17 +1000,14 @@ static inline __attribute__((always_inline)) int bin_push_2k(const ItilaSc *sc, 
     }
     /* Output one 200 Hz envelope sample */
     double env_100 = fir_dot(b->dl3_100, pos3, FIR_STAGE3, FIR_STAGE3_LEN);
-    double env_200 = fir_dot(b->dl3_200, pos3, FIR_STAGE3, FIR_STAGE3_LEN);
 
     if (b->env_n < SC_ENV_CAP) {
         if (spw && b->env_n < sc->pow_cap) {        /* samples in step with the envelope; gaps are NAN */
-            for (int k = spw->n; k < b->env_n; k++) spw->p[0][k] = spw->p[1][k] = NAN;
-            spw->p[0][b->env_n] = (float)fir_dot(spw->dl3[0], pos3, FIR_STAGE3, FIR_STAGE3_LEN);
-            spw->p[1][b->env_n] = (float)fir_dot(spw->dl3[1], pos3, FIR_STAGE3, FIR_STAGE3_LEN);
+            for (int k = spw->n; k < b->env_n; k++) spw->p[k] = NAN;
+            spw->p[b->env_n] = (float)fir_dot(spw->dl3, pos3, FIR_STAGE3, FIR_STAGE3_LEN);
             spw->n = b->env_n + 1;
         }
         b->env100[b->env_n] = env_100;
-        b->env200[b->env_n] = env_200;
         b->env_n++;
         b->env_tot++;
     } else {
@@ -1272,7 +1257,6 @@ static void monitor_feed(ItilaSc *sc)
     if (b->env_n > SC_ENV_CAP - 2000) {
         int drop = b->env_n - MON_KEEP;
         memmove(b->env100, b->env100 + drop, MON_KEEP * sizeof(double));
-        memmove(b->env200, b->env200 + drop, MON_KEEP * sizeof(double));
         b->env_n = MON_KEEP;
     }
 }
@@ -1364,10 +1348,10 @@ int itila_sc_set_decode_threads(ItilaSc *sc, int n)
     return started;
 }
 
-/* One path's first n power samples of a bin, NAN where none was kept. Caller holds sc->lock. */
-static void pow_take(const struct ScPow *pw, int path, int n, double *out)
+/* A bin's first n power samples, NAN where none was kept. Caller holds sc->lock. */
+static void pow_take(const struct ScPow *pw, int n, double *out)
 {
-    for (int j = 0; j < n; j++) out[j] = j < pw->n ? (double)pw->p[path][j] : NAN;
+    for (int j = 0; j < n; j++) out[j] = j < pw->n ? (double)pw->p[j] : NAN;
 }
 
 /* Drop a bin's first n power samples, as the envelope's. Caller holds sc->lock. */
@@ -1375,8 +1359,7 @@ static void pow_shift(struct ScPow *pw, int n)
 {
     int keep = pw->n - n;
     if (keep > 0) {
-        memmove(pw->p[0], pw->p[0] + n, (size_t)keep * sizeof(float));
-        memmove(pw->p[1], pw->p[1] + n, (size_t)keep * sizeof(float));
+        memmove(pw->p, pw->p + n, (size_t)keep * sizeof(float));
     }
     pw->n = keep > 0 ? keep : 0;
 }
@@ -1459,15 +1442,14 @@ int itila_sc_set_snr_marks(ItilaSc *sc, int on)
         int cap = sc->window_samples * 3 / 2;
         sc->pow_cap = cap > 0 && cap < SC_ENV_CAP ? cap : SC_ENV_CAP;
         sc->pow = calloc(SC_MAX_BINS, sizeof *sc->pow);
-        sc->pow_buf = calloc((size_t)SC_MAX_BINS * 2 * sc->pow_cap, sizeof(float));
+        sc->pow_buf = calloc((size_t)SC_MAX_BINS * sc->pow_cap, sizeof(float));
         sc->scan_pow = malloc((size_t)sc->energy_win * sizeof(double));
         if (!sc->pow || !sc->pow_buf || !sc->scan_pow) {
             free(sc->pow); free(sc->pow_buf); free(sc->scan_pow);
             sc->pow = NULL; sc->pow_buf = NULL; sc->scan_pow = NULL;
         } else {
             for (int i = 0; i < SC_MAX_BINS; i++)
-                for (int p = 0; p < 2; p++)
-                    sc->pow[i].p[p] = sc->pow_buf + ((size_t)i * 2 + p) * sc->pow_cap;
+                sc->pow[i].p = sc->pow_buf + (size_t)i * sc->pow_cap;
         }
         double s = 0.0;
         for (int k = 0; k < sc->energy_win; k++) s += sc->scan_win[k] * sc->scan_win[k];
@@ -1479,12 +1461,12 @@ int itila_sc_set_snr_marks(ItilaSc *sc, int on)
     return ok;
 }
 
-/* itila2_snr_decoder: SNR in 500 Hz from a window's key-down power on one path (itila_get_mark_power)
- * and the noise density drained with it: signal = mark power less the noise in the path's bandwidth. */
-static double snr_from_power(double mark_pow, double n0, int wide)
+/* itila2_snr_decoder: SNR in 500 Hz from a window's key-down power (itila_get_mark_power) and the
+ * noise density taken with it: signal = mark power less the noise in the 100 Hz path's bandwidth. */
+static double snr_from_power(double mark_pow, double n0)
 {
     if (!isfinite(mark_pow) || !isfinite(n0) || n0 <= 0.0) return NAN;
-    double s = mark_pow - n0 * (wide ? SC_ENBW_200_HZ : SC_ENBW_100_HZ);
+    double s = mark_pow - n0 * SC_ENBW_100_HZ;
     return s > 0.0 ? 10.0 * log10(s / (SC_SNR_REF_HZ * n0)) : NAN;
 }
 
@@ -1711,9 +1693,9 @@ void itila_sc_free(ItilaSc *sc)
     stop_workers(sc);
     for (int i = 0; i < SC_MAX_BINS; i++) {
         if (sc->bins[i].active) bin_free_decoders(sc, &sc->bins[i]);
-        free(sc->bins[i].tl.sv100); free(sc->bins[i].tl.sv200);
+        free(sc->bins[i].tl.sv100);
     }
-    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon->tl.sv200); free(sc->mon); sc->mon = NULL; }
+    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon); sc->mon = NULL; }
     pthread_mutex_unlock(&sc->lock);
     pthread_mutex_unlock(&sc->feed_lock);
     pthread_mutex_destroy(&sc->lock);
@@ -1949,14 +1931,14 @@ void itila_sc_set_word_pow(ItilaSc *sc, int (*fn)(void *h, double *out, int max)
     pthread_mutex_unlock(&sc->lock);
 }
 
-static int word_db(const ItilaSc *sc, void *h, double n0, int path, signed char *out)
+static int word_db(const ItilaSc *sc, void *h, double n0, signed char *out)
 {
     if (!sc->dec_get_word_pow) return 0;
     double wp[WDB_MAX + 1];                    /* one spare: it tells more words than the record holds */
     int n = sc->dec_get_word_pow(h, wp, WDB_MAX + 1);
     if (n > WDB_MAX) return 0;                 /* more words than the record holds: none */
     for (int i = 0; i < n; i++) {
-        double d = snr_from_power(wp[i], n0, path);
+        double d = snr_from_power(wp[i], n0);
         long v = isfinite(d) ? lround(d) : -128;
         out[i] = (signed char)(v > 127 ? 127 : v < -127 ? (isfinite(d) ? -127 : -128) : v);
     }
@@ -1990,13 +1972,13 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
 typedef struct ScDecJob {
     ScBin  *b;
     double  f_hz, snr, n0;
-    void   *h[2];
-    double *env[2], *pow[2];    /* this window's copies, taken under the lock */
-    char    text[2][256];
-    int     has[2], wpm[2];
-    double  cost[2], snr500[2];
-    signed char wdb[2][WDB_MAX];
-    int     n_wdb[2];
+    void   *h;
+    double *env, *pow;          /* this window's copies, taken under the lock */
+    char    text[256];
+    int     has, wpm;
+    double  cost, snr500;
+    signed char wdb[WDB_MAX];
+    int     n_wdb;
 } ScDecJob;
 
 typedef struct ScDecRun {
@@ -2009,25 +1991,23 @@ typedef struct ScDecRun {
 static void dec_job(const ScDecRun *r, ScDecJob *j)
 {
     ItilaSc *sc = r->sc;
-    for (int p = 0; p < 2; p++) {
-        j->has[p] = 0;
-        if (!j->h[p]) continue;
-        const char *raw = r->use_pow
-            ? sc->dec_feed_pow(j->h[p], j->env[p], j->pow[p], r->win, j->f_hz / 1000.0, r->ev_thresh)
-            : sc->dec_feed(j->h[p], j->env[p], r->win, j->f_hz / 1000.0, r->ev_thresh);
-        j->snr500[p] = r->use_pow ? snr_from_power(sc->dec_get_mark_pow(j->h[p]), j->n0, p) : NAN;
-        j->n_wdb[p] = r->use_pow ? word_db(sc, j->h[p], j->n0, p, j->wdb[p]) : 0;
-        j->cost[p] = sc->dec_get_last_cost ? sc->dec_get_last_cost(j->h[p]) : 999.0;
-        j->wpm[p] = (int)(sc->dec_get_wpm(j->h[p]) + 0.5);
-        if (!raw || !raw[0]) continue;
-        int len = strlen(raw);
-        if (len > 255) len = 255;
-        memcpy(j->text[p], raw, len);
-        j->text[p][len] = '\0';
-        while (len > 0 && (j->text[p][len-1] == ' ' || j->text[p][len-1] == '\n'))
-            j->text[p][--len] = '\0';
-        j->has[p] = len > 0;
-    }
+    j->has = 0;
+    if (!j->h) return;
+    const char *raw = r->use_pow
+        ? sc->dec_feed_pow(j->h, j->env, j->pow, r->win, j->f_hz / 1000.0, r->ev_thresh)
+        : sc->dec_feed(j->h, j->env, r->win, j->f_hz / 1000.0, r->ev_thresh);
+    j->snr500 = r->use_pow ? snr_from_power(sc->dec_get_mark_pow(j->h), j->n0) : NAN;
+    j->n_wdb = r->use_pow ? word_db(sc, j->h, j->n0, j->wdb) : 0;
+    j->cost = sc->dec_get_last_cost ? sc->dec_get_last_cost(j->h) : 999.0;
+    j->wpm = (int)(sc->dec_get_wpm(j->h) + 0.5);
+    if (!raw || !raw[0]) return;
+    int len = strlen(raw);
+    if (len > 255) len = 255;
+    memcpy(j->text, raw, len);
+    j->text[len] = '\0';
+    while (len > 0 && (j->text[len-1] == ' ' || j->text[len-1] == '\n'))
+        j->text[--len] = '\0';
+    j->has = len > 0;
 }
 
 static void *dec_run_worker(void *arg)
@@ -2091,7 +2071,7 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
         free(sc->dec_jobs);
         free(sc->dec_buf);
         sc->dec_jobs = (ScDecJob *)calloc(cap, sizeof(ScDecJob));
-        sc->dec_buf = (double *)malloc((size_t)cap * 4 * win * sizeof(double));
+        sc->dec_buf = (double *)malloc((size_t)cap * 2 * win * sizeof(double));
         if (!sc->dec_jobs || !sc->dec_buf) {
             free(sc->dec_jobs);
             free(sc->dec_buf);
@@ -2105,16 +2085,15 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
         sc->dec_cap_win = win;
     }
     ScDecJob *jobs = sc->dec_jobs;
-    for (int k = 0; k < cap; k++)
-        for (int p = 0; p < 2; p++) {
-            jobs[k].env[p] = sc->dec_buf + ((size_t)k * 4 + p) * sc->dec_cap_win;
-            jobs[k].pow[p] = sc->dec_buf + ((size_t)k * 4 + 2 + p) * sc->dec_cap_win;
-        }
+    for (int k = 0; k < cap; k++) {
+        jobs[k].env = sc->dec_buf + (size_t)k * 2 * sc->dec_cap_win;
+        jobs[k].pow = jobs[k].env + sc->dec_cap_win;
+    }
     pthread_mutex_lock(&sc->lock);
     const int use_pow = sc->pow && sc->dec_feed_pow && sc->dec_get_mark_pow;
     int n_results = 0;
     for (;;) {
-        int room = (max_results - n_results) / 2;       /* every job can post both paths */
+        int room = max_results - n_results;             /* every job posts at most one result */
         if (room > cap) room = cap;
         int nj = 0;
         for (int bi = 0; bi < SC_MAX_BINS && nj < room; bi++) {
@@ -2126,14 +2105,9 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
             j->f_hz = b->f_hz;
             j->snr = b->snr_db;
             j->n0 = sc->n0;
-            j->h[0] = b->h100;
-            j->h[1] = b->h200;
-            memcpy(j->env[0], b->env100, (size_t)win * sizeof(double));
-            memcpy(j->env[1], b->env200, (size_t)win * sizeof(double));
-            if (use_pow) {
-                pow_take(&sc->pow[bi], 0, win, j->pow[0]);
-                pow_take(&sc->pow[bi], 1, win, j->pow[1]);
-            }
+            j->h = b->h100;
+            memcpy(j->env, b->env100, (size_t)win * sizeof(double));
+            if (use_pow) pow_take(&sc->pow[bi], win, j->pow);
             b->in_decode = 1;      /* feed_iq's eviction skips it while we are unlocked */
         }
         if (!nj) break;
@@ -2156,29 +2130,21 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
             ScBin *b = j->b;
             b->in_decode = 0;
             if (!b->active) continue;
-            int r_first = n_results;
-            for (int p = 0; p < 2; p++) {
-                if (!j->has[p]) continue;
+            if (j->has) {
                 ScDecodeResult *r = &results[n_results++];
                 r->f_hz = j->f_hz;
                 r->snr = j->snr;
-                r->wpm = j->wpm[p];
-                r->snr500 = (float)j->snr500[p];
-                r->n_words = (unsigned char)j->n_wdb[p];
-                memcpy(r->word_snr, j->wdb[p], (size_t)j->n_wdb[p]);
-                r->cost = j->cost[p];
-                memcpy(r->text, j->text[p], sizeof(r->text));
+                r->wpm = j->wpm;
+                r->snr500 = (float)j->snr500;
+                r->n_words = (unsigned char)j->n_wdb;
+                memcpy(r->word_snr, j->wdb, (size_t)j->n_wdb);
+                r->cost = j->cost;
+                memcpy(r->text, j->text, sizeof(r->text));
             }
-            float shared = NAN;          /* itila2_snr_decoder: a path without a reading takes the other's */
-            for (int q = n_results - 1; q >= r_first; q--)
-                if (isfinite(results[q].snr500)) { shared = results[q].snr500; break; }
-            for (int q = r_first; q < n_results; q++)
-                if (!isfinite(results[q].snr500)) results[q].snr500 = shared;
             int rem = b->env_n - win;
             if (rem < 0) rem = 0;
             memmove(b->env100, b->env100 + win, rem * sizeof(double));
             if (sc->pow) pow_shift(&sc->pow[b - sc->bins], win);
-            memmove(b->env200, b->env200 + win, rem * sizeof(double));
             b->env_n = rem;
         }
     }
@@ -2189,10 +2155,7 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
 
 /* Clean up decoder handles when bins are evicted */
 static void bin_free_decoders(ItilaSc *sc, ScBin *b) {
-    if (sc->dec_free) {
-        if (b->h100) { sc->dec_free(b->h100); b->h100 = NULL; }
-        if (b->h200) { sc->dec_free(b->h200); b->h200 = NULL; }
-    }
+    if (sc->dec_free && b->h100) { sc->dec_free(b->h100); b->h100 = NULL; }
 }
 
 /* Pause (1) or resume (0) new bins; open bins keep decoding. Returns the new state. */
@@ -2227,7 +2190,6 @@ static void monitor_seed(ItilaSc *sc, ScBin *m)
     int n = keep < MON_KEEP ? keep : MON_KEEP;
     if (n <= 0) return;
     memcpy(m->env100, best->env100 + keep - n, (size_t)n * sizeof(double));
-    memcpy(m->env200, best->env200 + keep - n, (size_t)n * sizeof(double));
     m->env_n = n;
     m->env_tot = n;
 }
@@ -2241,9 +2203,9 @@ int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
     if (ok && !sc->mon) sc->mon = calloc(1, sizeof(ScBin));
     if (ok && sc->mon) {
         ScBin *b = sc->mon;
-        float *sv100 = b->tl.sv100, *sv200 = b->tl.sv200;
+        float *sv100 = b->tl.sv100;
         memset(b, 0, sizeof(ScBin));
-        b->tl.sv100 = sv100; b->tl.sv200 = sv200;
+        b->tl.sv100 = sv100;
         b->f_hz = f_hz;
         b->created_sample = sc->total_samples;
         b->active = 1;
@@ -2262,13 +2224,13 @@ void itila_sc_monitor_close(ItilaSc *sc)
 {
     if (!sc) return;
     pthread_mutex_lock(&sc->lock);
-    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon->tl.sv200); free(sc->mon); sc->mon = NULL; }
+    if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon); sc->mon = NULL; }
     pthread_mutex_unlock(&sc->lock);
 }
 
-/* The newest samples (up to max) of both paths; *end_sample = samples ever made, *afc_hz the
- * AFC offset.  -1 when no monitor is open (a scanner made since the open: a band change). */
-int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
+/* The newest envelope samples (up to max); *end_sample = samples ever made, *afc_hz the AFC
+ * offset.  -1 when no monitor is open (a scanner made since the open: a band change). */
+int itila_sc_monitor_read(ItilaSc *sc, double *env100, int max,
                           long long *end_sample, double *afc_hz)
 {
     int n = -1;
@@ -2279,7 +2241,6 @@ int itila_sc_monitor_read(ItilaSc *sc, double *env100, double *env200, int max,
         n = b->env_n < max ? b->env_n : max;
         int at = b->env_n - n;
         if (env100) memcpy(env100, b->env100 + at, n * sizeof(double));
-        if (env200) memcpy(env200, b->env200 + at, n * sizeof(double));
         if (end_sample) *end_sample = b->env_tot;
         if (afc_hz) *afc_hz = b->afc_hz;
     }
