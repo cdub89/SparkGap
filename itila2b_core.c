@@ -49,7 +49,10 @@
 #define MAX_TEXTS    32       /* hypotheses kept */
 #define MAX_WORD_POW 64
 
-#define WPM_MIN      8.0      /* the sender model's speed range (WX7V: real CW never above 35) */
+/* The decoder's speed range, a design limit (WX7V: everyday CW is never above 35 WPM; the decoder's
+ * ceiling is 35).  Letting OVER_MARKS dits carry a model past it was tried 2026-12-11: no scored
+ * character changed and the nets' unmatched text grew 13 to 30% (models fitted to key clicks). */
+#define WPM_MIN      8.0
 #define WPM_MAX      35.0
 #define DTAB         1024     /* samples: the duration tables' length (memory only; idle_len is the timing) */
 #define DMIN         2        /* samples: shortest mark or gap */
@@ -370,8 +373,8 @@ static const double LOG_W[N_CLS] = { -0.5978370008, -0.7985076962, -0.5108256238
 #define N_STARTS 3
 static const double STARTS[N_STARTS][N_CLS] = {
     { 1.0, 3.0, 1.0, 3.0, 7.0 }, { 1.0, 3.3, 2.0, 5.0, 11.0 }, { 1.0, 3.0, 0.6, 2.5, 6.0 } };
-#define N_GRID 8
-static const double GRID_WPM[N_GRID] = { 10, 12, 14, 17, 20, 24, 28, 33 };
+#define N_GRID 9
+static const double GRID_WPM[N_GRID] = { WPM_MIN, 10, 12, 14, 17, 20, 24, 28, 33 };   /* 33: its refit reaches WPM_MAX */
 
 static void model_start(model_t *m, double dit, int start) {
     for (int c = 0; c < N_CLS; c++) { m->mu[c] = log(dit * STARTS[start][c]); m->sd[c] = SD0[c]; }
