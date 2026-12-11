@@ -347,7 +347,13 @@ struct ItilaSc {
     ScBin  bins[SC_MAX_BINS];
     ScBin *mon;            /* itila_sc_monitor_open: one bin outside bins[], never spawned, evicted or decoded here */
 
-    pthread_mutex_t lock;  /* protects bins/envelope during concurrent feed+decode */
+    /* Locks, taken in this order.  feed_lock: one itila_sc_feed_iq at a time, and the calls that touch
+     * its own state (scan and block buffers, the ring of block spectra, the front end, in_fed's meaning
+     * mid-feed): set_fold, monitor_open, free.  lock: state other threads read or write (bins, envelopes,
+     * noise, candidates, exclusions, counters); feed_iq holds it only for the scan's bin stages and
+     * process_bins, not for its FFTs. */
+    pthread_mutex_t feed_lock;
+    pthread_mutex_t lock;
 
     /* itila2_snr_decoder (itila_sc_set_snr_marks): per bin, the linear power of each path at 200 Hz,
      * in step with env100/env200, and the band's noise density per Hz. NULL / 0 while off. */
@@ -614,13 +620,20 @@ static inline __attribute__((always_inline)) void scan_sweep_stale_bins(ItilaSc 
     }
 }
 
-HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *seg_q)
+/* The scan's spectrum (scan_re/im, scan_psd) of the full scan buffer: feed_iq's own state, no lock. */
+HOT_CLONES static void scan_spectrum(ItilaSc *sc)
+{
+    scan_fft(sc, sc->scan_i, sc->scan_q, sc->energy_win);
+    scan_psd_db(sc, sc->energy_win);
+}
+
+/* The scan's bin stages on the spectrum scan_fft and scan_psd_db left: noise, peaks, candidates,
+ * stale bins, spawns. Caller holds sc->lock. */
+HOT_CLONES static void run_scan(ItilaSc *sc)
 {
     int N = sc->energy_win;
     double bin_hz = (double)sc->sample_rate / N;
 
-    scan_fft(sc, seg_i, seg_q, N);
-    scan_psd_db(sc, N);
     if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
     int np = scan_cfar_peaks(sc, N, bin_hz);
     ScPeak *peaks = (ScPeak *)sc->scan_peaks;
@@ -1405,6 +1418,7 @@ void itila_sc_tone_lock_stats(ItilaSc *sc, unsigned long long *words, unsigned l
 int itila_sc_set_fold(ItilaSc *sc, int on)
 {
     if (!sc) return 0;
+    pthread_mutex_lock(&sc->feed_lock);
     pthread_mutex_lock(&sc->lock);
     on = on != 0;
     if (sc->fft_front && sc->in_fed == 0 && sc->n_bins == 0 && on != sc->fold) {
@@ -1416,6 +1430,7 @@ int itila_sc_set_fold(ItilaSc *sc, int on)
     }
     int r = sc->fold;
     pthread_mutex_unlock(&sc->lock);
+    pthread_mutex_unlock(&sc->feed_lock);
     return r;
 }
 
@@ -1655,7 +1670,8 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
 
     ItilaSc *sc = (ItilaSc *)calloc(1, sizeof(ItilaSc));
     if (!sc) return NULL;
-    pthread_mutex_init(&sc->lock, NULL);       /* before anything that can fail into itila_sc_free */
+    pthread_mutex_init(&sc->feed_lock, NULL);  /* before anything that can fail into itila_sc_free */
+    pthread_mutex_init(&sc->lock, NULL);
     pthread_mutex_init(&sc->pool_lock, NULL);
     pthread_cond_init(&sc->pool_go, NULL);
     pthread_cond_init(&sc->pool_done, NULL);
@@ -1722,7 +1738,8 @@ void itila_sc_free(ItilaSc *sc)
     pthread_mutex_lock(&sc->dec_call);         /* wait out an in-flight parallel decode */
     stop_dec_workers(sc);
     pthread_mutex_unlock(&sc->dec_call);
-    pthread_mutex_lock(&sc->lock);             /* wait out an in-flight feed */
+    pthread_mutex_lock(&sc->feed_lock);        /* wait out an in-flight feed */
+    pthread_mutex_lock(&sc->lock);
     stop_workers(sc);
     for (int i = 0; i < SC_MAX_BINS; i++) {
         if (sc->bins[i].active) bin_free_decoders(sc, &sc->bins[i]);
@@ -1730,7 +1747,9 @@ void itila_sc_free(ItilaSc *sc)
     }
     if (sc->mon) { free(sc->mon->tl.sv100); free(sc->mon->tl.sv200); free(sc->mon); sc->mon = NULL; }
     pthread_mutex_unlock(&sc->lock);
+    pthread_mutex_unlock(&sc->feed_lock);
     pthread_mutex_destroy(&sc->lock);
+    pthread_mutex_destroy(&sc->feed_lock);
     pthread_mutex_destroy(&sc->pool_lock);
     pthread_cond_destroy(&sc->pool_go);
     pthread_cond_destroy(&sc->pool_done);
@@ -1820,8 +1839,10 @@ unsigned long long itila_sc_excl_blocked(ItilaSc *sc) { return locked_u64(sc, &s
 void itila_sc_feed_iq(ItilaSc *sc,
                        const double *i_arr, const double *q_arr, int n)
 {
+    pthread_mutex_lock(&sc->feed_lock);
     pthread_mutex_lock(&sc->lock);
     sc->total_samples += n / sc->dec1;  /* count in 12kHz samples */
+    pthread_mutex_unlock(&sc->lock);
     /* --- FFT energy scan: fill rolling scan buffer --- */
     int i_pos = 0;
     while (i_pos < n) {
@@ -1833,13 +1854,16 @@ void itila_sc_feed_iq(ItilaSc *sc,
         sc->scan_n += copy;
         i_pos      += copy;
         if (sc->scan_n >= sc->energy_win) {
-            run_scan(sc, sc->scan_i, sc->scan_q);
+            scan_spectrum(sc);
+            pthread_mutex_lock(&sc->lock);
+            run_scan(sc);
+            pthread_mutex_unlock(&sc->lock);
             sc->scan_n = 0;
         }
     }
 
     if (!sc->fft_front) {                      /* set_fold could not rebuild the front end: no stage 1 */
-        pthread_mutex_unlock(&sc->lock);
+        pthread_mutex_unlock(&sc->feed_lock);
         return;
     }
 
@@ -1861,17 +1885,21 @@ void itila_sc_feed_iq(ItilaSc *sc,
         sc->ring_a[slot] = sc->blk_start;
         sc->ring_w = (slot + 1) % sc->ring_k;
         if (sc->ring_cnt < sc->ring_k) sc->ring_cnt++;
+        pthread_mutex_lock(&sc->lock);
         if (sc->n_bins > 0 || sc->mon) {
             sc->job_slot = slot;
             process_bins(sc);
         }
+        pthread_mutex_unlock(&sc->lock);
         memmove(sc->blk_i, sc->blk_i + sc->fL, sc->fP * sizeof(double));
         memmove(sc->blk_q, sc->blk_q + sc->fL, sc->fP * sizeof(double));
         sc->blk_n = sc->fP;
         sc->blk_start += sc->fL;
     }
+    pthread_mutex_lock(&sc->lock);
     sc->in_fed += n;
     pthread_mutex_unlock(&sc->lock);
+    pthread_mutex_unlock(&sc->feed_lock);
 }
 
 int itila_sc_ready_bins(ItilaSc *sc, double *f_hz_out, int max_out)
@@ -2317,6 +2345,7 @@ static void monitor_seed(ItilaSc *sc, ScBin *m)
 int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
 {
     if (!sc) return 0;
+    pthread_mutex_lock(&sc->feed_lock);        /* opens between feeds: start_in counts from in_fed */
     pthread_mutex_lock(&sc->lock);
     int ok = f_hz >= sc->band_min_hz && f_hz <= sc->band_max_hz;
     if (ok && !sc->mon) sc->mon = calloc(1, sizeof(ScBin));
@@ -2335,6 +2364,7 @@ int itila_sc_monitor_open(ItilaSc *sc, double f_hz)
     }
     ok = ok && sc->mon;
     pthread_mutex_unlock(&sc->lock);
+    pthread_mutex_unlock(&sc->feed_lock);
     return ok;
 }
 
