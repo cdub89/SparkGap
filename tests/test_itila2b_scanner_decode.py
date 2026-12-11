@@ -69,11 +69,11 @@ class Scanner:
     """A folded itila2b scanner at 48 kHz with window win (200 Hz samples)."""
 
     def __init__(self, win: int, snr_marks: bool = False, noise_sd: float = NOISE_SD,
-                 energy_win: int = 4096, fold: int = 1) -> None:
+                 energy_win: int = 4096) -> None:
         self.lib, self.win, self.noise_sd = _lib(), win, noise_sd
         self.h = self.lib.itila_sc_create(FS, CENTER, 50, 12.0, win, energy_win, 50.0, *BAND)
         assert self.h
-        assert self.lib.itila_sc_set_fold(self.h, fold) == fold
+        assert self.lib.itila_sc_set_fold(self.h, 1) == 1
         if snr_marks:
             assert self.lib.itila_sc_set_snr_marks(self.h, 1) == 1
         self.results = (ScDecodeResult * 64)()
@@ -158,13 +158,11 @@ def test_the_result_record_is_304_bytes() -> None:
     assert ct.sizeof(ScDecodeResult) == RESULT_SIZE
 
 
-@pytest.mark.parametrize("fold", [1, 0])
-def test_decode_ready_copies_a_keyed_tone_with_the_itila2b_decoder(fold: int) -> None:
-    """Folded (production) and the 12 kHz fallback copy the same text; the fold holds once IQ is
-    fed."""
+def test_decode_ready_copies_a_keyed_tone_with_the_itila2b_decoder() -> None:
+    """The folded front end copies the text; set_fold refuses off and stays folded."""
     dec = ct.CDLL(str(DEC_LIB))
     win = 2_000                                                 # 10 s windows
-    sc = Scanner(win, fold=fold)
+    sc = Scanner(win)
     hooks = (dec.itila_create, dec.itila_feed, dec.itila_free, dec.itila_get_wpm)
     cast = [ct.cast(f, VP) for f in hooks]
     sc.lib.itila_sc_set_decoder(sc.h, *cast, 1.5)
@@ -175,7 +173,7 @@ def test_decode_ready_copies_a_keyed_tone_with_the_itila2b_decoder(fold: int) ->
         for _ in range(32):
             sc.feed([(TONE, 0.05, key)], 1.0)
             got += [r for r in sc.decode() if abs(r.f_hz - (CENTER + TONE)) < CLUSTER_HZ]
-        assert sc.lib.itila_sc_set_fold(sc.h, 1 - fold) == fold
+        assert sc.lib.itila_sc_set_fold(sc.h, 0) == 1
     finally:
         sc.free()
     assert len(got) >= 2
