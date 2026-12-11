@@ -59,49 +59,60 @@
 #define N_CLS        5
 enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 
-/* Sender model priors (step 1, cdub89/SparkGap#82): standard ratios hold a class until its
- * own durations outweigh PRIOR_N of them. */
-#define PRIOR_N      3.0
-#define SD_LO        0.10     /* log-normal spread limits */
-#define SD_HI        0.45
-#define WORD_IDLE_X  6.0      /* a gap over this many of the sender's letter gaps is idle time, not a word gap:
-                               * 2.6 standard word gaps.  Nothing longer is timed, and idle ends a gated stretch,
-                               * so both follow the sender's speed (2 s and 1.5 s fixed before) */
-#define FIT_ITERS    5        /* refits per start */
-#define GE_MIN       (-0.92)  /* log 0.4: no element gap centre under 0.4 dit (the heaviest fist measured,
-                               * WX7V's sideswiper, sends 0.6 to 0.8) */
-#define CLS_STEP     0.47     /* log 1.6: a dah over a dit, a letter gap over an element gap, a word gap over
-                               * a letter gap, at least; the classes stay in order */
-#define N_BANK       2        /* models carried per handle (both sides of a QSO) */
-#define OVER_MARKS   25       /* an over with fewer marks does not replace a carried model */
+/* Where each constant below comes from: [def] Morse's definition, [derived] from another constant
+ * or the model, [measured] on recordings (which ones), [itila2] carried over, [guess] a round figure
+ * never fitted.  A [measured] or [guess] value has been tested only on the itila2b-baseline set. */
 
-/* Overs */
-#define BLK          100      /* 0.5 s level blocks */
-#define BLK_PCT      90.0     /* a block's key-down level */
-#define ACT_X        6.0      /* a block this many times the noise (20th percentile) holds a signal */
-#define OVER_GAP_BLK 3        /* 1.5 s of quiet blocks ends an over */
-#define LEVEL_JUMP   4.0      /* 12 dB level step, two blocks running: another sender */
-#define REST_MIN_BLK 4        /* a quiet stretch of 2 s or more is fitted on its own */
-#define SIG_MIN_BLK  4        /* a signal over has 2 s of signal blocks; a shorter burst is fitted with the quiet around it */
-#define ELEM_FLOOR   0.25     /* an element down to a quarter of its block's level (12 dB) is scaled by its own height */
-#define ELEM_MIN     4        /* samples: shorter than this is a spike, not an element */
-#define ELEM_PCT     80.0     /* an element's height: this percentile of its samples, not one spike */
-#define EM_ITERS     12
+/* Sender model priors: standard ratios hold a class until its own durations outweigh PRIOR_N. */
+#define PRIOR_N      3.0      /* [guess] pseudo-counts behind a class's prior centre and spread */
+#define SD_LO        0.10     /* [guess] log-normal spread limits: 10% (a keyer) to 45% */
+#define SD_HI        0.45
+#define WORD_IDLE_X  6.0      /* [guess] a gap over this many of the sender's letter gaps is idle time, not a word
+                               * gap: 2.6 standard word gaps.  Nothing longer is timed, and idle ends a gated
+                               * stretch, so both follow the sender's speed (2 s and 1.5 s fixed before) */
+#define FIT_ITERS    5        /* [guess] refits per start; a fit stops sooner when its score stops rising */
+#define GE_MIN       (-0.92)  /* [measured] log 0.4: no element gap centre under 0.4 dit; the heaviest fist
+                               * measured, WX7V's sideswiper (selftx2), sends 0.6 to 0.8 */
+#define CLS_STEP     0.47     /* [guess] log 1.6, about two prior spreads: a dah over a dit, a letter gap over an
+                               * element gap, a word gap over a letter gap, at least; the classes stay in order */
+#define N_BANK       2        /* [def] models carried per handle: the two sides of a QSO */
+#define OVER_MARKS   25       /* [derived] marks before an over is read with, and carries, a model of its own: about
+                               * 24 gaps, 7 of them letter gaps (0.30), twice PRIOR_N for the scarcest class fitted */
+
+/* Overs.  These times and ratios are about the level (fading, who is sending), not the keying, so
+ * they do not follow the sender's speed. */
+#define BLK          100      /* [guess] 0.5 s level blocks: several elements at any speed in range */
+#define BLK_PCT      90.0     /* [guess] a block's key-down level: CW is key-down for over a tenth of a block */
+#define ACT_X        6.0      /* [guess] a block whose level is this many times the noise (the window's 20th
+                               * percentile) holds a signal; noise alone gives 3.2 (Rayleigh, 90th over 20th) */
+#define OVER_GAP_BLK 3        /* [guess] 1.5 s of quiet blocks ends an over */
+#define LEVEL_JUMP   4.0      /* [guess] a 12 dB level step, two blocks running, is another sender */
+#define REST_MIN_BLK 4        /* [guess] a quiet stretch of 2 s or more is fitted on its own */
+#define SIG_MIN_BLK  4        /* [guess] a signal over has 2 s of signal blocks; a shorter burst is fitted with
+                               * the quiet around it */
+#define ELEM_FLOOR   (1.0 / LEVEL_JUMP)   /* [derived] an element within LEVEL_JUMP of its block's level is this
+                               * sender's, and is scaled by its own height */
+#define ELEM_MIN     ((int)(0.6 * BAYES_RATE / WPM_MAX) + 1)   /* [derived] samples: over half the shortest dit
+                               * (4); anything shorter is a spike, not an element */
+#define ELEM_PCT     80.0     /* [itila2] an element's height: this percentile of its samples (HALF_EDGE_PCT) */
+#define EM_ITERS     12       /* [guess] two-level fit iterations */
 
 /* Gates */
-#define SEP_MIN       2.3     /* key-down this many sigmas over key-up, or no CW: the two-level fit of noise
-                               * alone gives 1.5 to 2.2, weak ARRL copy 3.3 and up (stage dumps, 2026-12-10) */
-#define GATE_RATE_MIN 300.0   /* nats per second a stretch must earn (gate_stretches): noise beside a strong
-                               * signal earns 80 to 260, weak ARRL copy 480 and up (stage dumps, 2026-12-10) */
-
-#define ONE_CLASS_MARKS 20    /* a stretch of this many marks ... */
-#define ONE_CLASS_FRAC  0.05  /* ... with under this share of dits, or of dahs, is not text: only E I S H 5
-                               * or T M O 0 would read so (key clicks beside a strong signal, pulse trains) */
+#define SEP_MIN       2.3     /* [measured] key-down this many sigmas over key-up, or no CW: the two-level fit
+                               * of noise alone gives 1.5 to 2.2, weak ARRL copy 3.3 and up (stage dumps of
+                               * selftx2, qso1210, two SSN nets and the synthetic ARRL IQ files, 2026-12-10) */
+#define GATE_RATE_MIN 300.0   /* [measured] nats per second a stretch must earn (gate_stretches): noise beside a
+                               * strong signal earns 80 to 260, weak ARRL copy 480 and up (the same dumps);
+                               * itila2's SEG_RATE_MIN is 300 too, on its own evidence scale, by coincidence */
+#define ONE_CLASS_MARKS 20    /* [derived] a stretch of this many marks ... */
+#define ONE_CLASS_FRAC  0.05  /* ... with under this share of dits, or of dahs, is not text: only E I S H 5 or
+                               * T M O 0 would read so, and 20 marks of text are all dits 6 times in a million
+                               * (0.55 to the 20th); key clicks beside a strong signal and pulse trains are */
 
 /* Text */
-#define BRANCH       3.0      /* keep a class within this many nats of the best */
-#define TOKEN_PRIOR  2.0      /* log bonus for a callsign-shaped token or a common word */
-#define SYM_BAD      2.0      /* log penalty for a symbol that is no character */
+#define BRANCH       3.0      /* [itila2] keep a class within this many nats of the best (GAP_BRANCH) */
+#define TOKEN_PRIOR  2.0      /* [itila2] log bonus for a callsign-shaped token or a common word */
+#define SYM_BAD      2.0      /* [itila2] log penalty for a symbol that is no character */
 #define KNOWN_LEN    12
 #define KNOWN_MIN_LEN 4
 
@@ -109,8 +120,8 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
  * element and letter gaps from the sender's centres, in COST_SD log units.  Clean keying is under 10,
  * noise over 30 (the Python gate's default limit); 999 when too little was timed or the marks are
  * all dits or all dahs. */
-#define COST_SCALE   10.0
-#define COST_SD      0.22
+#define COST_SCALE   10.0     /* [guess] puts clean keying under 10 */
+#define COST_SD      0.22     /* [derived] the prior spread of a mark (SD0) */
 #define COST_MIN_N   5
 #define NO_COST      999.0
 
@@ -366,10 +377,13 @@ static void scratch_put(scratch_t *sc, int owned) { if (owned) free(sc); }
 
 /* ------------------------------------------------------------------ sender model */
 
+/* [guess] Prior spreads (log): dit, dah, element, letter, word gap; set for the step 1 prototype. */
 static const double SD0[N_CLS] = { 0.22, 0.22, 0.30, 0.25, 0.35 };
-/* Log class weights: of marks 0.55 dits, 0.45 dahs; of gaps 0.60 element, 0.30 letter, 0.10 word. */
+/* [guess] Log class weights, round figures near English text in Morse (about 3 elements a character,
+ * 5 characters a word): of marks 0.55 dits, 0.45 dahs; of gaps 0.60 element, 0.30 letter, 0.10 word. */
 static const double LOG_W[N_CLS] = { -0.5978370008, -0.7985076962, -0.5108256238, -1.2039728043, -2.3025850930 };
-/* Cold starts, in dits: standard, wide (light fist: long element gaps), tight (heavy fist). */
+/* Cold starts, in dits: [def] standard; [measured] wide, a light fist (K3ECT's straight key, qso1210:
+ * element gaps 2 to 2.5 dits); [measured] tight, a heavy fist (WX7V's sideswiper, selftx2: 0.6 to 0.8). */
 #define N_STARTS 3
 static const double STARTS[N_STARTS][N_CLS] = {
     { 1.0, 3.0, 1.0, 3.0, 7.0 }, { 1.0, 3.3, 2.0, 5.0, 11.0 }, { 1.0, 3.0, 0.6, 2.5, 6.0 } };
