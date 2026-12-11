@@ -505,11 +505,11 @@ def test_add_writes_its_settings_and_a_refused_one_adds_nothing(
     with_radio(seat, monkeypatch)
     ws = _ws(server)
     msg = {"type": "server", "id": 9, "cmd": "add", "name": "Dallas-2",
-           "settings": {"band": "20m", "validation": "off", "afc": True}}
+           "settings": {"band": "20m", "spot_rule_bad_calls": True}}
     ws.send(OP_TEXT, json.dumps(msg).encode())
     assert _result(ws, 9)["ok"]
     cfg = json.loads((seat.root / "config" / "Dallas-2.local.json").read_text())
-    assert cfg["spot_validation"] == "off" and cfg["itila2_afc"] is True
+    assert cfg["spot_rule_bad_calls"] is True
     msg = {"type": "server", "id": 10, "cmd": "add", "name": "Dallas-1",
            "settings": {"band": "40m", "validation": "loose"}}
     ws.send(OP_TEXT, json.dumps(msg).encode())

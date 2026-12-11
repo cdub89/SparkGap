@@ -32,9 +32,8 @@ def test_without_a_seat_list_only_scp_counts() -> None:
     assert not sparkgap._copies_known_runner("CQ CQ DE N0RBN N0RBN K", SCP)
 
 
-def test_the_list_is_read_only_with_liveness_and_a_list_set() -> None:
-    assert sparkgap._liveness_list({"spot_validation_calls": "rbn"}, object()) is None
-    assert sparkgap._liveness_list({"itila2_bin_liveness": True}, object()) is None
+def test_the_list_is_read_only_with_a_list_set() -> None:
+    assert sparkgap._liveness_list({}, object()) is None
 
 
 def test_a_split_runners_sign_keeps_its_bin_only_with_runner_signs(monkeypatch: pytest.MonkeyPatch) -> None:

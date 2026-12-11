@@ -134,13 +134,6 @@ def test_a_multi_band_copy_keeps_its_bands(seat: Seat) -> None:
     assert seat.settings(seat.instance("dallas2"))["multi_band"] is False
 
 
-def test_afc_is_written_to_the_config(seat: Seat) -> None:
-    i = seat.instance("dallas1")
-    assert seat.change("dallas1", {"afc": True}) == "dallas1: afc True"
-    assert seat.config(i)["itila2_afc"] is True and seat.settings(i)["afc"] is True
-    assert seat.settings(i)["decoder"] == "itila2"
-
-
 def test_telnet_port_is_written_when_free_and_no_other_receivers(seat: Seat) -> None:
     write_config(seat.instance("dallas2").config, {"telnet_port": 7331})
     with socket.socket() as s:
@@ -173,17 +166,6 @@ def test_decoder_options_are_written_and_off_removes_the_key(seat: Seat) -> None
     assert seat.settings(i)["spot_rule"] == "repeat" and seat.settings(i)["call_source"] is None
 
 
-def test_the_decode_window_reads_its_default_and_takes_listed_lengths(seat: Seat) -> None:
-    i = seat.instance("dallas1")
-    assert seat.settings(i)["itila_window_sec"] == seat.config(i).get("itila_window_sec", 60)
-    seat.change("dallas1", {"itila_window_sec": 20})
-    assert seat.config(i)["itila_window_sec"] == 20
-    with pytest.raises(SeatError, match="itila_window_sec must be one of: 60, 30, 20, 10"):
-        seat.change("dallas1", {"itila_window_sec": 45})
-    seat.change("dallas1", {"itila_window_sec": 7.5})          # an earlier choice a config may hold
-    assert seat.config(i)["itila_window_sec"] == 7.5
-
-
 def test_choosing_a_rule_runs_it_over_spot_rule_off(seat: Seat) -> None:
     i = seat.instance("dallas1")
     write_config(i.config, {"spot_rule": "off", "spot_rule_gates": True})
@@ -211,7 +193,7 @@ def test_a_stopped_copy_is_only_written(seat: Seat) -> None:
         ({"spot_rule": "gated"}, "spot rule must be one of: repeat, gates"),
         ({"call_source": "skcc"}, "call source must be one of: none, scp"),
         ({"spot_rule_split_runs": True}, "cannot be changed"),          # built in (cdub89/SparkGap#46)
-        ({"afc": "on"}, "afc must be true or false"),
+        ({"afc": True}, "cannot be changed"),             # built in
         ({"spot_rule_strongest_db": 6}, "cannot be changed"),
         ({"spot_rule_takeover_idle_s": 180}, "cannot be changed"),      # built in
         ({}, "nothing to change"),
@@ -765,11 +747,11 @@ def test_add_ignores_a_machines_template_for_the_shipped_defaults(radio_seat: Se
 
 def test_a_removed_receivers_settings_are_offered_back(radio_seat: Seat) -> None:
     radio_seat.add("Dallas-1", "40m")
-    write_config(radio_seat.instance("Dallas-1").config, {"itila2_afc": True})
+    write_config(radio_seat.instance("Dallas-1").config, {"spot_rule_bad_calls": True})
     assert radio_seat.removed_settings({"Dallas-1"}) == {}
     radio_seat.remove("Dallas-1")
     back = radio_seat.snapshot()["removed"]
-    assert list(back) == ["Dallas-1"] and back["Dallas-1"]["afc"] is True
+    assert list(back) == ["Dallas-1"] and back["Dallas-1"]["spot_rule_bad_calls"] is True
 
 
 def test_radio_log_flex_station_and_hpsdr_link_lines(seat: Seat) -> None:
