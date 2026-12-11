@@ -71,6 +71,21 @@
 #define SC_CAND_EXPIRY_SCANS   10
 #define SC_CAND_CLUSTER_HZ     150.0
 #define SC_CAND_AVG_HZ         25.0    /* hits averaged into the new bin's frequency */
+#define SC_EVICT_S             300     /* a bin with no evidence (or none for this long) is evicted */
+#define SC_PEAK_CLUSTER_HZ     75.0    /* one signal one bin; co-channel stations 100 Hz apart stay separate */
+#define SC_CFAR_GUARD          3       /* bins to exclude around candidate */
+#define SC_CFAR_WINDOW         20      /* bins each side for local noise estimate */
+#define SC_CFAR_NLOCAL         (2 * (SC_CFAR_WINDOW - SC_CFAR_GUARD))   /* neighbours in the local noise estimate */
+#define SC_ENV_HZ              200.0   /* the envelope rate (2 kHz / SC_DEC3) */
+#define SC_BIN_MATCH_HZ        1.0     /* a bin counts as at f_hz within this */
+#define SC_EXCL_MATCH_HZ       10.0    /* an exclusion zone is the same within this at each edge */
+#define SC_MON_TRIM            2000    /* the monitor trims its envelope when within this of SC_ENV_CAP */
+#define SC_FOLD_M2             512     /* folded: 2 kHz outputs per block */
+#define SC_FOLD_P2             128     /* folded: outputs per block that are the filters' start-up */
+#define SC_FFT_ND              1024    /* unfolded: FFT bins, 12 kHz per bin */
+#define SC_FFT_OVERLAP         64      /* unfolded: output samples of overlap, times dec1 */
+#define SC_MASK_PASS_HZ        4800.0  /* mask is 1 up to this */
+#define SC_MASK_STOP_HZ        6000.0  /* mask is 0 from this, a cosine taper between */
 
 #include "itila_fir_coeffs.h"
 /* Hot loops built twice, AVX2/FMA and baseline, chosen at load time: portable builds keep
@@ -285,6 +300,8 @@ typedef struct {
 } ScBin;
 #define TL_OVER_WORDS 24
 
+typedef struct { double power; double f_hz; double snr; double f_exact; } ScPeak;
+
 /* ---- scanner ---- */
 struct ItilaSc {
     int    sample_rate;
@@ -338,7 +355,7 @@ struct ItilaSc {
     /* run_scan work buffers and Blackman window, made once instead of per scan */
     FftPlan plan_scan;
     double *scan_win, *scan_re, *scan_im, *scan_psd;
-    void   *scan_peaks;
+    ScPeak *scan_peaks;
 
     int    n_bins;
     ScBin  bins[SC_MAX_BINS];
@@ -400,8 +417,6 @@ struct ItilaSc {
     /* Diagnostic counters */
     uint64_t env_drops;          /* per-bin envelope cap hits */
     uint64_t bins_at_max;        /* peak active bin count */
-    uint64_t spawn_gated;        /* candidates rejected (insufficient hits) */
-    uint64_t spawn_promoted;     /* candidates that became bins */
 
     /* Exclusion zones (itila_sc_exclude): frequencies where no bin may run, e.g. the mark and
      * space tones of an RTTY signal. A zone lapses at `until` (total_samples units). */
@@ -440,7 +455,6 @@ struct ItilaSc {
 static void bin_free_decoders(ItilaSc *sc, ScBin *b);
 
 /* ---- qsort comparator (file scope, not nested) ---- */
-typedef struct { double power; double f_hz; double snr; double f_exact; } ScPeak;
 static int cmp_peak_desc(const void *a, const void *b)
 {
     double da = ((const ScPeak*)a)->power, db = ((const ScPeak*)b)->power;
@@ -531,11 +545,11 @@ static inline __attribute__((always_inline)) int scan_cfar_peaks(ItilaSc *sc, in
     /* Collect LOCAL MAXIMA using CFAR detection - local noise estimate per bin.
      * For each candidate peak, compute median of nearby bins (excluding the peak
      * and its immediate neighbors). Self-calibrates to local QRM conditions. */
-    ScPeak *peaks = (ScPeak *)sc->scan_peaks;
+    ScPeak *peaks = sc->scan_peaks;
     int np = 0;
-    const int guard = 3;   /* bins to exclude around candidate */
-    const int window = 20; /* bins each side for local noise estimate */
-    const int n_near = 2 * (window - guard);   /* neighbours in the local noise estimate */
+    const int guard = SC_CFAR_GUARD;   /* bins to exclude around candidate */
+    const int window = SC_CFAR_WINDOW; /* bins each side for local noise estimate */
+    const int n_near = SC_CFAR_NLOCAL;   /* neighbours in the local noise estimate */
     for (int k = 1; k < N - 1; k++) {
         if (psd[k] <= psd[k-1] || psd[k] <= psd[k+1]) continue;  /* not a peak */
         /* Exact early out before the median: the peak needs psd[k] > median + min_snr, and the
@@ -554,8 +568,8 @@ static inline __attribute__((always_inline)) int scan_cfar_peaks(ItilaSc *sc, in
             if (fail >= n_near - n_near / 2) continue;
         }
         /* Local noise: median of bins within ±window, excluding ±guard */
-        double local[64]; int nl = 0;
-        for (int j = k - window; j <= k + window && nl < 64; j++) {
+        double local[SC_CFAR_NLOCAL]; int nl = 0;
+        for (int j = k - window; j <= k + window && nl < SC_CFAR_NLOCAL; j++) {
             int jj = j < 0 ? j + N : j >= N ? j - N : j;  /* wrap around */
             if (abs(j - k) <= guard) continue;
             local[nl++] = psd[jj];
@@ -614,8 +628,8 @@ static inline __attribute__((always_inline)) void scan_sweep_stale_bins(ItilaSc 
             int64_t age      = sc->total_samples - sc->bins[b].created_sample;
             int64_t since_ev = sc->total_samples - sc->bins[b].last_evidence;
             int stale    = 0;
-            if (sc->bins[b].last_evidence == 0 && age > 300 * rate_12k) stale = 1;
-            else if (sc->bins[b].last_evidence > 0 && since_ev > 300 * rate_12k) stale = 1;
+            if (sc->bins[b].last_evidence == 0 && age > SC_EVICT_S * rate_12k) stale = 1;
+            else if (sc->bins[b].last_evidence > 0 && since_ev > SC_EVICT_S * rate_12k) stale = 1;
             if (!stale && sc_excluded(sc, sc->bins[b].f_hz)) { stale = 1; sc->excl_released++; }
             if (stale) {
                 bin_free_decoders(sc, &sc->bins[b]);
@@ -642,7 +656,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
 
     if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
     int np = scan_cfar_peaks(sc, N, bin_hz);
-    ScPeak *peaks = (ScPeak *)sc->scan_peaks;
+    ScPeak *peaks = sc->scan_peaks;
     qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
     scan_expire_candidates(sc);
     scan_sweep_stale_bins(sc);
@@ -656,7 +670,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
      * File-mode A/B recovered HA9RE the same way.  Held until decode-
      * thread split (1cb74fc) addressed the bin-pressure ceiling that
      * tighter clustering would otherwise hit. */
-    double cluster_hz = 75.0;  /* one signal one bin; co-channel stations 100 Hz apart stay separate */
+    double cluster_hz = SC_PEAK_CLUSTER_HZ;
     for (int i = 0; i < np; i++) {
         double f_hz = peaks[i].f_hz;
 
@@ -713,12 +727,10 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
         }
         sc->cand[cand_idx].last_seen_scan = sc->scan_counter;
         if (sc->cand[cand_idx].hits < SC_CAND_HITS_REQUIRED) {
-            sc->spawn_gated++;
             continue;  /* not enough hits yet - defer spawn */
         }
         /* Threshold met: spawn the bin and recycle the candidate slot */
         sc->cand[cand_idx].in_use = 0;
-        sc->spawn_promoted++;
 
         /* Evict stale bins if at capacity: bins that never produced evidence
          * after 300s, or produced evidence but went silent for 300s */
@@ -736,12 +748,12 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
                  * total_samples counts in 12kHz units (n/SC_DEC1) */
                 int rate_12k = sc->sample_rate / sc->dec1;
                 if (sc->bins[b].last_evidence == 0 &&
-                    age > 300 * rate_12k) {
+                    age > SC_EVICT_S * rate_12k) {
                     if (age > oldest_age) { oldest_age = age; evicted = b; }
                 }
                 /* Had evidence but silent for >300s */
                 else if (sc->bins[b].last_evidence > 0 &&
-                         since_ev > 300 * rate_12k) {
+                         since_ev > SC_EVICT_S * rate_12k) {
                     if (age > oldest_age) { oldest_age = age; evicted = b; }
                 }
             }
@@ -810,6 +822,8 @@ static float fir_dotf(const float *dl, int pos, const float *h, int len)
  * than TL_OVER_MAX is the other side of a conversation: put back as it was.  A caller within the gate (zero beat)
  * is not separated.  All counts are 2 kHz samples. */
 #define TL_FS          2000.0  /* the wide path's rate */
+#define TL_PS_ALPHA    0.1     /* tone power smoothing: about 5 ms */
+#define TL_WARMUP      1000    /* wide steps before the lock trusts the power (filters' start-up) */
 #define TL_ON_X        16.0    /* key-down: power 12 dB over the floor */
 #define TL_FLOOR_RISE  1.0001  /* the floor doubles in about 3.5 s without a lower sample */
 #define TL_ELEM_MIN    60      /* 30 ms: a shorter key-down is a noise blip, ignored */
@@ -944,8 +958,8 @@ static void tone_lock_step(ItilaSc *sc, ScBin *b, double zi, double zq)
 {
     struct ScToneLock *t = &b->tl;
     double p0 = zi * zi + zq * zq;
-    t->ps = t->ps > 0.0 ? t->ps + (p0 - t->ps) * 0.1 : p0;      /* smoothed over about 5 ms */
-    if (t->n >= 1000)                                             /* past the filters' start-up */
+    t->ps = t->ps > 0.0 ? t->ps + (p0 - t->ps) * TL_PS_ALPHA : p0;      /* smoothed over about 5 ms */
+    if (t->n >= TL_WARMUP)                                             /* past the filters' start-up */
         t->floor = t->floor > 0.0 ? fmin(t->ps, t->floor * TL_FLOOR_RISE) : t->ps;
     if (t->floor > 0.0 && t->ps > TL_ON_X * t->floor) {
         if (!t->on) { t->on = 1; t->len = 0; t->er = t->ei = 0.0; t->e0 = b->env_tot; }
@@ -973,10 +987,10 @@ static void tone_lock_step(ItilaSc *sc, ScBin *b, double zi, double zq)
 
 /* After the channel filters, one 2 kHz sample of each path: AFC phase step, envelope, FIR3 to
  * 200 Hz.  Returns 1 when the envelope buffer was full. */
-static inline __attribute__((always_inline)) int bin_push_2k(const ItilaSc *sc, ScBin *b,
+static inline __attribute__((always_inline)) int bin_push_2k(ItilaSc *sc, ScBin *b,
         double s2_100i, double s2_100q, double s2_200i, double s2_200q)
 {
-    if (sc->tl_gate_hz > 0.0) tone_lock_step((ItilaSc *)sc, b, s2_200i, s2_200q);
+    if (sc->tl_gate_hz > 0.0) tone_lock_step(sc, b, s2_200i, s2_200q);
     if (sc->afc) {      /* phase step and power of the wide path over this 200 Hz step */
         b->afc_re += s2_200i * b->afc_pi + s2_200q * b->afc_pq;
         b->afc_im += s2_200q * b->afc_pi - s2_200i * b->afc_pq;
@@ -1001,9 +1015,9 @@ static inline __attribute__((always_inline)) int bin_push_2k(const ItilaSc *sc, 
         b->afc_floor = b->afc_floor > 0.0 ? fmin(b->afc_pw, b->afc_floor * sc->afc_rise) : b->afc_pw;
         double w = b->afc_pw - SC_AFC_FLOOR_X * b->afc_floor;
         if (w > 0.0 && b->afc_peak > 0.0) {
-            double resid = atan2(b->afc_im, b->afc_re) * 2000.0 / (2.0 * M_PI);
+            double resid = atan2(b->afc_im, b->afc_re) * TL_FS / (2.0 * M_PI);
             if (fabs(b->afc_hz + resid) <= SC_AFC_CAPTURE_HZ) {
-                b->afc_hz += resid * (w / b->afc_peak) / (SC_AFC_LOOP_S * 200.0);
+                b->afc_hz += resid * (w / b->afc_peak) / (SC_AFC_LOOP_S * SC_ENV_HZ);
                 if (b->afc_hz >  SC_AFC_MAX_HZ) b->afc_hz =  SC_AFC_MAX_HZ;
                 if (b->afc_hz < -SC_AFC_MAX_HZ) b->afc_hz = -SC_AFC_MAX_HZ;
             }
@@ -1030,7 +1044,7 @@ static inline __attribute__((always_inline)) int bin_push_2k(const ItilaSc *sc, 
 
 /* Stages 2 and 3 for one 12 kHz sample of a bin: FIR2 (100/200 Hz paths) to 2 kHz, Hann and
  * channel filter, envelope, FIR3 to 200 Hz.  Returns 1 when the envelope buffer was full. */
-HOT_CLONES static int bin_push_12k(const ItilaSc *sc, ScBin *b, double s1_i, double s1_q)
+HOT_CLONES static int bin_push_12k(ItilaSc *sc, ScBin *b, double s1_i, double s1_q)
 {
     /* Stage 2: push into FIR2 delay lines (100 Hz + 200 Hz paths), decimate 6:1 */
     int pos2_100 = b->dl2_count % FIR_S2_100_LEN;
@@ -1072,7 +1086,7 @@ HOT_CLONES static int bin_push_12k(const ItilaSc *sc, ScBin *b, double s1_i, dou
  * mixes by k0 FFT bins relative to blk_start, so a phase term makes the mix continuous from
  * block to block; the residual (under half an FFT bin) is mixed out at 12 kHz by the bin's
  * oscillator, after the mask, which is flat far beyond it. */
-HOT_CLONES static int process_bin_fft(const ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
+HOT_CLONES static int process_bin_fft(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
 {
     const double *xr = sc->ring_re[slot], *xi = sc->ring_im[slot];
     int N = sc->fN, Nd = sc->fNd;
@@ -1120,7 +1134,7 @@ HOT_CLONES static int process_bin_fft(const ItilaSc *sc, ScBin *b, int slot, dou
  * itila2_afc) so the filter sits on the tone, then one inverse FFT of fM2 points straight to 2 kHz.
  * The response is causal, so the first fP2 outputs (its start-up, which wraps round) are dropped;
  * the oscillator then mixes the residual out at 2 kHz, as the 12 kHz chain does before stage 2. */
-HOT_CLONES static int process_bin_fold(const ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
+HOT_CLONES static int process_bin_fold(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
 {
     const double *xr = sc->ring_re[slot], *xi = sc->ring_im[slot];
     int N = sc->fN, M = sc->fM2;
@@ -1266,7 +1280,7 @@ static void monitor_feed(ItilaSc *sc)
     ScBin *b = sc->mon;
     if (!b) return;
     process_one(sc, b, 0);
-    if (b->env_n > SC_ENV_CAP - 2000) {
+    if (b->env_n > SC_ENV_CAP - SC_MON_TRIM) {
         int drop = b->env_n - MON_KEEP;
         memmove(b->env100, b->env100 + drop, MON_KEEP * sizeof(double));
         b->env_n = MON_KEEP;
@@ -1381,8 +1395,8 @@ int itila_sc_set_afc(ItilaSc *sc, int on)
 {
     if (!sc) return 0;
     pthread_mutex_lock(&sc->lock);
-    sc->afc_decay = exp(-1.0 / (SC_AFC_PEAK_S * 200.0));
-    sc->afc_rise = exp(1.0 / (SC_AFC_FLOOR_S * 200.0));
+    sc->afc_decay = exp(-1.0 / (SC_AFC_PEAK_S * SC_ENV_HZ));
+    sc->afc_rise = exp(1.0 / (SC_AFC_FLOOR_S * SC_ENV_HZ));
     sc->afc = on != 0;
     int r = sc->afc;
     pthread_mutex_unlock(&sc->lock);
@@ -1434,10 +1448,11 @@ int itila_sc_set_fold(ItilaSc *sc, int on)
 double itila_sc_get_afc_hz(ItilaSc *sc, double f_hz)
 {
     double hz = 0.0;
+    if (!sc) return 0.0;
     pthread_mutex_lock(&sc->lock);
     for (int i = 0; i < SC_MAX_BINS; i++) {
         ScBin *b = &sc->bins[i];
-        if (b->active && fabs(b->f_hz - f_hz) < 1.0) { hz = b->afc_hz; break; }
+        if (b->active && fabs(b->f_hz - f_hz) < SC_BIN_MATCH_HZ) { hz = b->afc_hz; break; }
     }
     pthread_mutex_unlock(&sc->lock);
     return hz;
@@ -1503,7 +1518,7 @@ static int fold_init(ItilaSc *sc)
     for (int p = 0; p < 2; p++) {
         const double *h2 = p ? FIR_S2_200 : FIR_S2_100, *hw = p ? WIDE_TAPS : sc->hann;
         int l2 = p ? FIR_S2_200_LEN : FIR_S2_100_LEN, lw = p ? SC_WIDE_LEN : SC_HANN_LEN;
-        sc->fD[p] = 0.5 * (l2 - 1) / 12000.0 + 0.5 * (lw - 1) / 2000.0;
+        sc->fD[p] = 0.5 * (l2 - 1) / 12000.0 + 0.5 * (lw - 1) / TL_FS;
         if ((l2 - 1) / (double)SC_DEC2 + lw > sc->fP2) return 0;   /* the response must fit the dropped
                                                                      * outputs, else the 12 kHz mask */
         sc->fG_re[p] = (double *)malloc((size_t)sc->fG_n * sizeof(double));
@@ -1514,7 +1529,7 @@ static int fold_init(ItilaSc *sc)
             double f = -SC_FOLD_FG + i * sc->fG_step;
             double ar = 0.0, ai = 0.0, br = 0.0, bi = 0.0;
             for (int k = 0; k < l2; k++) { ar += h2[k] * cos(2.0*M_PI*f*k/12000.0); ai -= h2[k] * sin(2.0*M_PI*f*k/12000.0); }
-            for (int k = 0; k < lw; k++) { br += hw[k] * cos(2.0*M_PI*f*k/2000.0);  bi -= hw[k] * sin(2.0*M_PI*f*k/2000.0); }
+            for (int k = 0; k < lw; k++) { br += hw[k] * cos(2.0*M_PI*f*k/TL_FS);  bi -= hw[k] * sin(2.0*M_PI*f*k/TL_FS); }
             double hr = ar*br - ai*bi, hi = ar*bi + ai*br;
             double er = cos(2.0*M_PI*f*sc->fD[p]), ei = sin(2.0*M_PI*f*sc->fD[p]);     /* delay out */
             sc->fG_re[p][i] = hr*er - hi*ei;
@@ -1552,15 +1567,15 @@ static int front_init(ItilaSc *sc, int fold)
     if (sc->fold) {
         /* 2 kHz per path: 512 outputs per block, 128 (64 ms) of them the filters' start-up */
         sc->fR  = SC_DEC2 * sc->dec1;
-        sc->fM2 = 512;
-        sc->fP2 = 128;
+        sc->fM2 = SC_FOLD_M2;
+        sc->fP2 = SC_FOLD_P2;
         sc->fNd = sc->fM2;
         sc->fN  = sc->fM2 * sc->fR;
         sc->fP  = sc->fP2 * sc->fR;
     } else {
-        sc->fNd = 1024;
+        sc->fNd = SC_FFT_ND;
         sc->fN  = sc->fNd * sc->dec1;
-        sc->fP  = 64 * sc->dec1;
+        sc->fP  = SC_FFT_OVERLAP * sc->dec1;
     }
     sc->fL  = sc->fN - sc->fP;
     sc->ring_k = (sc->pre_len + sc->fL - 1) / sc->fL + 1;
@@ -1590,7 +1605,7 @@ static int front_init(ItilaSc *sc, int fold)
     double df = (double)sc->sample_rate / sc->fN;
     for (int m = 0; m < sc->fNd; m++) {
         double f = fabs((m < sc->fNd / 2 ? m : m - sc->fNd) * df);
-        sc->fH[m] = f <= 4800.0 ? 1.0 : f >= 6000.0 ? 0.0 : 0.5 * (1.0 + cos(M_PI * (f - 4800.0) / 1200.0));
+        sc->fH[m] = f <= SC_MASK_PASS_HZ ? 1.0 : f >= SC_MASK_STOP_HZ ? 0.0 : 0.5 * (1.0 + cos(M_PI * (f - SC_MASK_PASS_HZ) / (SC_MASK_STOP_HZ - SC_MASK_PASS_HZ)));
     }
     sc->blk_n = sc->fold ? sc->fP : sc->fP / 2;     /* silence before input sample 0: the first output is sample 0 */
     sc->blk_start = -sc->blk_n;
@@ -1734,9 +1749,10 @@ void itila_sc_free(ItilaSc *sc)
 
 void itila_sc_mark_evidence(ItilaSc *sc, double f_hz)
 {
+    if (!sc) return;
     pthread_mutex_lock(&sc->lock);
     for (int i = 0; i < SC_MAX_BINS; i++) {
-        if (sc->bins[i].active && fabs(sc->bins[i].f_hz - f_hz) < 1.0) {
+        if (sc->bins[i].active && fabs(sc->bins[i].f_hz - f_hz) < SC_BIN_MATCH_HZ) {
             sc->bins[i].last_evidence = sc->total_samples;
             break;
         }
@@ -1756,7 +1772,7 @@ void itila_sc_exclude(ItilaSc *sc, double lo_hz, double hi_hz, double hold_sec)
     int slot = -1;
     for (int z = 0; z < SC_MAX_EXCL; z++)
         if (sc->excl[z].until > sc->total_samples &&
-            fabs(sc->excl[z].lo_hz - lo_hz) <= 10.0 && fabs(sc->excl[z].hi_hz - hi_hz) <= 10.0) {
+            fabs(sc->excl[z].lo_hz - lo_hz) <= SC_EXCL_MATCH_HZ && fabs(sc->excl[z].hi_hz - hi_hz) <= SC_EXCL_MATCH_HZ) {
             slot = z; break;
         }
     if (slot < 0) {                       /* a lapsed slot, else the one lapsing soonest */
@@ -1775,6 +1791,7 @@ void itila_sc_exclude(ItilaSc *sc, double lo_hz, double hi_hz, double hold_sec)
 /* Counter reads under the lock: feed_iq increments them (64-bit, could tear). */
 static unsigned long long locked_u64(ItilaSc *sc, const uint64_t *v)
 {
+    if (!sc) return 0;
     pthread_mutex_lock(&sc->lock);
     unsigned long long r = (unsigned long long)*v;
     pthread_mutex_unlock(&sc->lock);
@@ -1787,6 +1804,7 @@ unsigned long long itila_sc_excl_blocked(ItilaSc *sc) { return locked_u64(sc, &s
 void itila_sc_feed_iq(ItilaSc *sc,
                        const double *i_arr, const double *q_arr, int n)
 {
+    if (!sc) return;
     pthread_mutex_lock(&sc->feed_lock);
     pthread_mutex_lock(&sc->lock);
     sc->total_samples += n / sc->dec1;  /* count in 12kHz samples */
@@ -1852,6 +1870,7 @@ void itila_sc_feed_iq(ItilaSc *sc,
 
 int itila_sc_bin_count(ItilaSc *sc)
 {
+    if (!sc) return 0;
     pthread_mutex_lock(&sc->lock);
     if (sc->n_bins > (int)sc->bins_at_max) sc->bins_at_max = sc->n_bins;
     int n = sc->n_bins;
@@ -1862,6 +1881,7 @@ int itila_sc_bin_count(ItilaSc *sc)
 unsigned long long itila_sc_env_drops(ItilaSc *sc) { return locked_u64(sc, &sc->env_drops); }
 int      itila_sc_bins_peak(ItilaSc *sc)
 {
+    if (!sc) return 0;
     pthread_mutex_lock(&sc->lock);
     int n = (int)sc->bins_at_max;
     pthread_mutex_unlock(&sc->lock);
@@ -1870,6 +1890,7 @@ int      itila_sc_bins_peak(ItilaSc *sc)
 
 int itila_sc_list_bins(ItilaSc *sc, double *f_hz_out, int max_out)
 {
+    if (!sc) return 0;
     int count = 0;
     pthread_mutex_lock(&sc->lock);
     for (int i = 0; i < SC_MAX_BINS && count < max_out; i++) {
@@ -1902,6 +1923,7 @@ void itila_sc_set_decoder(ItilaSc *sc,
                            void (*free_fn)(void*),
                            double (*get_wpm_fn)(void*),
                            double ev_thresh) {
+    if (!sc) return;
     pthread_mutex_lock(&sc->lock);
     sc->dec_create  = create_fn;
     sc->dec_feed    = feed_fn;
@@ -1917,6 +1939,7 @@ void itila_sc_set_decoder(ItilaSc *sc,
  * signature working.  When the cost fn is set, decode_ready populates
  * ScDecodeResult.cost; otherwise cost is sentinel 999.0. */
 void itila_sc_set_cost_fn(ItilaSc *sc, double (*get_last_cost_fn)(void*)) {
+    if (!sc) return;
     pthread_mutex_lock(&sc->lock);
     sc->dec_get_last_cost = get_last_cost_fn;
     pthread_mutex_unlock(&sc->lock);
@@ -1928,6 +1951,7 @@ void itila_sc_set_decoder_pow(ItilaSc *sc,
                               const char *(*feed_pow_fn)(void*, const double*, const double*, int, double, double),
                               double (*get_mark_pow_fn)(void*))
 {
+    if (!sc) return;
     pthread_mutex_lock(&sc->lock);
     sc->dec_feed_pow = feed_pow_fn;
     sc->dec_get_mark_pow = get_mark_pow_fn;
@@ -1938,6 +1962,7 @@ void itila_sc_set_decoder_pow(ItilaSc *sc,
 #define WDB_MAX 15
 void itila_sc_set_word_pow(ItilaSc *sc, int (*fn)(void *h, double *out, int max))
 {
+    if (!sc) return;
     pthread_mutex_lock(&sc->lock);
     sc->dec_get_word_pow = fn;
     pthread_mutex_unlock(&sc->lock);
@@ -2004,7 +2029,7 @@ static void dec_job(const ScDecRound *r, ScDecJob *j)
     j->cost = sc->dec_get_last_cost ? sc->dec_get_last_cost(j->h) : 999.0;
     j->wpm = (int)(sc->dec_get_wpm(j->h) + 0.5);
     if (!raw || !raw[0]) return;
-    int len = strlen(raw);
+    size_t len = strlen(raw);
     if (len > 255) len = 255;
     memcpy(j->text, raw, len);
     j->text[len] = '\0';
@@ -2067,6 +2092,7 @@ static void stop_dec_workers(ItilaSc *sc)
 int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                            ScDecodeResult *results, int max_results)
 {
+    if (!sc) return 0;
     if (!sc->dec_create || !sc->dec_feed) return 0;
     if (window_samples <= 0 || window_samples > SC_ENV_CAP) return 0;
     const int win = window_samples;
@@ -2192,7 +2218,7 @@ static void monitor_seed(ItilaSc *sc, ScBin *m)
         if (b->active && b->env_n > 0 && d <= gap) { best = b; gap = d; }
     }
     if (!best) return;
-    int keep = best->env_n - (int)((double)sc->pre_len * 200.0 / sc->sample_rate);
+    int keep = best->env_n - (int)((double)sc->pre_len * SC_ENV_HZ / sc->sample_rate);
     int n = keep < MON_KEEP ? keep : MON_KEEP;
     if (n <= 0) return;
     memcpy(m->env100, best->env100 + keep - n, (size_t)n * sizeof(double));
