@@ -4451,12 +4451,12 @@ class _ItilaScanner:
       window ready → itila_feed() → callsign → collect()
     """
 
-    def __init__(self, sample_rate, center_khz, ev_thresh=2.0,
-                 window_sec=120.0, min_snr=12.0,
+    def __init__(self, sample_rate, center_khz, ev_thresh=ITILA_EV_THRESH,
+                 window_sec=ITILA_WINDOW_SEC, min_snr=SIGNAL_MIN_SNR,
                  band_min_khz=0.0, band_max_khz=99999.0,
-                 max_bins=80, valid_calls=None,
+                 max_bins=ITILA_MAX_BINS, valid_calls=None,
                  enable_caller_spotting=True,
-                 gate_timing_cost=False, timing_cost_max=30.0):
+                 gate_timing_cost=True, timing_cost_max=TIMING_COST_MAX):
         self.valid_calls = valid_calls or set()
         self.enable_caller_spotting = bool(enable_caller_spotting)
         # ggmorse-inspired confidence gate on segmentation quality
@@ -6099,11 +6099,11 @@ class InstanceManager:
                  hamfist_scp=None, ml_model_path=None, ml_min_confidence=0.7,
                  ml_max_channels=20, use_dispatcher=False,
                  use_pfb_dispatcher=False, use_itila=False,
-                 itila_ev_thresh=2.0, itila_window_sec=60.0,
-                 itila_min_snr=8.0, itila_max_bins=200,
+                 itila_ev_thresh=ITILA_EV_THRESH, itila_window_sec=ITILA_WINDOW_SEC,
+                 itila_min_snr=SIGNAL_MIN_SNR, itila_max_bins=ITILA_MAX_BINS,
                  valid_calls=None,
                  enable_caller_spotting=True,
-                 gate_timing_cost=False, timing_cost_max=30.0,
+                 gate_timing_cost=True, timing_cost_max=None,
                  exclude_ft8_freqs=True, exclude_ft4_freqs=False, cw_whole_segment=False):
         self.valid_calls = valid_calls or set()
         self.sample_rate = sample_rate
@@ -6120,10 +6120,9 @@ class InstanceManager:
         self.itila_min_snr = float(itila_min_snr)
         self.itila_max_bins = int(itila_max_bins)
         self.enable_caller_spotting = bool(enable_caller_spotting)
-        # Plumbed through to _ItilaScanner; defaults gate-off, threshold 30.
-        # Override via gate_timing_cost / timing_cost_max in sk_5band.json.
+        # Plumbed through to _ItilaScanner; None = the selected decoder's limit (_timing_cost_max)
         self.gate_timing_cost = bool(gate_timing_cost)
-        self.timing_cost_max  = float(timing_cost_max)
+        self.timing_cost_max  = float(timing_cost_max if timing_cost_max is not None else _timing_cost_max())
         # FT8/FT4 zone filters used when deriving per-band CW windows.
         # exclude_ft8: default True — FT8 carriers near the CW band are heavy
         #              and consistently spawn phantom bins that never decode CW.
@@ -6244,8 +6243,8 @@ class InstanceManager:
                     max_bins=int(self.itila_max_bins),
                     valid_calls=getattr(self, 'valid_calls', None),
                     enable_caller_spotting=self.enable_caller_spotting,
-                    gate_timing_cost=getattr(self, 'gate_timing_cost', False),
-                    timing_cost_max=getattr(self, 'timing_cost_max', 30.0))
+                    gate_timing_cost=self.gate_timing_cost,
+                    timing_cost_max=self.timing_cost_max)
                 sc = getattr(self._itila_scanner, '_sc', None)
                 if _bins_paused and sc is not None:
                     _pause_scanner(sc, True)
@@ -6816,11 +6815,8 @@ def _route_c_results(buf, n, scanners, valid_calls, batch, now):
             _gui_feed.publish_window(f_khz, raw, wpm, snr500 if _snr_decoder else snr, cost)
         # Find or create bin state for ticker tape
         scanner = next((s for s in scanners if s), None)
-        # Timing-cost gate (gated off by default at scanner-level).
-        # Drop the whole decode window's downstream processing when
-        # segmentation is too sloppy and the gate is enabled.
-        if scanner and getattr(scanner, 'gate_timing_cost', False) \
-                and cost > getattr(scanner, 'timing_cost_max', 30.0):
+        # Timing-cost gate: a window timed too badly for its decoder's limit spots nothing
+        if scanner and scanner.gate_timing_cost and cost > scanner.timing_cost_max:
             log.info("ITILA cost-gate %.1f kHz: dropped raw (cost=%.2f > %.2f)",
                      f_khz, cost, scanner.timing_cost_max)
             continue
