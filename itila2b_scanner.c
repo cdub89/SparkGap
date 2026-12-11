@@ -625,20 +625,10 @@ HOT_CLONES static void scan_spectrum(ItilaSc *sc)
     scan_psd_db(sc, sc->energy_win);
 }
 
-/* The scan's bin stages on the spectrum scan_fft and scan_psd_db left: noise, peaks, candidates,
- * stale bins, spawns. Caller holds sc->lock. */
-HOT_CLONES static void run_scan(ItilaSc *sc)
+/* Each peak, strongest first, goes to the nearest active bin, else counts a hit on its candidate;
+ * a candidate with SC_CAND_HITS_REQUIRED hits spawns a bin. Caller holds sc->lock. */
+static inline __attribute__((always_inline)) void scan_spawn_bins(ItilaSc *sc, const ScPeak *peaks, int np)
 {
-    int N = sc->energy_win;
-    double bin_hz = (double)sc->sample_rate / N;
-
-    if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
-    int np = scan_cfar_peaks(sc, N, bin_hz);
-    ScPeak *peaks = sc->scan_peaks;
-    qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
-    scan_expire_candidates(sc);
-    scan_sweep_stale_bins(sc);
-
     /* Cluster (75 Hz), keep strongest per cluster, spawn new bins.
      * History (itila_scanner.c): started at 300 Hz, tightened to 150 Hz on 2026-04-22
      * (commit 45467f1 alongside FIR decimation work).  Tightened again
@@ -766,6 +756,23 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
         bin->start_in = sc->in_fed - sc->pre_len;     /* the 1 s before this feed */
         sc->n_bins++;
     }
+}
+
+/* The scan's bin stages on the spectrum scan_fft and scan_psd_db left: noise, peaks, candidates,
+ * stale bins, spawns. Caller holds sc->lock. */
+HOT_CLONES static void run_scan(ItilaSc *sc)
+{
+    int N = sc->energy_win;
+    double bin_hz = (double)sc->sample_rate / N;
+
+    if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
+    int np = scan_cfar_peaks(sc, N, bin_hz);
+    ScPeak *peaks = sc->scan_peaks;
+    qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
+    scan_expire_candidates(sc);
+    scan_sweep_stale_bins(sc);
+    scan_spawn_bins(sc, peaks, np);
+
 }
 
 /* ---- FIR convolution helper: dot product of delay line with filter ---- */
