@@ -71,20 +71,15 @@ DISCOVER_S = radios.DISCOVER_S
 # and no feeder runs, its feed CQ spots only (CQ only on) or calls heard too, tagged DE (CQ only off)
 RBN_MODES = ("off", "dry", "live", "aggregator-cq-only-on", "aggregator-cq-only-off")
 RBN_ALL_SPOTS = "aggregator-cq-only-off"  # a receiver takes it at start
-# decoder options by config key: on/off ones, and ones with a few values (None: off, key removed).
+# decoder options by config key: on/off ones.
 # Only an operator's own choices are here (cdub89/SparkGap#51 R10): the Gated Rule's Aggregator
-# filters. The repeat rule's tuning, spot_rule_strongest_db and itila2_snr_decoder are config keys.
+# filters. The repeat rule's tuning and spot_rule_strongest_db are config keys.
 OPTION_FLAGS = (
     "spot_rule_bad_calls",
     "spot_rule_scp",
     "spot_rule_notched_freqs",
 )
-OPTION_CHOICES: dict[str, tuple[Any, ...]] = {
-    "itila_window_sec": (60, 30, 20, 10),
-}
-WINDOW_KEPT = (15, 7.5)  # earlier window choices: a config holding one may still be sent back
 RULE_FILES = {"spot_rule_bad_calls": "BadCalls.txt", "spot_rule_notched_freqs": "NotchedFreqs.txt"}
-OPTION_DEFAULTS: dict[str, Any] = {"itila_window_sec": 60}  # where the key is read
 # a Flex copy's receive path: setting -> (the copy's live key, its config key).  SparkGap follows
 # the radio: a running copy changes it live; the config keys are the operator's startup values
 RX_SETTINGS = {
@@ -217,10 +212,8 @@ def decoder_settings(cfg: dict[str, Any]) -> dict[str, Any]:
                       if cfg.get("spot_rule", "repeat") == "repeat" else cfg.get("spot_rule")),
         "validation": cfg.get("spot_validation") or "off",
         "call_source": cfg.get("spot_validation_calls") or None,
-        "afc": bool(cfg.get("itila2_afc", False)),
-        "decoder": cfg.get("cw_decoder", "itila2"),  # shown only: AFC acts with itila2
+        "decoder": cfg.get("cw_decoder", "itila2"),
         **{k: bool(cfg.get(k, False)) for k in OPTION_FLAGS},
-        **{k: cfg.get(k, OPTION_DEFAULTS.get(k)) for k in OPTION_CHOICES},
         "record": recording(cfg),
     }
 
@@ -775,19 +768,9 @@ class Seat:
                 if not isinstance(value, bool):
                     raise SeatError(f"{key} must be true or false")
                 changes[key] = value
-            elif key in OPTION_CHOICES:
-                kept = key == "itila_window_sec" and value in WINDOW_KEPT
-                if isinstance(value, bool) or (value not in OPTION_CHOICES[key] and not kept):
-                    shown = ", ".join("off" if v is None else str(v) for v in OPTION_CHOICES[key])
-                    raise SeatError(f"{key} must be one of: {shown}")
-                changes[key] = value
             elif key == "telnet_port":
                 self._check_telnet_port(i, value)
                 changes["telnet_port"] = value
-            elif key == "afc":
-                if not isinstance(value, bool):
-                    raise SeatError("afc must be true or false")
-                changes["itila2_afc"] = value
             elif key == "record":
                 if not isinstance(value, bool):
                     raise SeatError("record must be true or false")

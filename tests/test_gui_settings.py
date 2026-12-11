@@ -11,7 +11,8 @@ def test_empty_config_reports_defaults() -> None:
     assert eff["flex_daxiq_channel"] is None  # not a Flex config
     assert "telnet_port" in defaults and "sample_rate" not in defaults
     assert set(built_in) == {"spot_rule_cq_groups", "spot_rule_lockon", "spot_rule_cq_qualifiers",
-                             "spot_rule_split_runs", "spot_rule_runner_signs", "spot_rule_window_join",
+                             "itila2_afc", "itila2_tone_lock_hz", "itila_window_sec", "itila_max_bins",
+                             "rbn_known_days", "spot_rule_split_runs", "spot_rule_runner_signs", "spot_rule_window_join",
                              "spot_rule_owner_listed", "spot_rule_takeover_idle_s"}
     assert eff["spot_rule_owner_listed"] is False      # no known-call list
     assert eff["spot_rule_takeover_idle_s"] == 180.0
@@ -29,7 +30,7 @@ def test_repeat_rule_with_rbn_validation() -> None:
     eff, defaults, _ = _gui_settings(cfg, 96_000)
     assert eff["spot_rule_lockon"] is True and eff["spot_rule_split_runs"] is True
     assert eff["spot_rule_owner_listed"] is True       # with the RBN list
-    assert eff["rbn_known_days"] == 7 and "rbn_known_days" in defaults
+    assert eff["rbn_known_days"] == 7 and "rbn_known_days" not in defaults    # built in
     assert eff["flex_daxiq_channel"] == 1 and "flex_daxiq_channel" in defaults
 
 
@@ -51,21 +52,20 @@ def test_validation_off_is_accepted() -> None:
 
 
 def test_spot_rule_and_decoder_keys_are_reported() -> None:
-    cfg = {"spot_rule_fragments": "any,stray", "spot_rule_owner_cell": True, "itila_window_sec": 30}
+    cfg = {"spot_rule_fragments": "any,stray", "spot_rule_owner_cell": True}
     eff, defaults, _ = _gui_settings(cfg, 48_000)
     assert eff["spot_rule_fragments"] == "any,stray" and eff["spot_rule_owner_cell"] is True
     assert eff["spot_rule_owned_two_windows"] is False and "spot_rule_owned_two_windows" in defaults
-    assert eff["itila_window_sec"] == 30.0 and "itila_window_sec" not in defaults
-    assert eff["itila_max_bins"] == 200 and eff["itila_decode_threads"] == 1
+    assert eff["itila_window_sec"] == 30.0 and "itila_window_sec" not in defaults    # built in
+    assert eff["itila_max_bins"] == 512 and eff["itila_decode_threads"] == 1
     eff, _, _ = _gui_settings({"spot_rule": "none", "spot_rule_fragments": "any"}, 48_000)
     assert eff["spot_rule_fragments"] == "off" and eff["spot_rule_contest_words"] is False
 
 
 def test_afc_is_reported_for_itila2() -> None:
-    eff, defaults, _ = _gui_settings({"itila2_afc": True}, 48_000)
-    assert eff["itila2_afc"] is True and "itila2_afc" not in defaults
     eff, defaults, _ = _gui_settings({}, 48_000)
-    assert eff["itila2_afc"] is False and "itila2_afc" in defaults
+    assert eff["itila2_afc"] is True and "itila2_afc" not in defaults    # built in
+    assert eff["itila2_tone_lock_hz"] == 8.0
     assert _gui_settings({"cw_decoder": "itila"}, 48_000)[0]["itila2_afc"] is None
 
 
@@ -119,12 +119,10 @@ def test_the_start_up_line_names_the_rule_and_every_option_on() -> None:
     assert "garbled runner" not in line and "clip busts" not in line
 
 
-def test_decoder_snr_is_on_with_itila2_unless_set() -> None:
+def test_decoder_snr_is_on_with_itila2() -> None:
     from sparkgap import _snr_decoder_on
     assert _snr_decoder_on({}) and _snr_decoder_on({"cw_decoder": "itila2"})
     assert not _snr_decoder_on({"cw_decoder": "itila"})
-    assert not _snr_decoder_on({"itila2_snr_decoder": False})
-    assert _snr_decoder_on({"cw_decoder": "itila", "itila2_snr_decoder": True})
 
 
 def test_why_answers_from_the_gate_rule() -> None:

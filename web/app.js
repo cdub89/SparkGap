@@ -26,17 +26,13 @@ const SHARED_NOTE = "Loops are shared by every pan on that antenna, and RF gain 
   + "a change here changes them for every copy and program using it.";
 // one sentence under each option whose name does not say what it does (the full text is on hover)
 const OPTION_HINTS = {
-  afc: "Each signal's decoder follows its tone as it drifts.",
-  itila_window_sec: "How much audio each decoded window holds; shorter shows text sooner and costs more CPU.",
   spot_rule_bad_calls: "Never spots a call listed in BadCalls.txt.",
   spot_rule_scp: "Never spots a call not in the Super Check Partial list.",
   spot_rule_notched_freqs: "Never spots on a frequency listed in NotchedFreqs.txt.",
 };
 
 const HINTS = {
-  window: "How much signal each decoded window holds (itila_window_sec). Shorter windows show text sooner but fit each signal's timing on less of it and cost more CPU. Experimental: 30 and 60 s are measured, 20 and 10 s untried. Applying restarts the skimmer.",
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
-  afc: "Each signal's decoder follows its keyed tone, which helps weak and slightly off-tune signals (itila2_afc). Applying restarts the skimmer.",
   spot_rule: "Repeat Rule: a call spots after enough copies of it in CQs; with call validation on, a confidence score decides. Gated Rule: a call spots only when it passes each of 12 yes/no checks in order, and the log names the check that decided (docs/SPOT_RULES.md). Choosing either sets a spot_rule other than repeat back to repeat. Applying restarts the skimmer.",
   validation: "A confidence score decides which calls are spotted: permissive spots more, aggressive fewer (docs/ITILA2.md). Off: a set number of copies, 2 to 4 by how common the call's pattern is.",
   validation_gates: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
@@ -68,7 +64,6 @@ const FREQ_MATCH_KHZ = 0.15;
 const SEARCH_MAX = 8;
 const NO_FIT = 999.0;
 // the decode window: 30 s is what the test seats run; 15 and 7.5 s are untried
-const WINDOWS = [[60, "60 s"], [30, "30 s"], [20, "20 s"], [10, "10 s"]];
   // the dialog's header; its ? button shows help
 const NEWS_SHOWN = 4;  // What's new entries shown in the dialog; the guide has them all
 const NOTHING = '<span class="nothing">(nothing decoded)</span>';  // a path whose window decoded no text
@@ -1668,7 +1663,7 @@ function navItem(k, kind, name, label, value, on) {
 // decoder options in place: the same controls and Apply in a receiver's pane and in Add a receiver
 function decoderOptions(at, st, pend) {
   const row = (label, control) => `<div class="frow"><span class="flabel">${label}</span><span class="fctl">${control}</span></div>`;
-  const valid = st.validation || "off", win = st.itila_window_sec === undefined || st.itila_window_sec === null ? 60 : st.itila_window_sec;
+  const valid = st.validation || "off";
   const gates = st.spot_rule === "gates", files = st.rule_files || {};
   const filters = gates ? DECODER_OPTIONS : [];  // the Aggregator's filters: only the Gated Rule reads them
   const ons = filters.filter(([key]) => !!st[key]).length;
@@ -1677,17 +1672,14 @@ function decoderOptions(at, st, pend) {
   const hinted = (hint, html) => html.replace('<div class="frow"', `<div class="frow" title="${esc(hint)}"`);
   const short = key => OPTION_HINTS[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(OPTION_HINTS[key])}</span></div>` : "";
   const where = key => files[key] ? `<div class="frow ohint"><span></span><span class="fhint">${esc(files[key])}</span></div>` : "";
-  const windows = WINDOWS.some(([v]) => v === win) ? WINDOWS : [...WINDOWS, [win, `${win} s`]];  // a config's own value stays shown
   const decRows = [hinted(HINTS.spot_rule, row("Spot Rule", choose("spot_rule", SPOT_RULES, gates ? "gates" : "repeat"))),
     hinted(gates ? HINTS.validation_gates : HINTS.validation, row("Call validation", choose("validation", VALIDATION.filter(v => !gates || v !== "off").map(v => [v, v]), gates && valid === "off" ? "normal" : valid))),
     hinted(gates ? HINTS.call_source_gates : HINTS.call_source, row("Known call list", choose("call_source", CALL_SOURCES, st.call_source ?? null,
       !gates && valid === "off" ? "not used while call validation is off" : ""))),
-    hinted(HINTS.window, row("Window (Experimental)", choose("itila_window_sec", windows, win))) + short("itila_window_sec"),
-    hinted(HINTS.afc, row("AFC", choose("afc", [[false, "off"], [true, "on"]], !!st.afc, st.decoder && st.decoder !== "itila2" ? "acts only with the itila2 decoder" : ""))) + short("afc"),
     ...filters.map(([key, label, hint]) => `<div class="frow" title="${esc(hint)}"><span class="flabel">${esc(label)}</span><span class="fctl">${
       choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key))];
-  const summary = `${gates ? "Gated Rule" : "Repeat Rule"} · ${win} s windows · validation ${gates && valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
-  return { decRows, win, valid, ons, choose, summary };
+  const summary = `${gates ? "Gated Rule" : "Repeat Rule"} · validation ${gates && valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
+  return { decRows, valid, ons, choose, summary };
 }
 
 // room on radio rn for another receiver: its free DAX-IQ channels, or why there is none
@@ -1924,7 +1916,7 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
     + (detOpen ? `<div class="fold details">${node ? "<!--facts-->" : ""}${feed && feed.status ? statusHtml(feed, i, false) : stoppedInfoHtml(i)}</div>` : ""));
   const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
   const live = run && others.every(k => k === "band" || k === "record") && others.length <= 1;  // a band or recording changes in place
-  const label = { run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
+  const label = { run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording",
     spot_rule: "spot rule", validation: "call validation", call_source: "known call list", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])) };
   const what = pend.remove ? "remove" : Object.entries(pend).map(([key, v]) => key === "rx_bands" ? Object.entries(v).map(([n, b]) => `${radioName}-${n} ${b}`).join(", ")
     : `${label[key] || key} ${v === true ? "on" : v === false ? "off" : v === null ? "none" : key === "rf_gain" ? `${v} dB`
@@ -1956,7 +1948,7 @@ const RADIO_TYPES = [["flex", "FlexRadio"], ["hpsdr", "HPSDR (Web-888)"]];  // r
 // The same steps as sparkgap.sh setup, run by the server (discover, node, rename, remove_radio).
 const TYPE_NAMES = { flex: "FlexRadio", hpsdr: "HPSDR" };
 const LINK_WORDS = { up: "connected", down: "not connected", wait: "reconnecting", first: "connecting" };
-const OPTION_KEYS = ["spot_rule", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k)];
+const OPTION_KEYS = ["spot_rule", "validation", "call_source", ...DECODER_OPTIONS.map(([k]) => k)];
 
 function radioFileOf(sv, name) { return ((sv.link.seat || {}).radio_files || []).find(x => x.name === name); }
 

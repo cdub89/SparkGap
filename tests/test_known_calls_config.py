@@ -1,5 +1,4 @@
-"""Known-call prior config (itila_known_calls, itila_known_bonus): which calls earn the bonus,
-and the 'rbn' list (the calls RBN heard lately) next to a file."""
+"""Known-call prior (built in: the calls RBN heard lately, bonus 3): which calls earn the bonus."""
 import rbn_known
 import sparkgap
 
@@ -37,19 +36,7 @@ def test_rbn_list(monkeypatch, tmp_path) -> None:
 
     monkeypatch.setattr(sparkgap, "_get_itila_lib", lambda: lib)
     monkeypatch.setattr(rbn_known, "refresh", refresh)
-    cfg = {"itila_known_calls": "rbn", "itila_known_bonus": 3, "rbn_known_dir": str(tmp_path),
-           "callsign": "WF8Z", "rbn_known_days": 5}
+    cfg = {"rbn_known_dir": str(tmp_path), "callsign": "WF8Z"}
     assert sparkgap._set_known_calls(cfg) == 2
     assert lib.calls == ["AI5IN", "K1VUT"] and lib.bonus == 3.0
-    assert seen == {"d": tmp_path, "own": "WF8Z", "days": 5, "drop_busts": False}
-
-
-def test_file_list_and_off(monkeypatch, tmp_path) -> None:
-    lib = _Lib()
-    monkeypatch.setattr(sparkgap, "_get_itila_lib", lambda: lib)
-    f = tmp_path / "known.txt"
-    f.write_text("# heard lately\nK1VUT\nW1AW\n")
-    assert sparkgap._set_known_calls({"itila_known_calls": str(f), "itila_known_bonus": 2}) == 2
-    assert sparkgap._set_known_calls({"itila_known_calls": str(f), "itila_known_bonus": 0}) == 0
-    assert sparkgap._set_known_calls({"itila_known_calls": str(tmp_path / "none.txt"),
-                                      "itila_known_bonus": 2}) == 0
+    assert seen == {"d": tmp_path, "own": "WF8Z", "days": 7, "drop_busts": True}

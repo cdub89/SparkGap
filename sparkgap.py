@@ -66,6 +66,15 @@ _link = None
 _config_path = None   # the config file SparkGap runs with, for the GUI status page
 
 
+# Built in: these were config keys, and every node set the value shown.
+ITILA_WINDOW_SEC = 30.0   # was itila_window_sec 30
+ITILA_EV_THRESH = 1.5     # was itila_ev_thresh 1.5
+ITILA_MAX_BINS = 512      # was itila_max_bins 512
+SIGNAL_MIN_SNR = 12.0     # was signal_min_snr 12, at all four read sites
+TIMING_COST_MAX = 100.0   # was gate_timing_cost on, timing_cost_max 100
+TONE_LOCK_HZ = 8.0        # was itila2_tone_lock_hz 8
+KNOWN_BONUS = 3.0         # was itila_known_bonus 3, with itila_known_calls rbn
+
 
 def _gui_settings(cfg, sample_rate):
     """Settings in effect for the GUI's config tab: values, keys left at their default, and
@@ -82,9 +91,8 @@ def _gui_settings(cfg, sample_rate):
     eff = {
         'callsign': cfg.get('callsign', ''),
         'cw_decoder': cfg.get('cw_decoder', 'itila2'),
-        'itila2_afc': bool(cfg.get('itila2_afc', False)) if cfg.get('cw_decoder', 'itila2') == 'itila2' else None,
-        'itila2_tone_lock_hz': (_tone_lock_gate(cfg.get('itila2_tone_lock_hz')) or None)
-                               if cfg.get('cw_decoder', 'itila2') == 'itila2' else None,
+        'itila2_afc': True if cfg.get('cw_decoder', 'itila2') == 'itila2' else None,   # was itila2_afc: on
+        'itila2_tone_lock_hz': TONE_LOCK_HZ if cfg.get('cw_decoder', 'itila2') == 'itila2' else None,
         'sample_rate': sample_rate,
         'flex_daxiq_channel': cfg.get('flex_daxiq_channel', 1) if cfg.get('sdr_type') == 'flex' else None,
         'telnet_port': cfg.get('telnet_port', 7300),
@@ -115,15 +123,15 @@ def _gui_settings(cfg, sample_rate):
         'spot_rule_clean_cq': repeat and bool(validation) and bool(cfg.get('spot_rule_clean_cq', False)),
         'spot_rule_clip_busts': calls in ('rbn', 'rbn+skcc') and cfg.get('spot_rule_clip_busts') is not False,   # both rules
         'spot_rule_lead_dits': repeat and bool(cfg.get('spot_rule_lead_dits', False)),
-        'itila_window_sec': float(cfg.get('itila_window_sec', 60.0)),
-        'itila_max_bins': int(cfg.get('itila_max_bins', 200)),
+        'itila_window_sec': ITILA_WINDOW_SEC,
+        'itila_max_bins': ITILA_MAX_BINS,
         'itila_decode_threads': int(cfg.get('itila_decode_threads', 1)),
         'spot_validation': validation or 'off',
         'spot_validation_calls': calls or ('none' if validation else 'off'),
-        'rbn_known_days': int(cfg.get('rbn_known_days', rbn_known.DAYS))
-                          if calls in ('rbn', 'rbn+skcc') else None,
+        'rbn_known_days': rbn_known.DAYS if calls in ('rbn', 'rbn+skcc') else None,   # was rbn_known_days 7
     }
-    built_in = ['spot_rule_cq_groups', 'spot_rule_lockon', 'spot_rule_cq_qualifiers'] + list(BUILT_IN_KEYS)
+    built_in = ['spot_rule_cq_groups', 'spot_rule_lockon', 'spot_rule_cq_qualifiers', 'itila2_afc',
+                'itila2_tone_lock_hz', 'itila_window_sec', 'itila_max_bins', 'rbn_known_days'] + list(BUILT_IN_KEYS)
     defaults = [k for k in eff if k not in cfg and k not in built_in and k != 'sample_rate']
     return eff, defaults, built_in
 
@@ -2743,14 +2751,14 @@ def _prior_calls(calls):
     return [c for c, nxt in zip(calls, calls[1:] + ['']) if not nxt.startswith(c)]
 
 def _rbn_known(config, keep=None):
-    """The RBN known calls (rbn_known.py) for config: rbn_known_dir, rbn_known_days, and
-    rbn_known_drop_busts (off by default): a call that reaches 10 skimmers only as a bust many skimmers
+    """The RBN known calls (rbn_known.py) for config: rbn_known_dir, 7 days, and
+    shared busts dropped: a call that reaches 10 skimmers only as a bust many skimmers
     share (K5MVSS beside K5MV in Sweepstakes) is not known, unless keep(call) (MASTER.SCP lists it)."""
     import rbn_known
     from pathlib import Path
     return rbn_known.refresh(Path(config.get('rbn_known_dir', 'rbn_known')), config.get('callsign', ''),
-                             int(config.get('rbn_known_days', rbn_known.DAYS)),
-                             drop_busts=bool(config.get('rbn_known_drop_busts', False)), keep=keep,
+                             rbn_known.DAYS,   # was rbn_known_days 7
+                             drop_busts=True, keep=keep,   # was rbn_known_drop_busts on
                              beacons=bool(config.get('spot_rule_beacons')))   # bcn_seen.csv only for spot_rule_beacons
 
 
@@ -2765,15 +2773,12 @@ def _scp_lookup(config):
 
 
 def _set_known_calls(config, rbn_calls=None):
-    """Config itila_known_calls and itila_known_bonus (log units, 0 = off): itila2 favours calls heard
-    on the air lately over callsign-shaped pieces of them. itila_known_calls is a file (one call per
-    line), or 'rbn': the calls RBN heard lately, the list spot_validation_calls 'rbn' reads
-    (rbn_known_dir, rbn_known_days). rbn_calls: that 'rbn' list already built (the list refresh builds it
+    """itila2 favours calls heard on the air lately over callsign-shaped pieces of them: the calls RBN
+    heard lately, the list spot_validation_calls 'rbn' reads (rbn_known_dir, 7 days), bonus 3 log units.
+    rbn_calls: that 'rbn' list already built (the list refresh builds it
     on its worker thread, so the run loop never fetches an archive day)."""
-    bonus = float(config.get('itila_known_bonus', 0) or 0)
-    path = config.get('itila_known_calls')
-    if bonus <= 0 or not path:
-        return 0
+    bonus = KNOWN_BONUS   # was itila_known_bonus 3
+    path = 'rbn'          # was itila_known_calls rbn
     import ctypes as _ct
     lib = _get_itila_lib()
     if not lib or not hasattr(lib, 'itila_set_known_calls'):
@@ -2782,12 +2787,7 @@ def _set_known_calls(config, rbn_calls=None):
     lib.itila_set_known_calls.restype = _ct.c_int
     lib.itila_set_known_calls.argtypes = [_ct.c_char_p, _ct.c_int, _ct.c_double]
     try:
-        if path == 'rbn':
-            calls = (rbn_calls if rbn_calls is not None else
-                     _rbn_known(config, _scp_lookup(config) if config.get('rbn_known_drop_busts') else None))
-        else:
-            with open(path) as f:
-                calls = [l for l in f if not l.startswith('#')]
+        calls = rbn_calls if rbn_calls is not None else _rbn_known(config, _scp_lookup(config))
     except OSError as e:
         log.warning("itila_known_calls: cannot read %s (%s); known-call prior off", path, e)
         return 0
@@ -2832,15 +2832,15 @@ def _select_parallel_decode(on):
 
 def _select_itila_globals(config, tracker, file_mode=False):
     """The itila decoder-global selections, live and file mode alike; file mode also selects itila_file_c_decode."""
-    _select_bin_liveness(config.get('itila2_bin_liveness', False), _liveness_list(config, tracker),
+    _select_bin_liveness(True, _liveness_list(config, tracker),   # was itila2_bin_liveness: on
                          _spot_rule_name(config) == 'repeat')
     _select_decode_threads(config.get('itila_decode_threads', 1))
     _select_snr_decoder(_snr_decoder_on(config))
     if file_mode:
         _select_file_c_decode(config.get('itila_file_c_decode', False))
-    _select_afc(config.get('itila2_afc', False))
-    _select_fold_mask(config.get('itila2_fold_mask', False))
-    _select_tone_lock(config.get('itila2_tone_lock_hz', 0))
+    _select_afc(True)             # was itila2_afc: on
+    _select_fold_mask(True)       # was itila2_fold_mask: on
+    _select_tone_lock(TONE_LOCK_HZ)
     _select_parallel_decode(config.get('itila2_parallel_decode', False))
 
 
@@ -2902,9 +2902,9 @@ def _select_file_c_decode(on):
         log.info("File mode: decoding in the C loop (itila_file_c_decode), as multi-band HPSDR live")
 
 def _snr_decoder_on(cfg):
-    """itila2_snr_decoder unless set: on with the itila2 decoder (WF8Z-1 since 10-29 read within +3 to -2 dB of
+    """On with the itila2 decoder (was itila2_snr_decoder: on; WF8Z-1 since 10-29 read within +3 to -2 dB of
     other RBN skimmers, the scanner's SNR 5 to 12 dB high); itila has no key-down power to measure."""
-    return cfg.get('itila2_snr_decoder', cfg.get('cw_decoder', 'itila2') in ('itila2', 'itila2b'))
+    return cfg.get('cw_decoder', 'itila2') in ('itila2', 'itila2b')
 
 def _select_snr_decoder(on):
     """Config key itila2_snr_decoder (default on with itila2): spot SNR in 500 Hz as CW Skimmer measures it: the
@@ -3004,7 +3004,7 @@ def _select_bin_liveness(on, listed=None, runner_signs=False):
 
 def _liveness_list(config, tracker):
     """The seat's spot_validation_calls list for bin liveness, when liveness is on and a list is set."""
-    if not config.get('itila2_bin_liveness') or not config.get('spot_validation_calls'):
+    if not config.get('spot_validation_calls'):   # itila2_bin_liveness was a key: always on
         return None
     return _validation_list(config, tracker, config.get('spot_validation_calls'))
 
@@ -3121,8 +3121,7 @@ def _fetch_lists(config, add_path, known_names):
         raise OSError("%s holds no calls" % path)
     got = {'scp': (calls, blacklist, add_calls), 'patt3ch': _fetch_rbn_files(config),
            'known': {name: _known_set(config, name, calls.__contains__) for name in known_names}}
-    if config.get('itila_known_calls') == 'rbn' and float(config.get('itila_known_bonus', 0) or 0) > 0:
-        got['prior'] = _rbn_known(config, calls.__contains__ if config.get('rbn_known_drop_busts') else None)
+    got['prior'] = _rbn_known(config, calls.__contains__)   # itila_known_calls rbn, rbn_known_drop_busts on
     return got
 
 
@@ -3380,7 +3379,7 @@ def _make_spot_rule(config, tracker, local=None):
         lambda c: max(2, {'active': 2, 'rare': 3}.get(tracker._matches_patt3ch(c), 4) - fewer),
         cq_groups=True, cq_qualifiers=True, lockon=True,
         split_runs=True,
-        window_s=float(config.get('itila_window_sec', 60.0)),
+        window_s=ITILA_WINDOW_SEC,
         validation=validation, listed=listed, listed_by=calls or 'scp',
         doubled=bool(doubled), split_up=bool(split_up),
         contest_words=bool(contest_words), cq_repeats=bool(cq_repeats),
@@ -3420,7 +3419,7 @@ def _clip_strength(config, calls, tracker):
 
         import rbn_known
         counts = rbn_known.skimmer_counts(Path(config.get('rbn_known_dir', 'rbn_known')), config.get('callsign', ''),
-                                          int(config.get('rbn_known_days', rbn_known.DAYS)))
+                                          rbn_known.DAYS)
         log.info("spot_rule_clip_busts: a call cut off at an end or start of a call RBN knows better, decoded "
                  "within 0.3 kHz in 10 min, does not spot (%d calls counted)", len(counts))
         cache['clip_strength'] = counts.__getitem__
@@ -4365,146 +4364,6 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
         return None
 
 
-# ---------------------------------------------------------------------------
-# PFB-backed scanner — alternative to libitila_scanner.so. Same Python wrapper
-# surface; replaces per-bin NCO+FIR with a shared polyphase channelizer.
-# Selected by config flag use_pfb_scanner.
-# ---------------------------------------------------------------------------
-PFB_NCHAN      = 4096   # must match PSC_PFB_NCHAN in pfb_scanner.c
-PFB_OVERSAMPLE = 2      # must match PSC_PFB_OVERSAMPLE in pfb_scanner.c
-
-def _pfb_output_rate(sample_rate):
-    """Envelope-sample rate produced by the PFB scanner. C-side uses the
-    same int math, so this stays consistent."""
-    return (sample_rate * PFB_OVERSAMPLE) // PFB_NCHAN
-
-
-class _PFBLibShim:
-    """Thin namespace that exposes pfb_sc_* symbols under itila_sc_* names.
-
-    Lets _ItilaSc and _ItilaScanner reach into the PFB backend without any
-    code changes: every call site that does ``self._sc._lib.itila_sc_xxx``
-    transparently dispatches to ``pfb_sc_xxx`` on libpfb_scanner.so."""
-    _aliases = {
-        'itila_sc_feed_iq':       'pfb_sc_feed_iq',
-        'itila_sc_ready_bins':    'pfb_sc_ready_bins',
-        'itila_sc_list_bins':     'pfb_sc_list_bins',
-        'itila_sc_drain_env':     'pfb_sc_drain_env',
-        'itila_sc_peek_env':      'pfb_sc_peek_env',
-        'itila_sc_env_n':         'pfb_sc_env_n',
-        'itila_sc_bin_count':     'pfb_sc_bin_count',
-        'itila_sc_mark_evidence': 'pfb_sc_mark_evidence',
-        'itila_sc_get_snr':       'pfb_sc_get_snr',
-        'itila_sc_set_decoder':   'pfb_sc_set_decoder',
-        'itila_sc_decode_ready':  'pfb_sc_decode_ready',
-        'itila_sc_env_drops':     'pfb_sc_env_drops',
-        'itila_sc_bins_peak':     'pfb_sc_bins_peak',
-        'itila_sc_free':          'pfb_sc_free',
-        'itila_sc_set_pause':     'pfb_sc_set_pause',
-    }
-
-    def __init__(self, lib):
-        self._real = lib
-
-    def __getattr__(self, name):
-        return getattr(self._real, self._aliases.get(name, name))
-
-
-def _get_pfb_scanner(sample_rate, center_hz, max_bins, min_snr,
-                     window_samples, energy_win, grid_hz,
-                     band_min_hz, band_max_hz,
-                     sos100, sos200):
-    """Drop-in replacement for _get_itila_scanner that loads
-    libpfb_scanner.so and returns an _ItilaSc-compatible wrapper.
-    The PFB backend is selected when use_pfb_scanner=True."""
-    import ctypes as _ct
-    try:
-        lib = _ct.CDLL('./libpfb_scanner.so')
-        lib.pfb_sc_create.restype  = _ct.c_void_p
-        lib.pfb_sc_create.argtypes = [
-            _ct.c_int, _ct.c_double, _ct.c_int, _ct.c_double,
-            _ct.c_int, _ct.c_int, _ct.c_double,
-            _ct.c_double, _ct.c_double,
-            _ct.POINTER(_ct.c_double), _ct.c_int,
-            _ct.POINTER(_ct.c_double)]
-        lib.pfb_sc_free.restype    = None
-        lib.pfb_sc_free.argtypes   = [_ct.c_void_p]
-        lib.pfb_sc_feed_iq.restype  = None
-        lib.pfb_sc_feed_iq.argtypes = [
-            _ct.c_void_p,
-            _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_double), _ct.c_int]
-        lib.pfb_sc_ready_bins.restype  = _ct.c_int
-        lib.pfb_sc_ready_bins.argtypes = [
-            _ct.c_void_p, _ct.POINTER(_ct.c_double), _ct.c_int]
-        lib.pfb_sc_list_bins.restype  = _ct.c_int
-        lib.pfb_sc_list_bins.argtypes = [
-            _ct.c_void_p, _ct.POINTER(_ct.c_double), _ct.c_int]
-        lib.pfb_sc_drain_env.restype  = _ct.c_int
-        lib.pfb_sc_drain_env.argtypes = [
-            _ct.c_void_p, _ct.c_double,
-            _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_double), _ct.c_int]
-        lib.pfb_sc_peek_env.restype  = _ct.c_int
-        lib.pfb_sc_peek_env.argtypes = [
-            _ct.c_void_p, _ct.c_double,
-            _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_double), _ct.c_int]
-        lib.pfb_sc_bin_count.restype  = _ct.c_int
-        lib.pfb_sc_bin_count.argtypes = [_ct.c_void_p]
-        lib.pfb_sc_env_n.restype  = _ct.c_int
-        lib.pfb_sc_env_n.argtypes = [_ct.c_void_p, _ct.c_double]
-        lib.pfb_sc_mark_evidence.restype  = None
-        lib.pfb_sc_mark_evidence.argtypes = [_ct.c_void_p, _ct.c_double]
-        lib.pfb_sc_get_snr.restype  = _ct.c_double
-        lib.pfb_sc_get_snr.argtypes = [_ct.c_void_p, _ct.c_double]
-        lib.pfb_sc_env_drops.restype  = _ct.c_ulonglong
-        lib.pfb_sc_env_drops.argtypes = [_ct.c_void_p]
-        lib.pfb_sc_bins_peak.restype  = _ct.c_int
-        lib.pfb_sc_bins_peak.argtypes = [_ct.c_void_p]
-        lib.pfb_sc_set_decoder.restype  = None
-        lib.pfb_sc_set_decoder.argtypes = [
-            _ct.c_void_p,
-            _ct.c_void_p, _ct.c_void_p, _ct.c_void_p, _ct.c_void_p,
-            _ct.c_double]
-        lib.pfb_sc_decode_ready.restype  = _ct.c_int
-        lib.pfb_sc_decode_ready.argtypes = [
-            _ct.c_void_p, _ct.c_int,
-            _ct.c_void_p, _ct.c_int]
-        lib.pfb_sc_n_chan.restype       = _ct.c_int
-        lib.pfb_sc_n_chan.argtypes      = [_ct.c_void_p]
-        lib.pfb_sc_bin_spacing.restype  = _ct.c_double
-        lib.pfb_sc_bin_spacing.argtypes = [_ct.c_void_p]
-        lib.pfb_sc_output_rate.restype  = _ct.c_int
-        lib.pfb_sc_output_rate.argtypes = [_ct.c_void_p]
-
-        n_sos = sos100.shape[0]
-        s100 = np.ascontiguousarray(sos100, dtype=np.float64)
-        s200 = np.ascontiguousarray(sos200, dtype=np.float64)
-        p100 = s100.ctypes.data_as(_ct.POINTER(_ct.c_double))
-        p200 = s200.ctypes.data_as(_ct.POINTER(_ct.c_double))
-        h = lib.pfb_sc_create(
-            _ct.c_int(sample_rate), _ct.c_double(center_hz),
-            _ct.c_int(max_bins),    _ct.c_double(min_snr),
-            _ct.c_int(window_samples), _ct.c_int(energy_win),
-            _ct.c_double(grid_hz),
-            _ct.c_double(band_min_hz), _ct.c_double(band_max_hz),
-            p100, _ct.c_int(n_sos), p200)
-        if not h:
-            log.warning("pfb_sc_create returned NULL")
-            return None
-        h_void  = _ct.c_void_p(h)
-        n_chan  = lib.pfb_sc_n_chan(h_void)
-        out_rt  = lib.pfb_sc_output_rate(h_void)
-        bsp     = lib.pfb_sc_bin_spacing(h_void)
-        log.info("Loaded libpfb_scanner.so (sr=%d center=%.0f Hz "
-                 "n_chan=%d bin_spacing=%.2f Hz output_rate=%d Hz max_bins=%d)",
-                 sample_rate, center_hz, n_chan, bsp, out_rt, max_bins)
-        sc = _ItilaSc(_PFBLibShim(lib), h_void)
-        sc.envelope_rate = out_rt
-        return sc
-    except OSError:
-        log.warning("libpfb_scanner.so not found")
-        return None
-
-
 class _ItilaChannel:
     """Streaming Bayesian CW decoder via libitila.so.
 
@@ -4679,7 +4538,7 @@ class _ItilaScanner:
     def __init__(self, sample_rate, center_khz, ev_thresh=2.0,
                  window_sec=120.0, min_snr=12.0,
                  band_min_khz=0.0, band_max_khz=99999.0,
-                 max_bins=80, use_pfb=False, valid_calls=None,
+                 max_bins=80, valid_calls=None,
                  enable_caller_spotting=True,
                  gate_timing_cost=False, timing_cost_max=30.0):
         self.valid_calls = valid_calls or set()
@@ -4695,13 +4554,10 @@ class _ItilaScanner:
         from scipy.signal import butter
         self.ev_thresh       = ev_thresh
         self._window_sec     = window_sec
-        self._use_pfb        = bool(use_pfb)
 
-        # Envelope rate: 200 Hz for the per-bin FIR scanner; PFB output rate
-        # otherwise (with current params: 192000*2/2048 = 187 Hz).  Window is
+        # Envelope rate: 200 Hz for the per-bin FIR scanner.  Window is
         # always window_sec long in seconds, just sized in actual samples.
-        self._envelope_rate  = (_pfb_output_rate(sample_rate) if self._use_pfb
-                                else 200)
+        self._envelope_rate  = 200
         self._window_samples = int(window_sec * self._envelope_rate)
 
         fs_pcm = DECODER_RATE  # 12000 Hz
@@ -4712,10 +4568,7 @@ class _ItilaScanner:
         self._bins = {}
         self._closed = []   # spot_rule_gates: bins closed since the last collect()
 
-        loader = _get_pfb_scanner if self._use_pfb else _get_itila_scanner
-        # Per-bin scanner keeps its 50 Hz grid.  PFB scanner uses 50 Hz too;
-        # the per-bin fine-tune NCO mix snaps the residual offset out, so
-        # we don't lose resolution by spawning at sub-bin frequencies.
+        loader = _get_itila_scanner
         grid_hz = 50.0
         self._sc = loader(
             sample_rate, center_khz * 1000.0, max_bins, min_snr,
@@ -6670,8 +6523,7 @@ class InstanceManager:
                  use_pfb_dispatcher=False, use_itila=False,
                  itila_ev_thresh=2.0, itila_window_sec=60.0,
                  itila_min_snr=8.0, itila_max_bins=200,
-                 use_pfb_scanner=False, valid_calls=None,
-                 cw_min_khz=0.0, cw_max_khz=99999.0,
+                 valid_calls=None,
                  enable_caller_spotting=True,
                  gate_timing_cost=False, timing_cost_max=30.0,
                  exclude_ft8_freqs=True, exclude_ft4_freqs=False, cw_whole_segment=False):
@@ -6689,14 +6541,11 @@ class InstanceManager:
         self.itila_window_sec = float(itila_window_sec)
         self.itila_min_snr = float(itila_min_snr)
         self.itila_max_bins = int(itila_max_bins)
-        self.use_pfb_scanner = bool(use_pfb_scanner)
         self.enable_caller_spotting = bool(enable_caller_spotting)
         # Plumbed through to _ItilaScanner; defaults gate-off, threshold 30.
         # Override via gate_timing_cost / timing_cost_max in sk_5band.json.
         self.gate_timing_cost = bool(gate_timing_cost)
         self.timing_cost_max  = float(timing_cost_max)
-        self.cw_min_khz = float(cw_min_khz)
-        self.cw_max_khz = float(cw_max_khz)
         # FT8/FT4 zone filters used when deriving per-band CW windows.
         # exclude_ft8: default True — FT8 carriers near the CW band are heavy
         #              and consistently spawn phantom bins that never decode CW.
@@ -6772,37 +6621,35 @@ class InstanceManager:
                 # center is above, inside, or below the CW band).  Falls
                 # back to the old "20-100 kHz below center" heuristic if
                 # the band isn't in the table.
-                bmin, bmax = self.cw_min_khz, self.cw_max_khz
-                skips = []
-                if bmin == 0 or center_khz < bmin - 100 or center_khz > bmax + 100:
-                    auto = _derive_cw_window(
-                        center_khz,
-                        exclude_ft8=self.exclude_ft8_freqs,
-                        exclude_ft4=self.exclude_ft4_freqs,
-                        whole_segment=self.cw_whole_segment)
-                    if auto:
-                        bmin, bmax = auto
-                        if self.cw_whole_segment:
-                            # no higher than the flat part of the span (BAND_EDGE_MARGIN), never below the old top
-                            old_hi = _derive_cw_window(center_khz, self.exclude_ft8_freqs, self.exclude_ft4_freqs)[1]
-                            flat = center_khz + self.sample_rate * (0.5 - BAND_EDGE_MARGIN) / 1000.0
-                            bmax = max(old_hi, min(bmax, flat))
-                            half = self.sample_rate / 2000.0
-                            skips = [z for z in _cw_skip_zones(bmin, bmax, self.exclude_ft8_freqs,
-                                                               self.exclude_ft4_freqs)
-                                     if z[1] >= center_khz - half and z[0] <= center_khz + half]
-                        log.info("CW window for %.0f kHz: [%.0f, %.0f] kHz "
-                                 "(ft8_excl=%s ft4_excl=%s whole_segment=%s skip=%s)",
-                                 center_khz, bmin, bmax,
-                                 self.exclude_ft8_freqs, self.exclude_ft4_freqs,
-                                 self.cw_whole_segment,
-                                 ' '.join('%.1f-%.1f' % z for z in skips) or '-')
-                    else:
-                        bmin = center_khz - 100
-                        bmax = center_khz - 20
-                        log.warning("CW window for %.0f kHz: no band-plan "
-                                    "match, using fallback [%.0f, %.0f] kHz",
-                                    center_khz, bmin, bmax)
+                skips = []   # cw_min_khz / cw_max_khz were 0 / 99999: the band plan always
+                auto = _derive_cw_window(
+                    center_khz,
+                    exclude_ft8=self.exclude_ft8_freqs,
+                    exclude_ft4=self.exclude_ft4_freqs,
+                    whole_segment=self.cw_whole_segment)
+                if auto:
+                    bmin, bmax = auto
+                    if self.cw_whole_segment:
+                        # no higher than the flat part of the span (BAND_EDGE_MARGIN), never below the old top
+                        old_hi = _derive_cw_window(center_khz, self.exclude_ft8_freqs, self.exclude_ft4_freqs)[1]
+                        flat = center_khz + self.sample_rate * (0.5 - BAND_EDGE_MARGIN) / 1000.0
+                        bmax = max(old_hi, min(bmax, flat))
+                        half = self.sample_rate / 2000.0
+                        skips = [z for z in _cw_skip_zones(bmin, bmax, self.exclude_ft8_freqs,
+                                                           self.exclude_ft4_freqs)
+                                 if z[1] >= center_khz - half and z[0] <= center_khz + half]
+                    log.info("CW window for %.0f kHz: [%.0f, %.0f] kHz "
+                             "(ft8_excl=%s ft4_excl=%s whole_segment=%s skip=%s)",
+                             center_khz, bmin, bmax,
+                             self.exclude_ft8_freqs, self.exclude_ft4_freqs,
+                             self.cw_whole_segment,
+                             ' '.join('%.1f-%.1f' % z for z in skips) or '-')
+                else:
+                    bmin = center_khz - 100
+                    bmax = center_khz - 20
+                    log.warning("CW window for %.0f kHz: no band-plan "
+                                "match, using fallback [%.0f, %.0f] kHz",
+                                center_khz, bmin, bmax)
                 self.decode_khz = _decode_span(bmin, bmax, center_khz, self.sample_rate)
                 if self.decode_khz[1] <= self.decode_khz[0]:
                     # a receiver for a band's digital dials only (6m digital at 50290 kHz): its CW
@@ -6817,7 +6664,6 @@ class InstanceManager:
                     band_min_khz=bmin,
                     band_max_khz=bmax,
                     max_bins=int(self.itila_max_bins),
-                    use_pfb=self.use_pfb_scanner,
                     valid_calls=getattr(self, 'valid_calls', None),
                     enable_caller_spotting=self.enable_caller_spotting,
                     gate_timing_cost=getattr(self, 'gate_timing_cost', False),
@@ -9269,9 +9115,9 @@ class SparkGap:
         self._set_telnet_bands()
 
         rx_sample_rate = self.cfg.get('sample_rate', 48000)
-        rates = (192000,) if self.cfg.get('use_pfb_scanner') or self.cfg.get('pfb_scanner_bands') else (48000, 96000, 192000)
-        if self.cfg.get('use_itila') and rx_sample_rate not in rates:
-            log.error("use_itila needs sample_rate in %s, got %d", rates, rx_sample_rate)
+        rates = (48000, 96000, 192000)
+        if rx_sample_rate not in rates:
+            log.error("the ITILA scanner needs sample_rate in %s, got %d", rates, rx_sample_rate)
             return False
         try:
             _select_cw_decoder(self.cfg.get('cw_decoder', 'itila2'))
@@ -9372,51 +9218,14 @@ class SparkGap:
         # ----------------------------------------------------------------
         # One InstanceManager per band
         # ----------------------------------------------------------------
-        speeds_cfg = self.cfg.get('decoder_speeds', [0, 25, 30, 35])
-        # Per-band PFB enable.  Two ways to specify:
-        #   "use_pfb_scanner": true                — all bands on PFB
-        #   "pfb_scanner_bands": ["20m", 7090000]  — listed bands on PFB (A/B test)
-        # The list accepts band names ("20m") or center Hz ints (7090000).
-        pfb_global = bool(self.cfg.get('use_pfb_scanner', False))
-        pfb_bands_raw = self.cfg.get('pfb_scanner_bands', [])
-        pfb_band_names = {str(b) for b in pfb_bands_raw}
-        pfb_band_hz    = {int(b)  for b in pfb_bands_raw if isinstance(b, int)}
-        # Per-band signal_min_snr override for PFB-using bands.  PFB has fixed
-        # channelization cost regardless of bin count — we can run lower SNR
-        # without the per-RX worker drowning the way per-bin scanners do.
-        # Falls back to the global signal_min_snr when not set.
-        pfb_min_snr = self.cfg.get('pfb_min_snr')
-        global_min_snr = float(self.cfg.get('signal_min_snr', 8.0))
-        # Per-band signal_min_snr override, keyed by center_hz as a string
-        # (JSON object keys must be strings).  Use this to raise the CFAR
-        # threshold on bands with heavy local QRM that produces phantom bins
-        # (10m birdies, etc) — observed 2026-05-25 with 229+ bins on 10m at
-        # ~1% spawn-to-CW-spot conversion.  Numeric value is dB above CFAR
-        # local-median.  Takes precedence over pfb_min_snr.
-        per_band_min_snr = self.cfg.get('per_band_min_snr', {}) or {}
         self.managers = []
         for _name, _center_hz, _rx_idx in self._band_meta:
-            use_pfb_here = (pfb_global
-                            or _name in pfb_band_names
-                            or _center_hz in pfb_band_hz)
-            min_snr_here = (float(pfb_min_snr) if (use_pfb_here and pfb_min_snr is not None)
-                            else global_min_snr)
-            # Per-band override wins if present
-            override = per_band_min_snr.get(str(_center_hz))
-            if override is None:
-                override = per_band_min_snr.get(_name)
-            if override is not None:
-                old = min_snr_here
-                min_snr_here = float(override)
-                log.info("Per-band min_snr override for %s (%d Hz): %.1f -> %.1f dB",
-                         _name, _center_hz, old, min_snr_here)
             mgr = InstanceManager(
                 sample_rate=rx_sample_rate,
                 decoder_bin=self.cfg.get('decoder_bin', './uhsdr_cw'),
                 max_instances=self.cfg.get('max_instances', 150),
-                max_channels=self.cfg.get('max_channels', None),
                 signal_timeout=self.cfg.get('signal_timeout', 90),
-                speeds=speeds_cfg,
+                speeds=[],      # was decoder_speeds [] (max_channels went with the legacy decoders)
                 bmorse_bin=self.cfg.get('bmorse_bin', None),
                 hamfist_bin=self.cfg.get('hamfist_bin', None),
                 hamfist_scp=self.cfg.get('hamfist_scp', None),
@@ -9424,21 +9233,18 @@ class SparkGap:
                 ml_min_confidence=float(self.cfg.get('ml_min_confidence', 0.7)),
                 use_dispatcher=bool(self.cfg.get('use_cpp_dispatcher', False)),
                 use_pfb_dispatcher=bool(self.cfg.get('use_cpp_pfb', False)),
-                use_itila=bool(self.cfg.get('use_itila', False)),
-                itila_ev_thresh=float(self.cfg.get('itila_ev_thresh', 2.0)),
-                itila_window_sec=float(self.cfg.get('itila_window_sec', 60.0)),
-                itila_min_snr=min_snr_here,
-                itila_max_bins=int(self.cfg.get('itila_max_bins', 200)),
-                use_pfb_scanner=use_pfb_here,
+                use_itila=True,         # was use_itila: true
+                itila_ev_thresh=ITILA_EV_THRESH,
+                itila_window_sec=ITILA_WINDOW_SEC,
+                itila_min_snr=SIGNAL_MIN_SNR,
+                itila_max_bins=ITILA_MAX_BINS,
                 valid_calls=calls,
-                cw_min_khz=float(self.cfg.get('cw_min_khz', 0)),
-                cw_max_khz=float(self.cfg.get('cw_max_khz', 99999)),
                 enable_caller_spotting=bool(self.cfg.get('enable_caller_spotting', True)),
-                gate_timing_cost=bool(self.cfg.get('gate_timing_cost', False)),
-                timing_cost_max=float(self.cfg.get('timing_cost_max', 30.0)),
-                exclude_ft8_freqs=bool(self.cfg.get('exclude_ft8_freqs', True)),
-                exclude_ft4_freqs=bool(self.cfg.get('exclude_ft4_freqs', False)),
-                cw_whole_segment=bool(self.cfg.get('cw_whole_segment', True)),
+                gate_timing_cost=True,  # was gate_timing_cost: on
+                timing_cost_max=TIMING_COST_MAX,
+                exclude_ft8_freqs=True,    # was exclude_ft8_freqs: on
+                exclude_ft4_freqs=False,   # was exclude_ft4_freqs: off
+                cw_whole_segment=True,     # was cw_whole_segment: on
             )
             self.managers.append(mgr)
         # Legacy single-manager ref
@@ -9514,8 +9320,6 @@ class SparkGap:
             why = "not supported with more than one band"
         elif not band_known(band):
             why = "unknown band %r" % (band,)
-        elif self.cfg.get('per_band_min_snr') or self.cfg.get('pfb_scanner_bands'):
-            why = "not supported with per-band settings"
         if why:
             log.info("Live change %s refused: %s", change, why)
             return reply(False, why)
@@ -10196,9 +10000,7 @@ class SparkGap:
                 # In C receiver mode, scanner has its own FFT scan — skip Python FFT
                 if not use_c:
                     fft_size = PEAK_SCAN_SAMPLES
-                    min_snr = self.cfg.get('signal_min_snr', 12)
-                    cw_min  = self.cfg.get('cw_min_khz', 0)
-                    cw_max  = self.cfg.get('cw_max_khz', 99999)
+                    min_snr = SIGNAL_MIN_SNR
 
                     for (band_name, center_hz, rx_idx), mgr in zip(self._band_meta, self.managers):
                         center_khz = center_hz / 1000
@@ -10244,9 +10046,6 @@ class SparkGap:
                         if not top:
                             log.info("  [%s] (no peaks above threshold)", band_name)
 
-                        if cw_min or cw_max < 99999:
-                            clustered = [(f, s) for f, s in clustered
-                                         if cw_min <= center_khz + f/1000 <= cw_max]
                         mgr.update_signals(clustered, center_khz)
 
             # ----------------------------------------------------------------
@@ -10655,10 +10454,8 @@ def load_config(path):
         'bands': ['20m'],
         'lna_gain': 20,
         'decoder_bin': './uhsdr_cw',
-        'decoder_speeds': [0, 25, 30, 35],
         'max_instances': 150,
         'signal_timeout': 90,
-        'signal_min_snr': 12,
         'scan_interval': 5,
         'master_scp': 'COMBINED.SCP',
         'add_calls': 'add_calls.txt',
@@ -10839,14 +10636,13 @@ class _FileDigital:
 def _monitor_hub(config, tracker, forced=False):
     """Live Monitor (cdub89/SparkGap#63): the process's one monitor; the GUI feed's picks open it.
     Split calls join into the tracker's calls and, where the config reads them, the RBN known calls.
-    None unless live_monitor is on (default off) or a replay asks for it (--monitor-khz)."""
-    if not (config.get('live_monitor') or forced):
+    None unless the GUI feed is on (was live_monitor: on with gui_feed) or a replay asks for it (--monitor-khz)."""
+    if not (_gui_feed is not None or forced):
         return None
     from itila2_monitor import MonitorHub
     hub = MonitorHub(_get_itila_lib())
     known = set(tracker.valid_calls or ())
-    if config.get('spot_validation_calls') in ('rbn', 'rbn+skcc') or config.get('itila_known_calls') == 'rbn':
-        known |= _rbn_known(config, lambda c: c in tracker.valid_calls)
+    known |= _rbn_known(config, lambda c: c in tracker.valid_calls)   # itila_known_calls rbn: always
     hub.set_known(known)
     if _gui_feed is not None:
         _gui_feed.on_monitor = hub.request
@@ -10920,61 +10716,41 @@ def run_file_mode(args, config):
             f.seek(chunk_size, 1)
 
     log.info("File: %d ch, %d Hz, %d-bit", file_channels, file_rate, file_bits)
-    rates = (192000,) if config.get('use_pfb_scanner') or config.get('pfb_scanner_bands') else (48000, 96000, 192000)
-    if config.get('use_itila') and file_rate not in rates:
-        sys.exit(f"use_itila needs a recording at {rates} Hz, got {file_rate}")
+    rates = (48000, 96000, 192000)
+    if file_rate not in rates:
+        sys.exit(f"the ITILA scanner needs a recording at {rates} Hz, got {file_rate}")
     try:
         _select_cw_decoder(config.get('cw_decoder', 'itila2'))
         _set_known_calls(config)
     except (ValueError, RuntimeError) as e:
         sys.exit(str(e))
 
-    speeds = config.get('decoder_speeds', [0, 25, 30, 35])
     manager = InstanceManager(
         sample_rate=file_rate,
         decoder_bin=config.get('decoder_bin', './uhsdr_cw'),
         max_instances=config.get('max_instances', 150),
-        max_channels=config.get('max_channels', None),
         signal_timeout=9999,  # don't kill during file processing
-        speeds=speeds,
+        speeds=[],      # was decoder_speeds [] (max_channels went with the legacy decoders)
         bmorse_bin=config.get('bmorse_bin'),
         ml_model_path=config.get('ml_model'),
         ml_min_confidence=float(config.get('ml_min_confidence', 0.7)),
         use_dispatcher=bool(config.get('use_cpp_dispatcher', False)),
         use_pfb_dispatcher=bool(config.get('use_cpp_pfb', False)),
-        use_itila=bool(config.get('use_itila', False)),
-        itila_ev_thresh=float(config.get('itila_ev_thresh', 2.0)),
-        itila_window_sec=float(config.get('itila_window_sec', 60.0)),
-        # Match live mode: use config values for itila_min_snr / max_bins /
-        # use_pfb_scanner instead of letting the InstanceManager defaults
-        # (8.0, 200, False) silently apply. Pre-fix divergence documented
-        # in feedback_file_vs_live_config_divergence.md.
-        itila_min_snr=float(config.get('signal_min_snr', 12)),
-        itila_max_bins=int(config.get('itila_max_bins', 200)),
-        use_pfb_scanner=bool(config.get('use_pfb_scanner', False)),
+        use_itila=True,         # was use_itila: true
+        itila_ev_thresh=ITILA_EV_THRESH,
+        itila_window_sec=ITILA_WINDOW_SEC,
+        itila_min_snr=SIGNAL_MIN_SNR,
+        itila_max_bins=ITILA_MAX_BINS,
         valid_calls=calls,  # required for the SCP-bias path in extractor
-        cw_min_khz=float(config.get('cw_min_khz', 0)),
-        cw_max_khz=float(config.get('cw_max_khz', 99999)),
         enable_caller_spotting=bool(config.get('enable_caller_spotting', True)),
-        exclude_ft8_freqs=bool(config.get('exclude_ft8_freqs', True)),
-        exclude_ft4_freqs=bool(config.get('exclude_ft4_freqs', False)),
-        cw_whole_segment=bool(config.get('cw_whole_segment', True)),
-        gate_timing_cost=bool(config.get('gate_timing_cost', False)),
-        timing_cost_max=float(config.get('timing_cost_max', 30.0)),
+        exclude_ft8_freqs=True,    # was exclude_ft8_freqs: on
+        exclude_ft4_freqs=False,   # was exclude_ft4_freqs: off
+        cw_whole_segment=True,     # was cw_whole_segment: on
+        gate_timing_cost=True,     # was gate_timing_cost: on
+        timing_cost_max=TIMING_COST_MAX,
     )
 
     center_khz = args.center_khz
-    cw_min = float(config.get('cw_min_khz', 0))
-    cw_max = float(config.get('cw_max_khz', 99999))
-    if cw_min > 0 and (center_khz < cw_min - 100 or center_khz > cw_max + 100):
-        log.warning("Center freq %.0f kHz is outside config band limits %.0f-%.0f kHz — "
-                    "overriding to center ±100 kHz", center_khz, cw_min, cw_max)
-        cw_min = center_khz - 100
-        cw_max = center_khz - 20
-        config['cw_min_khz'] = cw_min
-        config['cw_max_khz'] = cw_max
-        manager.cw_min_khz = cw_min
-        manager.cw_max_khz = cw_max
     all_spots = []
     chunk_sec = 300  # 5-minute chunks
     _start_gui_feed(config, [(f"{center_khz:.0f} kHz", center_khz * 1000.0)], file_rate, [manager])
@@ -11018,7 +10794,7 @@ def run_file_mode(args, config):
         scan_i = samples[0::2] if file_channels == 2 else samples
         scan_q = samples[1::2] if file_channels == 2 else np.zeros_like(samples)
 
-    min_snr = config.get('signal_min_snr', 8)
+    min_snr = SIGNAL_MIN_SNR
 
     # Always use high-resolution FFT for signal detection (23 Hz bins vs PFB 250 Hz).
     # PFB has 10 dB less per-bin SNR than FFT, so it misses weak stations.
@@ -11356,9 +11132,6 @@ def main():
         config['telnet_port'] = args.port
     if args.local_port:
         config['telnet_local_port'] = args.local_port
-    if config.get('use_itila') and float(config.get('itila_window_sec', 60.0)) > 75:
-        sys.exit("itila_window_sec must be <= 75 (ITILA decode buffer); set it in the config")
-
     if args.file:
         sys.exit(run_file_mode(args, config))
     else:

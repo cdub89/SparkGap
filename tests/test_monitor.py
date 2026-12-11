@@ -269,14 +269,18 @@ def test_a_call_the_windows_copied_corrects_the_monitor() -> None:
     assert hub._shown(["DE KF9VY"], 1.0) == (0, "DE KF9VY")
 
 
-def test_live_monitor_is_off_by_default() -> None:
-    """No monitor without live_monitor (a pick is then ignored); --monitor-khz forces one."""
+def test_live_monitor_is_on_with_the_gui_feed(monkeypatch) -> None:
+    """No monitor without the GUI feed (a pick is then ignored); --monitor-khz forces one."""
+    import types
+
     import sparkgap
 
     class Tracker:
         valid_calls: set[str] = set()
 
+    monkeypatch.setattr(sparkgap, "_rbn_known", lambda config, keep=None: set())
+    monkeypatch.setattr(sparkgap, "_gui_feed", None)
     assert sparkgap._monitor_hub({}, Tracker()) is None
-    assert sparkgap._monitor_hub({"live_monitor": False}, Tracker()) is None
-    assert sparkgap._monitor_hub({"live_monitor": True}, Tracker()) is not None
     assert sparkgap._monitor_hub({}, Tracker(), forced=True) is not None
+    monkeypatch.setattr(sparkgap, "_gui_feed", types.SimpleNamespace())
+    assert sparkgap._monitor_hub({}, Tracker()) is not None
