@@ -92,6 +92,7 @@ def test_monitor_commits_each_word_once() -> None:
     if not hasattr(dec, "itila2_stream_step"):
         pytest.skip("libitila2.so has no itila2_stream_step")
     mon = Monitor(lib, h, dec, ev_thresh=1.5)
+    assert len(lib.itila_sc_monitor_read.argtypes) == 6     # two envelopes, by the library
     assert mon.open(TONE_HZ / 1000.0)
     i, q = _keyed_iq(seconds=40.0)
     block = FS // 10

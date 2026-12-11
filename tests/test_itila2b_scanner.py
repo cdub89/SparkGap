@@ -42,11 +42,29 @@ def test_loader_creates_the_itila2b_scanner(monkeypatch: pytest.MonkeyPatch) -> 
     sc.free()
 
 
+@pytest.mark.parametrize("decoder", ["itila2b", "itila2"])
+def test_scanner_designs_the_filters_only_where_they_are_taken(
+        decoder: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """_ItilaScanner designs no Butterworth (SOS) filters for itila2b's scanner; itila2's get both."""
+    import scipy.signal
+    got: list[tuple[object, object]] = []
+    monkeypatch.setattr(sparkgap, "_scanner_lib_path", sparkgap._SCANNER_LIBS[decoder])
+    monkeypatch.setattr(sparkgap, "_get_itila_scanner", lambda *a: got.append(a[-2:]))
+    monkeypatch.setattr(sparkgap, "_get_itila_lib", lambda: None)
+    if decoder == "itila2b":
+        monkeypatch.setattr(scipy.signal, "butter", lambda *a, **k: pytest.fail("butter called"))
+    sparkgap._ItilaScanner(SAMPLE_RATE, CENTER_HZ / 1000.0)
+    if decoder == "itila2b":
+        assert got == [(None, None)]
+    else:
+        assert [(np.shape(a), np.shape(b)) for a, b in got] == [((3, 6), (3, 6))]
+
+
 def test_monitor_reads_the_narrow_arm_alone() -> None:
     """The Live Monitor on itila2b: one 100 Hz arm, read without a 200 Hz envelope, copies "RN"."""
     from test_scanner_fft_front import CENTER, FS, _keyed_iq
 
-    from itila2_monitor import NARROW_ARM, Monitor
+    from itila2_monitor import Monitor
 
     dec_path = _LIB.parent / "libitila2b.so"
     if not dec_path.exists():
@@ -61,7 +79,8 @@ def test_monitor_reads_the_narrow_arm_alone() -> None:
     h = lib.itila_sc_create(FS, CENTER, 64, 12.0, WINDOW_SAMPLES, ENERGY_WIN, 50.0,
                             14_000_000.0, 14_070_000.0)
     assert h
-    mon = Monitor(lib, h, ct.CDLL(str(dec_path)), ev_thresh=1.5, arms=NARROW_ARM)
+    mon = Monitor(lib, h, ct.CDLL(str(dec_path)), ev_thresh=1.5)
+    assert len(lib.itila_sc_monitor_read.argtypes) == 5     # one envelope, by the library
     assert mon.open(14_028_063.0 / 1000.0)
     i, q = _keyed_iq(seconds=30.0)
     block, feed = FS // 10, 960

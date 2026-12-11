@@ -2716,7 +2716,7 @@ def _itila_extract_cq_call(text, valid_calls=None):
 _itila_lib = None
 _ITILA_LIBS = {'itila': './libitila.so', 'itila2': './libitila2.so', 'itila2b': './libitila2b.so'}
 _itila_lib_path = _ITILA_LIBS['itila']
-# Each decoder runs with its own scanner: itila with itila_scanner.c, itila2 with itila2_scanner.c.
+# Each decoder runs with its own scanner: itila with itila_scanner.c, itila2 with itila2_scanner.c, itila2b with itila2b_scanner.c.
 _SCANNER_LIBS = {'itila': './libitila_scanner.so', 'itila2': './libitila2_scanner.so',
                  'itila2b': './libitila2b_scanner.so'}
 _scanner_lib_path = _SCANNER_LIBS['itila']
@@ -2862,7 +2862,7 @@ def _word_snr_db(config):
     return float(v) if v else None
 
 
-# ScDecodeResult (itila_scanner.c, itila2_scanner.c, RESULT_SIZE in hpsdr_fast.c): f_hz 0, snr 8, wpm 16,
+# ScDecodeResult (itila_scanner.c, itila2_scanner.c, itila2b_scanner.c, RESULT_SIZE in hpsdr_fast.c): f_hz 0, snr 8, wpm 16,
 # snr500 20, text 24..279, cost 280, n_words 288, word_snr 289..303 (one signed dB a word, -128 none)
 RESULT_SIZE = 304
 WORD_SNR_MAX = 15
@@ -4438,17 +4438,18 @@ DECODE_RESULTS_MAX = 256   # ScDecodeResults per itila_sc_decode_ready call
 
 
 class _ItilaScanner:
-    """Band-wide ITILA channelizer — thin Python wrapper over libitila_scanner.so.
+    """Band-wide ITILA channelizer: thin Python wrapper over the cw_decoder's scanner library.
 
-    The full pipeline (FFT energy scan, bin spawn, mix+decimate+IIR+envelope,
-    200 Hz accumulation) runs in C.  Python only calls itila_feed() on ready
-    windows and routes spots.
+    The full pipeline (FFT energy scan, bin spawn, mix+FIR-decimate+envelope,
+    200 Hz accumulation, decode) runs in C.  Python takes the decoded windows
+    (itila_sc_decode_ready, or the C worker's poll) and routes spots.
 
     Pipeline per bin per block (C):
-      192/96/48 kHz IQ → FFT scan → spawn → mix DC → 16/8/4:1 → IIR 100/200 Hz
-                → |z| → 60:1 → 200 Hz accum → window ready
+      192/96/48 kHz IQ → FFT scan → spawn → mix DC → FIR-decimate (100/200 Hz paths)
+                → |z| → FIR-decimate → 200 Hz accum → window ready → itila_feed()
+      itila2b: one envelope and decode, the 100 Hz path.
     Python:
-      window ready → itila_feed() → callsign → collect()
+      decoded window → callsign → collect()
     """
 
     def __init__(self, sample_rate, center_khz, ev_thresh=ITILA_EV_THRESH,
@@ -4460,14 +4461,13 @@ class _ItilaScanner:
         self.valid_calls = valid_calls or set()
         self.enable_caller_spotting = bool(enable_caller_spotting)
         # ggmorse-inspired confidence gate on segmentation quality
-        # (added 2026-05-14). Off by default; flip on to drop calls whose
+        # (added 2026-05-14). On by default: drops calls whose
         # ITILA timing-cost exceeds timing_cost_max. Validated against
         # B1_seg2: cost <= 30 = zero in-key loss, kills ~11% of garbage
         # incl. structural 3-char M5M-class. Always logged regardless of
         # the gate flag so we can observe distributions in production.
         self.gate_timing_cost = bool(gate_timing_cost)
         self.timing_cost_max  = float(timing_cost_max)
-        from scipy.signal import butter
         self.ev_thresh       = ev_thresh
         self._window_sec     = window_sec
 
@@ -4477,8 +4477,11 @@ class _ItilaScanner:
         self._window_samples = int(window_sec * self._envelope_rate)
 
         fs_pcm = DECODER_RATE  # 12000 Hz
-        sos_100 = butter(6, 100.0 / (fs_pcm / 2.0), btype='low', output='sos')
-        sos_200 = butter(6, 200.0 / (fs_pcm / 2.0), btype='low', output='sos')
+        sos_100 = sos_200 = None   # itila2b's scanner takes no IIR (SOS) arguments
+        if _scanner_lib_path != _SCANNER_LIBS['itila2b']:
+            from scipy.signal import butter
+            sos_100 = butter(6, 100.0 / (fs_pcm / 2.0), btype='low', output='sos').astype(np.float64)
+            sos_200 = butter(6, 200.0 / (fs_pcm / 2.0), btype='low', output='sos').astype(np.float64)
 
         # f_hz -> bin state (text, pending spots); the C scanner owns the decoder handles
         self._bins = {}
@@ -4491,7 +4494,7 @@ class _ItilaScanner:
             self._window_samples, 4096,
             grid_hz,
             band_min_khz * 1000.0, band_max_khz * 1000.0,
-            sos_100.astype(np.float64), sos_200.astype(np.float64),
+            sos_100, sos_200,
         )
 
         # Set up C decode loop — decoder handles managed by scanner
@@ -9514,11 +9517,11 @@ class SparkGap:
 
             # Process decode results — poll from C worker's result buffer.
             # ScDecodeResult is RESULT_SIZE bytes; must match RESULT_SIZE in hpsdr_fast.c and
-            # ScDecodeResult in itila_scanner.c and itila2_scanner.c.
+            # ScDecodeResult in itila_scanner.c, itila2_scanner.c and itila2b_scanner.c.
             if use_c and getattr(self, '_worker_started', False):
                 import ctypes as _ct
                 result_size = RESULT_SIZE
-                max_poll = 256    # the whole result ring (RESULT_MAX): a window's two paths are never split across polls
+                max_poll = 256    # the whole result ring (RESULT_MAX): a window's paths are never split across polls
                 if not hasattr(self, '_poll_buf'):
                     self._poll_buf = _ct.create_string_buffer(result_size * max_poll)
                 poll_buf = self._poll_buf
@@ -10208,8 +10211,8 @@ def _monitor_hub(config, tracker, forced=False):
     None unless the GUI feed is on (was live_monitor: on with gui_feed) or a replay asks for it (--monitor-khz)."""
     if not (_gui_feed is not None or forced):
         return None
-    from itila2_monitor import ARMS, NARROW_ARM, MonitorHub
-    hub = MonitorHub(_get_itila_lib(), ARMS if _two_paths else NARROW_ARM)
+    from itila2_monitor import MonitorHub
+    hub = MonitorHub(_get_itila_lib())
     known = set(tracker.valid_calls or ())
     known |= _rbn_known(config, lambda c: c in tracker.valid_calls)   # itila_known_calls rbn: always
     hub.set_known(known)
