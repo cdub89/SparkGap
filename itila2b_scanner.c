@@ -371,7 +371,7 @@ struct ItilaSc {
     /* Worker pool for process_bins (itila_sc_set_threads).  Bin k goes to
      * stripe k % n_threads; stripe 0 runs on the calling thread. */
     int      n_threads;
-    int      dec_threads;   /* itila_sc_set_decode_threads: bins decoded at once by decode_ready; 1 = serial */
+    int      dec_threads;   /* itila_sc_set_decode_threads: bins decoded at once by decode_ready; 1 = the calling thread only */
     /* itila2_parallel_decode's pool: dec_threads - 1 threads made once, so each keeps its decoder scratch;
      * dec_call holds one decode_ready_parallel at a time (it owns dec_jobs and dec_buf) */
     pthread_t dec_workers[SC_MAX_THREADS];
@@ -1310,8 +1310,8 @@ int itila_sc_set_threads(ItilaSc *sc, int n)
     return started;
 }
 
-/* itila2_parallel_decode: decode_ready decodes up to n bins at once (1, the default, is the serial
- * loop).  Each bin's two paths stay on one thread, in order; separate bins share nothing (every decoder
+/* itila2_parallel_decode: decode_ready decodes up to n bins at once (1, the default, decodes on the
+ * calling thread alone).  Each bin's two paths stay on one thread, in order; separate bins share nothing (every decoder
  * handle owns its state and result buffer).  Returns the count set. */
 static void *dec_pool_worker(void *arg);
 static void stop_dec_workers(ItilaSc *sc);
@@ -2046,139 +2046,12 @@ _Static_assert(sizeof(ScDecodeResult) == 304, "ScDecodeResult: RESULT_SIZE in hp
 
 static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results);
 
+/* Every ready window, decoded in rounds by the calling thread plus dec_threads - 1 pool threads. */
 int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                            ScDecodeResult *results, int max_results) {
     if (!sc->dec_create || !sc->dec_feed) return 0;
     if (window_samples <= 0 || window_samples > SC_ENV_CAP) return 0;
-    if (__atomic_load_n(&sc->dec_threads, __ATOMIC_ACQUIRE) > 1)
-        return decode_ready_parallel(sc, window_samples, results, max_results);
-
-    /* Heap-allocated env-copy buffer.  VLA on stack would also work
-     * (window_samples is typically 12000 -> 96 KB), but with up to 8
-     * per-RX decode threads each in this function, we'd hit pthread
-     * stack limits at unusual window sizes.  One heap allocation per
-     * call is negligible relative to the dec_feed cost. */
-    double *env_local = (double *)malloc((size_t)window_samples * sizeof(double));
-    if (!env_local) return 0;
-    pthread_mutex_lock(&sc->lock);
-    double *pow_local = NULL;     /* itila2_snr_decoder: this window's power on one path; none: plain decode */
-    if (sc->pow && sc->dec_feed_pow && sc->dec_get_mark_pow)
-        pow_local = (double *)malloc((size_t)window_samples * sizeof(double));
-    int n_results = 0;
-
-    for (int bi = 0; bi < SC_MAX_BINS && n_results < max_results; bi++) {
-        ScBin *b = &sc->bins[bi];
-        if (!b->active || b->env_n < window_samples) continue;
-
-        /* Lazily create decoder handles */
-        if (!b->h100) b->h100 = sc->dec_create(200, 100.0);
-        if (!b->h200) b->h200 = sc->dec_create(200, 200.0);
-
-        while (b->env_n >= window_samples && n_results < max_results) {
-            /* Snapshot bin state for result emission (b->snr_db, b->f_hz)
-             * before we release the lock; the drain thread may update
-             * these during the unlock window.  f_khz derived from the
-             * SAME per-iteration snapshot so dec_feed and the emitted
-             * result agree on the frequency even if a future code path
-             * mutates b->f_hz mid-iteration (e.g. fine-tuning toward
-             * carrier offset).  Squelch caught this latent inconsistency
-             * in pre-deploy review 2026-05-24. */
-            double snr_local = b->snr_db;
-            double f_hz_local = b->f_hz;
-            double f_khz = f_hz_local / 1000.0;
-            void *handles[2] = { b->h100, b->h200 };
-
-            /* Mark bin in-decode so the eviction sites in feed_iq won't
-             * free our captured handles during the unlock window. */
-            b->in_decode = 1;
-
-            int bin_evicted = 0;
-            int r_first = n_results;          /* this window's results, for the shared SNR below */
-            double n0 = sc->n0;
-            for (int p = 0; p < 2; p++) {
-                if (!handles[p]) continue;
-                if (n_results >= max_results) break;
-
-                /* Copy env data to local buffer while under lock - drain
-                 * thread will be writing to b->env100/env200 during the
-                 * unlock window and we can't have dec_feed see torn data. */
-                double *src = (p == 0) ? b->env100 : b->env200;
-                memcpy(env_local, src, (size_t)window_samples * sizeof(double));
-                if (pow_local)
-                    pow_take(&sc->pow[bi], p, window_samples, pow_local);
-
-                /* Release scanner lock for the expensive dec_feed call.
-                 * Pre-fix this was held across 400 bins x 2 paths x ~30ms
-                 * each = ~24 s lockout, causing the IQ ring to overflow
-                 * (feedback_bin_saturation_ceiling.md, 2026-04-26).  With
-                 * the lock released drain can run scanner_feed concurrently. */
-                pthread_mutex_unlock(&sc->lock);
-                const char *raw = pow_local
-                    ? sc->dec_feed_pow(handles[p], env_local, pow_local, window_samples, f_khz, sc->ev_thresh)
-                    : sc->dec_feed(handles[p], env_local, window_samples, f_khz, sc->ev_thresh);
-                double snr500 = pow_local
-                    ? itila_sc_snr_from_power(sc->dec_get_mark_pow(handles[p]), n0, p) : NAN;
-                signed char wdb[WDB_MAX];
-                int n_wdb = pow_local ? word_db(sc, handles[p], n0, p, wdb) : 0;
-                double cost = sc->dec_get_last_cost
-                              ? sc->dec_get_last_cost(handles[p])
-                              : 999.0;
-                int wpm = (int)(sc->dec_get_wpm(handles[p]) + 0.5);
-                pthread_mutex_lock(&sc->lock);
-
-                /* After re-locking: bin must still be active (in_decode
-                 * guard above prevents eviction, but defensive check
-                 * doesn't hurt). */
-                if (!b->active) { bin_evicted = 1; break; }
-
-                if (raw && raw[0]) {
-                    ScDecodeResult *r = &results[n_results];
-                    r->f_hz = f_hz_local;
-                    r->snr  = snr_local;
-                    r->wpm  = wpm;
-                    r->snr500 = (float)snr500;
-                    r->cost = cost;
-                    int len = strlen(raw);
-                    if (len > 255) len = 255;
-                    memcpy(r->text, raw, len);
-                    r->text[len] = '\0';
-                    /* Trim trailing whitespace */
-                    while (len > 0 && (r->text[len-1] == ' ' || r->text[len-1] == '\n'))
-                        r->text[--len] = '\0';
-                    r->n_words = (unsigned char)n_wdb;
-                    memcpy(r->word_snr, wdb, (size_t)n_wdb);
-                    if (len > 0) n_results++;
-                }
-            }
-
-            /* itila2_snr_decoder: a path without a reading takes the other path's (the 200 Hz one first) */
-            float shared = NAN;
-            for (int k = n_results - 1; k >= r_first; k--)
-                if (isfinite(results[k].snr500)) { shared = results[k].snr500; break; }
-            for (int k = r_first; k < n_results; k++)
-                if (!isfinite(results[k].snr500)) results[k].snr500 = shared;
-
-            /* Clear in-decode under lock before shifting envelope or
-             * exiting this bin.  Eviction can resume on this bin
-             * afterward if it's stale. */
-            b->in_decode = 0;
-            if (bin_evicted) break;
-
-            /* Shift envelope buffer - drain window_samples.  Drain may
-             * have appended more samples during the unlock window, so
-             * we use the CURRENT b->env_n, not a pre-unlock cache. */
-            int rem = b->env_n - window_samples;
-            if (rem < 0) rem = 0;  /* defensive - shouldn't happen */
-            memmove(b->env100, b->env100 + window_samples, rem * sizeof(double));
-            if (sc->pow) pow_shift(&sc->pow[b - sc->bins], window_samples);
-            memmove(b->env200, b->env200 + window_samples, rem * sizeof(double));
-            b->env_n = rem;
-        }
-    }
-    pthread_mutex_unlock(&sc->lock);
-    free(env_local);
-    free(pow_local);
-    return n_results;
+    return decode_ready_parallel(sc, window_samples, results, max_results);
 }
 
 /* One ready window of one bin, decoded off the lock by decode_ready_parallel. */
@@ -2271,11 +2144,11 @@ static void stop_dec_workers(ItilaSc *sc)
     sc->dec_stop = 0;
 }
 
-/* decode_ready with dec_threads > 1.  In rounds: under the lock take one ready window from each of up
- * to 2 x dec_threads bins (the copies the serial loop takes path by path), mark them in_decode, release
- * the lock and decode them on the pool (the calling thread included); then, locked again, post the
- * results in bin order and shift each bin's envelope as the serial loop does.  A bin with more than one
- * window waiting gets the next one in the next round. */
+/* decode_ready, in rounds: under the lock take one ready window from each of up to 2 x dec_threads
+ * bins, mark them in_decode, release the lock and decode them on the pool (the calling thread
+ * included; dec_threads 1 is the calling thread alone); then, locked again, post the results in bin
+ * order and shift each bin's envelope.  A bin with more than one window waiting gets the next one in
+ * the next round. */
 static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult *results, int max_results)
 {
     const int win = window_samples;
@@ -2365,7 +2238,7 @@ static int decode_ready_parallel(ItilaSc *sc, int window_samples, ScDecodeResult
                 r->cost = j->cost[p];
                 memcpy(r->text, j->text[p], sizeof(r->text));
             }
-            float shared = NAN;          /* as the serial loop: a path without a reading takes the other's */
+            float shared = NAN;          /* itila2_snr_decoder: a path without a reading takes the other's */
             for (int q = n_results - 1; q >= r_first; q--)
                 if (isfinite(results[q].snr500)) { shared = results[q].snr500; break; }
             for (int q = r_first; q < n_results; q++)
