@@ -51,7 +51,7 @@
 
 #define WPM_MIN      8.0      /* the sender model's speed range (WX7V: real CW never above 35) */
 #define WPM_MAX      35.0
-#define DMAX         400      /* 2 s: longest timed mark or gap; a longer silence is idle */
+#define DTAB         1024     /* samples: the duration tables' length (memory only; idle_len is the timing) */
 #define DMIN         2        /* samples: shortest mark or gap */
 #define N_CLS        5
 enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
@@ -61,7 +61,9 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 #define PRIOR_N      3.0
 #define SD_LO        0.10     /* log-normal spread limits */
 #define SD_HI        0.45
-#define WORD_IDLE_X  6.0      /* a gap over this many letter gaps is idle time, not a word gap */
+#define WORD_IDLE_X  6.0      /* a gap over this many of the sender's letter gaps is idle time, not a word gap:
+                               * 2.6 standard word gaps.  Nothing longer is timed, and idle ends a gated stretch,
+                               * so both follow the sender's speed (2 s and 1.5 s fixed before) */
 #define FIT_ITERS    5        /* refits per start */
 #define GE_MIN       (-0.92)  /* log 0.4: no element gap centre under 0.4 dit (the heaviest fist measured,
                                * WX7V's sideswiper, sends 0.6 to 0.8) */
@@ -86,7 +88,6 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 /* Gates */
 #define SEP_MIN       2.3     /* key-down this many sigmas over key-up, or no CW: the two-level fit of noise
                                * alone gives 1.5 to 2.2, weak ARRL copy 3.3 and up (stage dumps, 2026-12-10) */
-#define GATE_GAP      300     /* 1.5 s of silence bounds a gated stretch */
 #define GATE_RATE_MIN 300.0   /* nats per second a stretch must earn (gate_stretches): noise beside a strong
                                * signal earns 80 to 260, weak ARRL copy 480 and up (stage dumps, 2026-12-10) */
 
@@ -141,7 +142,8 @@ typedef struct {
     int    n_wsegs;
     model_t models[MAX_OVERS];                   /* the model each over was read with */
     int    n_models;
-    double lp[N_CLS][DMAX + 1];
+    double lp[N_CLS][DTAB + 1];
+    int    idle;                                 /* idle_len of the model lp was made for */
     int8_t marks[MAX_ENV];
     beam_state_t beam[MAX_BEAM], next[MAX_BEAM];
     char   text[MAX_TEXT];
@@ -334,13 +336,13 @@ static double token_prior(const itila_state_t *st, const char *txt) {
 
 /* ------------------------------------------------------------------ scratch */
 
-static double g_logd[DMAX + 1];                 /* log d, d = 1..DMAX: written once, then read only */
+static double g_logd[DTAB + 1];                 /* log d, d = 1..DTAB: written once, then read only */
 static _Thread_local scratch_t *tl_scratch;
 static pthread_key_t scratch_key;
 static pthread_once_t scratch_once = PTHREAD_ONCE_INIT;
 static int scratch_key_ok;
 static void scratch_init(void) {
-    for (int d = 1; d <= DMAX; d++) g_logd[d] = log((double)d);
+    for (int d = 1; d <= DTAB; d++) g_logd[d] = log((double)d);
     scratch_key_ok = pthread_key_create(&scratch_key, free) == 0;
 }
 
@@ -375,11 +377,19 @@ static void model_start(model_t *m, double dit, int start) {
     for (int c = 0; c < N_CLS; c++) { m->mu[c] = log(dit * STARTS[start][c]); m->sd[c] = SD0[c]; }
 }
 
-/* Log duration density of every class, with its weight; a word gap is not charged for being long. */
+/* Samples beyond which a silence (or a key-down) is idle under m, not timed. */
+static int idle_len(const model_t *m) {
+    double d = WORD_IDLE_X * exp(m->mu[C_GL]);
+    return d > DTAB ? DTAB : d < 2 * DMIN ? 2 * DMIN : (int)d;
+}
+
+/* Log duration density of every class up to idle_len, with its weight; a word gap is not charged
+ * for being long. */
 static void dur_table(scratch_t *sc, const model_t *m) {
+    sc->idle = idle_len(m);
     for (int c = 0; c < N_CLS; c++) {
         double k = LOG_W[c] - log(m->sd[c]);
-        for (int d = 1; d <= DMAX; d++) {
+        for (int d = 1; d <= sc->idle; d++) {
             double z = (g_logd[d] - m->mu[c]) / m->sd[c];
             if (c == C_GW && z > 0.0) z = 0.0;
             sc->lp[c][d] = d < DMIN ? NEG : k - 0.5 * z * z - g_logd[d];
@@ -410,7 +420,7 @@ static int find_edges(scratch_t *sc, const over_t *ov, int no, int n, int *e_at)
 
 /* Best keying of edges [e0, e1] under m: marks and gaps alternate, each a run of whole stretches
  * that starts and ends on its own sign (a gap may also start or end the range on a mark's sign:
- * a carrier cut by the window); a gap longer than DMAX is idle; a gap at either end of the range
+ * a carrier cut by the window); a gap longer than idle_len is idle; a gap at either end of the range
  * is cut short, so it costs nothing and takes the class of the nearest centre.  Fills out[], *n_out;
  * returns the score (LLR of the marks plus the log duration densities). */
 static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *out, int *n_out) {
@@ -418,15 +428,16 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
     const int *P = sc->epos;
     const double *cs = sc->cs;
     double *bm = sc->bm, *bs = sc->bs;
-    const double lp_idle = sc->lp[C_GW][DMAX];
+    const int idle_d = sc->idle;
+    const double lp_idle = sc->lp[C_GW][idle_d];
     bm[e0] = bs[e0] = 0.0;
-    int idle_p = e0 - 1, idle_i = -1;          /* edges up to idle_p are over DMAX back; the best of them */
+    int idle_p = e0 - 1, idle_i = -1;          /* edges up to idle_p are over idle_d back; the best of them */
     double idle_v = NEG;
     for (int j = e0 + 1; j <= e1; j++) {
         int pj = P[j], last_sgn = sc->esgn[j - 1];
         double best = NEG; int bi = -1, bc = 0;
         if (last_sgn) {                                         /* a mark ends here */
-            for (int i = j - 1; i >= e0 && pj - P[i] <= DMAX; i--) {
+            for (int i = j - 1; i >= e0 && pj - P[i] <= idle_d; i--) {
                 int d = pj - P[i];
                 if (!sc->esgn[i] || d < DMIN || bs[i] <= NEG) continue;
                 double base = bs[i] + cs[pj] - cs[P[i]];
@@ -438,7 +449,7 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
         bm[j] = best; sc->pm_i[j] = bi; sc->pm_c[j] = (int8_t)bc;
         best = NEG; bi = -1; bc = C_GE;
         if (!last_sgn || j == e1) {                             /* a gap ends here */
-            for (int i = j - 1; i >= e0 && pj - P[i] <= DMAX; i--) {
+            for (int i = j - 1; i >= e0 && pj - P[i] <= idle_d; i--) {
                 int d = pj - P[i];
                 if ((sc->esgn[i] && i != e0) || d < DMIN || bm[i] <= NEG) continue;
                 double base = bm[i];
@@ -454,7 +465,7 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
                     if (v > best) { best = v; bi = i; bc = c; }
                 }
             }
-            while (idle_p + 1 < j && pj - P[idle_p + 1] > DMAX) {
+            while (idle_p + 1 < j && pj - P[idle_p + 1] > idle_d) {
                 idle_p++;
                 if ((!sc->esgn[idle_p] || idle_p == e0) && bm[idle_p] > idle_v) { idle_v = bm[idle_p]; idle_i = idle_p; }
             }
@@ -485,9 +496,10 @@ static void refit(const seg_t *segs, int n, const model_t *m0, model_t *m) {
     for (int c = 0; c < N_CLS; c++) {
         double sum = 0.0, sq = 0.0; int k = 0;
         double idle = m0->mu[C_GL] + log(WORD_IDLE_X);
+        int idle_d = idle_len(m0);
         for (int i = 1; i < n - 1; i++) {
             int d = segs[i].b - segs[i].a;
-            if (segs[i].cls != c || d >= DMAX) continue;
+            if (segs[i].cls != c || d >= idle_d) continue;
             double x = log((double)d);
             if (c == C_GW && x >= idle) continue;
             sum += x; sq += x * x; k++;
@@ -713,7 +725,8 @@ static double fit_levels(scratch_t *sc, int a, int b) {
 
 /* Log duration density of one segment under m (dur_table's value). */
 static double seg_lp(const model_t *m, int c, int d) {
-    if (d > DMAX) d = DMAX;
+    int idle_d = idle_len(m);
+    if (d > idle_d) d = idle_d;
     if (d < 1) d = 1;
     double z = (g_logd[d] - m->mu[c]) / m->sd[c];
     if (c == C_GW && z > 0.0) z = 0.0;
@@ -723,7 +736,7 @@ static double seg_lp(const model_t *m, int c, int d) {
 /* The likelier class of a mark or a gap of d samples under m. */
 static int best_class(const model_t *m, int mark, int d) {
     int c0 = mark ? C_DIT : C_GE, c1 = mark ? C_DAH : C_GW, best = c0;
-    if (!mark && d > DMAX) return C_GW;
+    if (!mark && d > idle_len(m)) return C_GW;
     for (int c = c0 + 1; c <= c1; c++)
         if (seg_lp(m, c, d) > seg_lp(m, best, d)) best = c;
     return best;
@@ -743,7 +756,7 @@ static void append_seg(const scratch_t *sc, seg_t *dst, int *n, seg_t g) {
     dst[(*n)++] = g;
 }
 
-/* Keying between silences of GATE_GAP must earn GATE_RATE_MIN nats per second of its length from
+/* Keying between idle silences (idle_len) must earn GATE_RATE_MIN nats per second of its length from
  * the model that read it (mark LLR plus duration densities): real copy earns hundreds, noise
  * keyed by chance little or less than nothing; and it must hold dits and dahs both
  * (ONE_CLASS_MARKS).  Failing stretches become silence. */
@@ -757,7 +770,7 @@ static void gate_stretches(scratch_t *sc, seg_t *segs, int n) {
         int n_dit = 0, n_dah = 0;
         for (; j < n; j++) {
             int d = segs[j].b - segs[j].a;
-            if (segs[j].cls >= C_GE && d >= GATE_GAP) break;
+            if (segs[j].cls >= C_GE && d > idle_len(&sc->models[segs[j].mdl])) break;
             if (segs[j].cls < C_GE) {
                 score += sc->cs[segs[j].b] - sc->cs[segs[j].a];
                 last = j;
@@ -916,7 +929,7 @@ static void beam_text(const itila_state_t *st, scratch_t *sc, int i0, int i1) {
         int c0 = mark ? C_DIT : C_GE, c1 = mark ? C_DAH : C_GW;
         double ll[N_CLS], top = NEG;
         for (int c = c0; c <= c1; c++) {
-            ll[c] = d > DMAX ? (c == C_GW ? 0.0 : NEG) : sc->lp[c][d < 1 ? 1 : d];
+            ll[c] = d > sc->idle ? (c == C_GW ? 0.0 : NEG) : sc->lp[c][d < 1 ? 1 : d];
             if (ll[c] > top) top = ll[c];
         }
         int keep = 0, only = c0;
