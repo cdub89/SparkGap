@@ -334,6 +334,7 @@ struct ItilaSc {
     /* run_scan work buffers and Blackman window, made once instead of per scan */
     FftPlan plan_scan;
     double *scan_win, *scan_re, *scan_im, *scan_psd;
+    double *scan_pw;       /* linear power per FFT bin, scan_psd before dB */
     ScPeak *scan_peaks;
 
     int    n_bins;
@@ -472,14 +473,14 @@ static double kth_smallest(double *a, int n, int k)
 /* itila2_snr_decoder: the band's noise density from one scan. FFT bin power of white noise is
  * exponential with mean sigma^2 * sum(w^2), so the SC_NOISE_PCT percentile over the decode span
  * (busy bins sit above it) divided by -ln(1 - pct) is that mean; density = sigma^2 / fs. Caller holds sc->lock. */
-static void noise_update(ItilaSc *sc, const double *re, const double *im, int N, double bin_hz)
+static void noise_update(ItilaSc *sc, int N, double bin_hz)
 {
     int m = 0;
     for (int k = 0; k < N; k++) {
         int kk = k < N / 2 ? k : k - N;
         double f_abs = sc->center_hz + kk * bin_hz;
         if (abs(kk) <= 2 || f_abs < sc->band_min_hz || f_abs > sc->band_max_hz) continue;   /* DC, out of span */
-        sc->scan_pow[m++] = re[k]*re[k] + im[k]*im[k];
+        sc->scan_pow[m++] = sc->scan_pw[k];
     }
     if (m < 64 || sc->sum_w2 <= 0.0) return;
     double q = kth_smallest(sc->scan_pow, m, m * SC_NOISE_PCT / 100);
@@ -500,13 +501,15 @@ static inline __attribute__((always_inline)) void scan_fft(ItilaSc *sc, const do
     fft_exec(&sc->plan_scan, re, im);
 }
 
-/* Power spectrum in dB into sc->scan_psd. */
+/* Power spectrum into sc->scan_pw, and in dB into sc->scan_psd. */
 static inline __attribute__((always_inline)) void scan_psd_db(ItilaSc *sc, int N)
 {
     const double *re = sc->scan_re, *im = sc->scan_im;
-    double *psd = sc->scan_psd;
-    for (int k = 0; k < N; k++)
-        psd[k] = 10.0 * log10(re[k]*re[k] + im[k]*im[k] + 1e-20);
+    double *pw = sc->scan_pw, *psd = sc->scan_psd;
+    for (int k = 0; k < N; k++) {
+        pw[k] = re[k]*re[k] + im[k]*im[k];
+        psd[k] = 10.0 * log10(pw[k] + 1e-20);
+    }
 }
 
 /* CFAR peaks of the PSD into sc->scan_peaks; returns their count. Caller holds sc->lock. */
@@ -758,7 +761,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc)
     int N = sc->energy_win;
     double bin_hz = (double)sc->sample_rate / N;
 
-    if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
+    if (sc->scan_pow) noise_update(sc, N, bin_hz);
     int np = scan_cfar_peaks(sc, N, bin_hz);
     ScPeak *peaks = sc->scan_peaks;
     qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
@@ -1531,8 +1534,9 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
     sc->scan_re  = (double *)malloc((size_t)energy_win * sizeof(double));
     sc->scan_im  = (double *)malloc((size_t)energy_win * sizeof(double));
     sc->scan_psd = (double *)malloc((size_t)energy_win * sizeof(double));
+    sc->scan_pw  = (double *)malloc((size_t)energy_win * sizeof(double));
     sc->scan_peaks = malloc((size_t)energy_win * sizeof(ScPeak));
-    if (!sc->scan_win || !sc->scan_re || !sc->scan_im || !sc->scan_psd || !sc->scan_peaks ||
+    if (!sc->scan_win || !sc->scan_re || !sc->scan_im || !sc->scan_psd || !sc->scan_pw || !sc->scan_peaks ||
         !fft_plan_init(&sc->plan_scan, energy_win)) {
         itila_sc_free(sc); return NULL;
     }
@@ -1580,7 +1584,7 @@ void itila_sc_free(ItilaSc *sc)
     free(sc->scan_pow);
     free(sc->scan_i);
     free(sc->scan_q);
-    free(sc->scan_win); free(sc->scan_re); free(sc->scan_im); free(sc->scan_psd); free(sc->scan_peaks);
+    free(sc->scan_win); free(sc->scan_re); free(sc->scan_im); free(sc->scan_psd); free(sc->scan_pw); free(sc->scan_peaks);
     fft_plan_free(&sc->plan_scan);
     front_free(sc);
     free(sc);
