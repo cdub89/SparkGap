@@ -48,56 +48,72 @@
 #define MAX_BEAM     64       /* working beam before pruning */
 #define MAX_TEXTS    32       /* hypotheses kept */
 #define MAX_WORD_POW 64
+#define STREAM_TAIL  64       /* samples of a monitor step's end kept to find it in the next step's window */
 
-#define WPM_MIN      8.0      /* the sender model's speed range (WX7V: real CW never above 35) */
+/* The decoder's speed range, a design limit (WX7V: everyday CW is never above 35 WPM; the decoder's
+ * ceiling is 35).  Letting OVER_MARKS dits carry a model past it was tried 2026-12-11: no scored
+ * character changed and the nets' unmatched text grew 13 to 30% (models fitted to key clicks). */
+#define WPM_MIN      8.0
 #define WPM_MAX      35.0
-#define DMAX         400      /* 2 s: longest timed mark or gap; a longer silence is idle */
+#define DTAB         1024     /* samples: the duration tables' length (memory only; idle_len is the timing) */
 #define DMIN         2        /* samples: shortest mark or gap */
 #define N_CLS        5
 enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
 
-/* Sender model priors (step 1, cdub89/SparkGap#82): standard ratios hold a class until its
- * own durations outweigh PRIOR_N of them. */
-#define PRIOR_N      3.0
-#define SD_LO        0.10     /* log-normal spread limits */
-#define SD_HI        0.45
-#define WORD_IDLE_X  6.0      /* a gap over this many letter gaps is idle time, not a word gap */
-#define FIT_ITERS    5        /* refits per start */
-#define GE_MIN       (-0.92)  /* log 0.4: no element gap centre under 0.4 dit (the heaviest fist measured,
-                               * WX7V's sideswiper, sends 0.6 to 0.8) */
-#define CLS_STEP     0.47     /* log 1.6: a dah over a dit, a letter gap over an element gap, a word gap over
-                               * a letter gap, at least; the classes stay in order */
-#define N_BANK       2        /* models carried per handle (both sides of a QSO) */
-#define OVER_MARKS   25       /* an over with fewer marks does not replace a carried model */
+/* Where each constant below comes from: [def] Morse's definition, [derived] from another constant
+ * or the model, [measured] on recordings (which ones), [itila2] carried over, [guess] a round figure
+ * never fitted.  A [measured] or [guess] value has been tested only on the itila2b-baseline set. */
 
-/* Overs */
-#define BLK          100      /* 0.5 s level blocks */
-#define BLK_PCT      90.0     /* a block's key-down level */
-#define ACT_X        6.0      /* a block this many times the noise (20th percentile) holds a signal */
-#define OVER_GAP_BLK 3        /* 1.5 s of quiet blocks ends an over */
-#define LEVEL_JUMP   4.0      /* 12 dB level step, two blocks running: another sender */
-#define REST_MIN_BLK 4        /* a quiet stretch of 2 s or more is fitted on its own */
-#define SIG_MIN_BLK  4        /* a signal over has 2 s of signal blocks; a shorter burst is fitted with the quiet around it */
-#define ELEM_FLOOR   0.25     /* an element down to a quarter of its block's level (12 dB) is scaled by its own height */
-#define ELEM_MIN     4        /* samples: shorter than this is a spike, not an element */
-#define ELEM_PCT     80.0     /* an element's height: this percentile of its samples, not one spike */
-#define EM_ITERS     12
+/* Sender model priors: standard ratios hold a class until its own durations outweigh PRIOR_N. */
+#define PRIOR_N      3.0      /* [guess] pseudo-counts behind a class's prior centre and spread */
+#define SD_LO        0.10     /* [guess] log-normal spread limits: 10% (a keyer) to 45% */
+#define SD_HI        0.45
+#define WORD_IDLE_X  6.0      /* [guess] a gap over this many of the sender's letter gaps is idle time, not a word
+                               * gap: 2.6 standard word gaps.  Nothing longer is timed, and idle ends a gated
+                               * stretch, so both follow the sender's speed (2 s and 1.5 s fixed before) */
+#define FIT_ITERS    5        /* [guess] refits per start; a fit stops sooner when its score stops rising */
+#define GE_MIN       (-0.92)  /* [measured] log 0.4: no element gap centre under 0.4 dit; the heaviest fist
+                               * measured, WX7V's sideswiper (selftx2), sends 0.6 to 0.8 */
+#define CLS_STEP     0.47     /* [guess] log 1.6, about two prior spreads: a dah over a dit, a letter gap over an
+                               * element gap, a word gap over a letter gap, at least; the classes stay in order */
+#define N_BANK       2        /* [def] models carried per handle: the two sides of a QSO */
+#define OVER_MARKS   25       /* [derived] marks before an over is read with, and carries, a model of its own: about
+                               * 24 gaps, 7 of them letter gaps (0.30), twice PRIOR_N for the scarcest class fitted */
+
+/* Overs.  These times and ratios are about the level (fading, who is sending), not the keying, so
+ * they do not follow the sender's speed. */
+#define BLK          100      /* [guess] 0.5 s level blocks: several elements at any speed in range */
+#define BLK_PCT      90.0     /* [guess] a block's key-down level: CW is key-down for over a tenth of a block */
+#define ACT_X        6.0      /* [guess] a block whose level is this many times the noise (the window's 20th
+                               * percentile) holds a signal; noise alone gives 3.2 (Rayleigh, 90th over 20th) */
+#define OVER_GAP_BLK 3        /* [guess] 1.5 s of quiet blocks ends an over */
+#define LEVEL_JUMP   4.0      /* [guess] a 12 dB level step, two blocks running, is another sender */
+#define REST_MIN_BLK 4        /* [guess] a quiet stretch of 2 s or more is fitted on its own */
+#define SIG_MIN_BLK  4        /* [guess] a signal over has 2 s of signal blocks; a shorter burst is fitted with
+                               * the quiet around it */
+#define ELEM_FLOOR   (1.0 / LEVEL_JUMP)   /* [derived] an element within LEVEL_JUMP of its block's level is this
+                               * sender's, and is scaled by its own height */
+#define ELEM_MIN     ((int)(0.6 * BAYES_RATE / WPM_MAX) + 1)   /* [derived] samples: over half the shortest dit
+                               * (4); anything shorter is a spike, not an element */
+#define ELEM_PCT     80.0     /* [itila2] an element's height: this percentile of its samples (HALF_EDGE_PCT) */
+#define EM_ITERS     12       /* [guess] two-level fit iterations */
 
 /* Gates */
-#define SEP_MIN       2.3     /* key-down this many sigmas over key-up, or no CW: the two-level fit of noise
-                               * alone gives 1.5 to 2.2, weak ARRL copy 3.3 and up (stage dumps, 2026-12-10) */
-#define GATE_GAP      300     /* 1.5 s of silence bounds a gated stretch */
-#define GATE_RATE_MIN 300.0   /* nats per second a stretch must earn (gate_stretches): noise beside a strong
-                               * signal earns 80 to 260, weak ARRL copy 480 and up (stage dumps, 2026-12-10) */
-
-#define ONE_CLASS_MARKS 20    /* a stretch of this many marks ... */
-#define ONE_CLASS_FRAC  0.05  /* ... with under this share of dits, or of dahs, is not text: only E I S H 5
-                               * or T M O 0 would read so (key clicks beside a strong signal, pulse trains) */
+#define SEP_MIN       2.3     /* [measured] key-down this many sigmas over key-up, or no CW: the two-level fit
+                               * of noise alone gives 1.5 to 2.2, weak ARRL copy 3.3 and up (stage dumps of
+                               * selftx2, qso1210, two SSN nets and the synthetic ARRL IQ files, 2026-12-10) */
+#define GATE_RATE_MIN 300.0   /* [measured] nats per second a stretch must earn (gate_stretches): noise beside a
+                               * strong signal earns 80 to 260, weak ARRL copy 480 and up (the same dumps);
+                               * itila2's SEG_RATE_MIN is 300 too, on its own evidence scale, by coincidence */
+#define ONE_CLASS_MARKS 20    /* [derived] a stretch of this many marks ... */
+#define ONE_CLASS_FRAC  0.05  /* ... with under this share of dits, or of dahs, is not text: only E I S H 5 or
+                               * T M O 0 would read so, and 20 marks of text are all dits 6 times in a million
+                               * (0.55 to the 20th); key clicks beside a strong signal and pulse trains are */
 
 /* Text */
-#define BRANCH       3.0      /* keep a class within this many nats of the best */
-#define TOKEN_PRIOR  2.0      /* log bonus for a callsign-shaped token or a common word */
-#define SYM_BAD      2.0      /* log penalty for a symbol that is no character */
+#define BRANCH       3.0      /* [itila2] keep a class within this many nats of the best (GAP_BRANCH) */
+#define TOKEN_PRIOR  2.0      /* [itila2] log bonus for a callsign-shaped token or a common word */
+#define SYM_BAD      2.0      /* [itila2] log penalty for a symbol that is no character */
 #define KNOWN_LEN    12
 #define KNOWN_MIN_LEN 4
 
@@ -105,15 +121,15 @@ enum { C_DIT, C_DAH, C_GE, C_GL, C_GW };
  * element and letter gaps from the sender's centres, in COST_SD log units.  Clean keying is under 10,
  * noise over 30 (the Python gate's default limit); 999 when too little was timed or the marks are
  * all dits or all dahs. */
-#define COST_SCALE   10.0
-#define COST_SD      0.22
+#define COST_SCALE   10.0     /* [guess] puts clean keying under 10 */
+#define COST_SD      0.22     /* [derived] the prior spread of a mark (SD0) */
 #define COST_MIN_N   5
 #define NO_COST      999.0
 
 #define NEG          (-1e18)
 
 typedef struct { double mu[N_CLS], sd[N_CLS]; } model_t;
-typedef struct { int cls, a, b, mdl; } seg_t;          /* class, [a, b) in window samples, model index */
+typedef struct { int16_t a, b; int8_t cls, mdl; } seg_t;   /* [a, b) in window samples, class, model index */
 typedef struct { int a, b; double level; } over_t;
 
 typedef struct {
@@ -124,8 +140,11 @@ typedef struct {
 
 #define MAX_OVERS 64
 
-/* Per-thread decode scratch: written before it is read within one call, so one set serves
- * every handle the thread decodes. */
+/* Memory, one rule.  The handle (itila_state_t) owns everything that outlives a call: the carry,
+ * the sender models, the results.  The calling thread's scratch (scratch_t, scratch_get) owns
+ * everything a call writes and then reads: it carries nothing from one call to the next, so one
+ * set serves every handle the thread decodes; the library allocates it at the thread's first
+ * decode and frees it when the thread exits. */
 typedef struct {
     double raw[MAX_ENV], y[MAX_ENV], pw[MAX_ENV], llr[MAX_ENV], cs[MAX_ENV + 1], tmp[MAX_ENV];
     int    epos[MAX_ENV + 2];                    /* LLR zero crossings of the over in hand */
@@ -138,8 +157,8 @@ typedef struct {
     int    n_wsegs;
     model_t models[MAX_OVERS];                   /* the model each over was read with */
     int    n_models;
-    double lp[N_CLS][DMAX + 1];
-    double logd[DMAX + 1];
+    double lp[N_CLS][DTAB + 1];
+    int    idle;                                 /* idle_len of the model lp was made for */
     int8_t marks[MAX_ENV];
     beam_state_t beam[MAX_BEAM], next[MAX_BEAM];
     char   text[MAX_TEXT];
@@ -151,13 +170,14 @@ typedef struct {
     double *carry_env;          /* CARRY_MAX: envelope after the last committed word */
     double *carry_pow;          /* CARRY_MAX, allocated by the first itila_feed_pow */
     int    carry_n;
-    const double *pow_in;       /* the new window's power during an itila_feed_pow call */
     model_t bank[N_BANK];       /* sender models carried, newest last */
     int    n_bank;
     char   result_buf[RESULT_BUF];
     double last_wpm, last_cost, last_mark_pow;
     double word_pow[MAX_WORD_POW];
     int    n_word_pow;
+    double stream_tail[STREAM_TAIL];    /* monitor: the end of the last step's window */
+    int    stream_have, stream_fresh;   /* a tail is kept; samples since the models were last fitted */
     char  *words;               /* monitor: words heard in this QSO, "\nW1\nW2\n" */
     double words_bonus;
 } itila_state_t;
@@ -333,50 +353,66 @@ static double token_prior(const itila_state_t *st, const char *txt) {
 
 /* ------------------------------------------------------------------ scratch */
 
+static double g_logd[DTAB + 1];                 /* log d, d = 1..DTAB: written once, then read only */
 static _Thread_local scratch_t *tl_scratch;
 static pthread_key_t scratch_key;
-static pthread_once_t scratch_key_once = PTHREAD_ONCE_INIT;
+static pthread_once_t scratch_once = PTHREAD_ONCE_INIT;
 static int scratch_key_ok;
-static void scratch_key_make(void) { scratch_key_ok = pthread_key_create(&scratch_key, free) == 0; }
+static void scratch_init(void) {
+    for (int d = 1; d <= DTAB; d++) g_logd[d] = log((double)d);
+    scratch_key_ok = pthread_key_create(&scratch_key, free) == 0;
+}
 
-/* This thread's scratch, freed when the thread exits; NULL when out of memory. */
-static scratch_t *get_scratch(void) {
-    scratch_t *sc = tl_scratch;
-    if (sc) return sc;
-    sc = (scratch_t *)malloc(sizeof *sc);
+/* The calling thread's scratch, NULL when out of memory.  *owned: no thread-exit hook could be
+ * made (no key left), so this one is the call's own and scratch_put frees it. */
+static scratch_t *scratch_get(int *owned) {
+    *owned = 0;
+    if (tl_scratch) return tl_scratch;
+    if (pthread_once(&scratch_once, scratch_init) != 0) return NULL;
+    scratch_t *sc = (scratch_t *)malloc(sizeof *sc);
     if (!sc) return NULL;
-    sc->logd[0] = 0.0;
-    for (int d = 1; d <= DMAX; d++) sc->logd[d] = log((double)d);
-    tl_scratch = sc;
-    if (pthread_once(&scratch_key_once, scratch_key_make) == 0 && scratch_key_ok)
-        pthread_setspecific(scratch_key, sc);
+    if (scratch_key_ok && pthread_setspecific(scratch_key, sc) == 0) tl_scratch = sc;
+    else *owned = 1;
     return sc;
 }
 
+static void scratch_put(scratch_t *sc, int owned) { if (owned) free(sc); }
+
 /* ------------------------------------------------------------------ sender model */
 
+/* [guess] Prior spreads (log): dit, dah, element, letter, word gap; set for the step 1 prototype. */
 static const double SD0[N_CLS] = { 0.22, 0.22, 0.30, 0.25, 0.35 };
-/* Log class weights: of marks 0.55 dits, 0.45 dahs; of gaps 0.60 element, 0.30 letter, 0.10 word. */
+/* [guess] Log class weights, round figures near English text in Morse (about 3 elements a character,
+ * 5 characters a word): of marks 0.55 dits, 0.45 dahs; of gaps 0.60 element, 0.30 letter, 0.10 word. */
 static const double LOG_W[N_CLS] = { -0.5978370008, -0.7985076962, -0.5108256238, -1.2039728043, -2.3025850930 };
-/* Cold starts, in dits: standard, wide (light fist: long element gaps), tight (heavy fist). */
+/* Cold starts, in dits: [def] standard; [measured] wide, a light fist (K3ECT's straight key, qso1210:
+ * element gaps 2 to 2.5 dits); [measured] tight, a heavy fist (WX7V's sideswiper, selftx2: 0.6 to 0.8). */
 #define N_STARTS 3
 static const double STARTS[N_STARTS][N_CLS] = {
     { 1.0, 3.0, 1.0, 3.0, 7.0 }, { 1.0, 3.3, 2.0, 5.0, 11.0 }, { 1.0, 3.0, 0.6, 2.5, 6.0 } };
-#define N_GRID 8
-static const double GRID_WPM[N_GRID] = { 10, 12, 14, 17, 20, 24, 28, 33 };
+#define N_GRID 9
+static const double GRID_WPM[N_GRID] = { WPM_MIN, 10, 12, 14, 17, 20, 24, 28, 33 };   /* 33: its refit reaches WPM_MAX */
 
 static void model_start(model_t *m, double dit, int start) {
     for (int c = 0; c < N_CLS; c++) { m->mu[c] = log(dit * STARTS[start][c]); m->sd[c] = SD0[c]; }
 }
 
-/* Log duration density of every class, with its weight; a word gap is not charged for being long. */
+/* Samples beyond which a silence (or a key-down) is idle under m, not timed. */
+static int idle_len(const model_t *m) {
+    double d = WORD_IDLE_X * exp(m->mu[C_GL]);
+    return d > DTAB ? DTAB : d < 2 * DMIN ? 2 * DMIN : (int)d;
+}
+
+/* Log duration density of every class up to idle_len, with its weight; a word gap is not charged
+ * for being long. */
 static void dur_table(scratch_t *sc, const model_t *m) {
+    sc->idle = idle_len(m);
     for (int c = 0; c < N_CLS; c++) {
         double k = LOG_W[c] - log(m->sd[c]);
-        for (int d = 1; d <= DMAX; d++) {
-            double z = (sc->logd[d] - m->mu[c]) / m->sd[c];
+        for (int d = 1; d <= sc->idle; d++) {
+            double z = (g_logd[d] - m->mu[c]) / m->sd[c];
             if (c == C_GW && z > 0.0) z = 0.0;
-            sc->lp[c][d] = d < DMIN ? NEG : k - 0.5 * z * z - sc->logd[d];
+            sc->lp[c][d] = d < DMIN ? NEG : k - 0.5 * z * z - g_logd[d];
         }
         sc->lp[c][0] = NEG;
     }
@@ -404,7 +440,7 @@ static int find_edges(scratch_t *sc, const over_t *ov, int no, int n, int *e_at)
 
 /* Best keying of edges [e0, e1] under m: marks and gaps alternate, each a run of whole stretches
  * that starts and ends on its own sign (a gap may also start or end the range on a mark's sign:
- * a carrier cut by the window); a gap longer than DMAX is idle; a gap at either end of the range
+ * a carrier cut by the window); a gap longer than idle_len is idle; a gap at either end of the range
  * is cut short, so it costs nothing and takes the class of the nearest centre.  Fills out[], *n_out;
  * returns the score (LLR of the marks plus the log duration densities). */
 static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *out, int *n_out) {
@@ -412,15 +448,16 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
     const int *P = sc->epos;
     const double *cs = sc->cs;
     double *bm = sc->bm, *bs = sc->bs;
-    const double lp_idle = sc->lp[C_GW][DMAX];
+    const int idle_d = sc->idle;
+    const double lp_idle = sc->lp[C_GW][idle_d];
     bm[e0] = bs[e0] = 0.0;
-    int idle_p = e0 - 1, idle_i = -1;          /* edges up to idle_p are over DMAX back; the best of them */
+    int idle_p = e0 - 1, idle_i = -1;          /* edges up to idle_p are over idle_d back; the best of them */
     double idle_v = NEG;
     for (int j = e0 + 1; j <= e1; j++) {
         int pj = P[j], last_sgn = sc->esgn[j - 1];
         double best = NEG; int bi = -1, bc = 0;
         if (last_sgn) {                                         /* a mark ends here */
-            for (int i = j - 1; i >= e0 && pj - P[i] <= DMAX; i--) {
+            for (int i = j - 1; i >= e0 && pj - P[i] <= idle_d; i--) {
                 int d = pj - P[i];
                 if (!sc->esgn[i] || d < DMIN || bs[i] <= NEG) continue;
                 double base = bs[i] + cs[pj] - cs[P[i]];
@@ -432,12 +469,12 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
         bm[j] = best; sc->pm_i[j] = bi; sc->pm_c[j] = (int8_t)bc;
         best = NEG; bi = -1; bc = C_GE;
         if (!last_sgn || j == e1) {                             /* a gap ends here */
-            for (int i = j - 1; i >= e0 && pj - P[i] <= DMAX; i--) {
+            for (int i = j - 1; i >= e0 && pj - P[i] <= idle_d; i--) {
                 int d = pj - P[i];
                 if ((sc->esgn[i] && i != e0) || d < DMIN || bm[i] <= NEG) continue;
                 double base = bm[i];
                 if (i == e0 || j == e1) {                       /* cut by the range: its length is not known */
-                    double x = sc->logd[d];
+                    double x = g_logd[d];
                     int c = x >= m->mu[C_GW] || x - m->mu[C_GL] > m->mu[C_GW] - x ? C_GW
                           : x - m->mu[C_GE] > m->mu[C_GL] - x ? C_GL : C_GE;
                     if (base > best) { best = base; bi = i; bc = c; }
@@ -448,7 +485,7 @@ static double viterbi(scratch_t *sc, int e0, int e1, const model_t *m, seg_t *ou
                     if (v > best) { best = v; bi = i; bc = c; }
                 }
             }
-            while (idle_p + 1 < j && pj - P[idle_p + 1] > DMAX) {
+            while (idle_p + 1 < j && pj - P[idle_p + 1] > idle_d) {
                 idle_p++;
                 if ((!sc->esgn[idle_p] || idle_p == e0) && bm[idle_p] > idle_v) { idle_v = bm[idle_p]; idle_i = idle_p; }
             }
@@ -479,9 +516,10 @@ static void refit(const seg_t *segs, int n, const model_t *m0, model_t *m) {
     for (int c = 0; c < N_CLS; c++) {
         double sum = 0.0, sq = 0.0; int k = 0;
         double idle = m0->mu[C_GL] + log(WORD_IDLE_X);
+        int idle_d = idle_len(m0);
         for (int i = 1; i < n - 1; i++) {
             int d = segs[i].b - segs[i].a;
-            if (segs[i].cls != c || d >= DMAX) continue;
+            if (segs[i].cls != c || d >= idle_d) continue;
             double x = log((double)d);
             if (c == C_GW && x >= idle) continue;
             sum += x; sq += x * x; k++;
@@ -503,14 +541,16 @@ static void refit(const seg_t *segs, int n, const model_t *m0, model_t *m) {
     if (m->mu[C_GW] < m->mu[C_GL] + CLS_STEP) m->mu[C_GW] = m->mu[C_GL] + CLS_STEP;
 }
 
-/* Fit edges [e0, e1]: the carried models and, with cold, the three starts at the dit whose
- * standard model scores best, each refitted while its score rises.  Leaves the winner in *best
- * and its keying in sc->seg_best; returns its score. */
-static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank, int cold,
+/* Fit edges [e0, e1].  With learn (always when nothing is carried): the carried models and the three
+ * starts at the dit whose standard model scores best, each refitted while its score rises.
+ * Without: the carried models as they are.  Leaves the winner in *best and its keying in
+ * sc->seg_best; returns its score. */
+static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank, int learn,
                   model_t *best, int *n_best) {
     model_t cand[N_STARTS + N_BANK + 1];
     int nc = 0;
-    if (cold || n_bank == 0) {
+    if (n_bank == 0) learn = 1;
+    if (learn) {
         double dit = 1.2 * BAYES_RATE / 20.0, top = NEG;
         int n;
         for (int g = 0; g < N_GRID; g++) {
@@ -528,7 +568,7 @@ static double fit(scratch_t *sc, int e0, int e1, const model_t *bank, int n_bank
         model_t m = cand[c];
         int n, n2;
         double s = viterbi(sc, e0, e1, &m, sc->seg_a, &n);
-        for (int it = 0; it < FIT_ITERS && s > NEG; it++) {
+        for (int it = 0; learn && it < FIT_ITERS && s > NEG; it++) {
             model_t m2;
             refit(sc->seg_a, n, &m, &m2);
             double s2 = viterbi(sc, e0, e1, &m2, sc->seg_b, &n2);
@@ -706,20 +746,21 @@ static double fit_levels(scratch_t *sc, int a, int b) {
 }
 
 /* Log duration density of one segment under m (dur_table's value). */
-static double seg_lp(const scratch_t *sc, const model_t *m, int c, int d) {
-    if (d > DMAX) d = DMAX;
+static double seg_lp(const model_t *m, int c, int d) {
+    int idle_d = idle_len(m);
+    if (d > idle_d) d = idle_d;
     if (d < 1) d = 1;
-    double z = (sc->logd[d] - m->mu[c]) / m->sd[c];
+    double z = (g_logd[d] - m->mu[c]) / m->sd[c];
     if (c == C_GW && z > 0.0) z = 0.0;
-    return LOG_W[c] - log(m->sd[c]) - 0.5 * z * z - sc->logd[d];
+    return LOG_W[c] - log(m->sd[c]) - 0.5 * z * z - g_logd[d];
 }
 
 /* The likelier class of a mark or a gap of d samples under m. */
-static int best_class(const scratch_t *sc, const model_t *m, int mark, int d) {
+static int best_class(const model_t *m, int mark, int d) {
     int c0 = mark ? C_DIT : C_GE, c1 = mark ? C_DAH : C_GW, best = c0;
-    if (!mark && d > DMAX) return C_GW;
+    if (!mark && d > idle_len(m)) return C_GW;
     for (int c = c0 + 1; c <= c1; c++)
-        if (seg_lp(sc, m, c, d) > seg_lp(sc, m, best, d)) best = c;
+        if (seg_lp(m, c, d) > seg_lp(m, best, d)) best = c;
     return best;
 }
 
@@ -731,13 +772,13 @@ static void append_seg(const scratch_t *sc, seg_t *dst, int *n, seg_t g) {
         seg_t *p = &dst[*n - 1];
         p->b = g.b;
         p->mdl = g.mdl;
-        p->cls = best_class(sc, &sc->models[p->mdl], p->cls < C_GE, p->b - p->a);
+        p->cls = best_class(&sc->models[p->mdl], p->cls < C_GE, p->b - p->a);
         return;
     }
     dst[(*n)++] = g;
 }
 
-/* Keying between silences of GATE_GAP must earn GATE_RATE_MIN nats per second of its length from
+/* Keying between idle silences (idle_len) must earn GATE_RATE_MIN nats per second of its length from
  * the model that read it (mark LLR plus duration densities): real copy earns hundreds, noise
  * keyed by chance little or less than nothing; and it must hold dits and dahs both
  * (ONE_CLASS_MARKS).  Failing stretches become silence. */
@@ -751,13 +792,13 @@ static void gate_stretches(scratch_t *sc, seg_t *segs, int n) {
         int n_dit = 0, n_dah = 0;
         for (; j < n; j++) {
             int d = segs[j].b - segs[j].a;
-            if (segs[j].cls >= C_GE && d >= GATE_GAP) break;
+            if (segs[j].cls >= C_GE && d > idle_len(&sc->models[segs[j].mdl])) break;
             if (segs[j].cls < C_GE) {
                 score += sc->cs[segs[j].b] - sc->cs[segs[j].a];
                 last = j;
                 if (segs[j].cls == C_DIT) n_dit++; else n_dah++;
             }
-            score += seg_lp(sc, &sc->models[segs[j].mdl], segs[j].cls, d);
+            score += seg_lp(&sc->models[segs[j].mdl], segs[j].cls, d);
         }
         double len = (segs[last].b - segs[i].a) / (double)BAYES_RATE;
         double rate = score / (len > 0.1 ? len : 0.1);
@@ -771,8 +812,10 @@ static void gate_stretches(scratch_t *sc, seg_t *segs, int n) {
 /* Decode sc->raw[0, n).  Evidence over by over; one sender model for the window (the carried
  * models raced against cold starts); an over with OVER_MARKS marks, where the window holds more
  * than one over, is read again with a model of its own; then the gate.  The window's keying is
- * left in sc->wsegs and the models in sc->models.  Returns 1, 0 when the window shows no CW. */
-static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thresh) {
+ * left in sc->wsegs and the models in sc->models.  Without learn (the Live Monitor, between fits)
+ * the models carried read the window as they are and none is carried from it.  Returns 1, 0 when
+ * the window shows no CW. */
+static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thresh, int learn) {
     over_t ov[MAX_OVERS];
     int e_at[MAX_OVERS + 1];
     double noise;
@@ -796,7 +839,7 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     for (int t = 0; t < n; t++) sc->cs[t + 1] = sc->cs[t] + sc->llr[t];
     int E = find_edges(sc, ov, no, n, e_at), ns;
     model_t mw;
-    double score = fit(sc, 0, E, st->bank, st->n_bank, 1, &mw, &ns);
+    double score = fit(sc, 0, E, st->bank, st->n_bank, learn, &mw, &ns);
     if (score < ev_thresh || ns == 0) return 0;
     memcpy(sc->wsegs, sc->seg_best, (size_t)ns * sizeof(seg_t));
     sc->n_wsegs = ns;
@@ -817,7 +860,7 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
             if (ov[o].level >= 0.0 && marks >= OVER_MARKS && sc->n_models < MAX_OVERS) {
                 model_t mo;
                 int nso;
-                double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, 1, &mo, &nso);
+                double so = fit(sc, e_at[o], e_at[o + 1], cand, nc, learn, &mo, &nso);
                 if (so > NEG && nso > 0) {
                     sc->models[sc->n_models] = mo;
                     for (int i = 0; i < nso; i++) {
@@ -850,6 +893,7 @@ static int decode_window(itila_state_t *st, scratch_t *sc, int n, double ev_thre
     memcpy(sc->wsegs, sc->wtmp, (size_t)nw * sizeof(seg_t));
     sc->n_wsegs = nw;
     if (!total) return 0;
+    if (!learn) return 1;                       /* read with the models carried: nothing new to carry */
     /* A lone model with an empty bank is carried whatever its marks; otherwise a model is carried
      * only when its sender was read OVER_MARKS times.  With one model the loop runs once, so the
      * bank is as counted here. */
@@ -910,7 +954,7 @@ static void beam_text(const itila_state_t *st, scratch_t *sc, int i0, int i1) {
         int c0 = mark ? C_DIT : C_GE, c1 = mark ? C_DAH : C_GW;
         double ll[N_CLS], top = NEG;
         for (int c = c0; c <= c1; c++) {
-            ll[c] = d > DMAX ? (c == C_GW ? 0.0 : NEG) : sc->lp[c][d < 1 ? 1 : d];
+            ll[c] = d > sc->idle ? (c == C_GW ? 0.0 : NEG) : sc->lp[c][d < 1 ? 1 : d];
             if (ll[c] > top) top = ll[c];
         }
         int keep = 0, only = c0;
@@ -1062,43 +1106,36 @@ void itila_free(itila_t h) {
     free(st);
 }
 
-/* Text of the window up to its last word gap; the envelope after it is kept and decoded with the
- * next window.  "" when the window shows no CW. */
-const char *itila_feed(itila_t h, const double *envelope, int n, double freq_khz, double ev_thresh) {
-    itila_state_t *st = (itila_state_t *)h;
-    (void)freq_khz;
-    st->result_buf[0] = '\0';
-    st->last_mark_pow = NAN;
-    st->last_cost = NO_COST;
-    st->n_word_pow = 0;
-    scratch_t *sc = get_scratch();
+/* itila_feed and itila_feed_pow: pow NULL or the window's linear power. */
+static void feed(itila_state_t *st, scratch_t *sc, const double *envelope, const double *pow, int n,
+                 double ev_thresh) {
     int carry = st->carry_n;
     st->carry_n = 0;
-    if (!sc || n < st->sample_rate || n > MAX_ENV) return st->result_buf;
+    if (n < st->sample_rate || n > MAX_ENV) return;
     if (carry + n > MAX_ENV) carry = 0;
     memcpy(sc->raw, st->carry_env, (size_t)carry * sizeof(double));
     for (int i = 0; i < n; i++) sc->raw[carry + i] = is_num(envelope[i]) ? envelope[i] : 0.0;
-    if (st->pow_in) {
+    if (pow) {
         memcpy(sc->pw, st->carry_pow, (size_t)carry * sizeof(double));
-        memcpy(sc->pw + carry, st->pow_in, (size_t)n * sizeof(double));
+        memcpy(sc->pw + carry, pow, (size_t)n * sizeof(double));
     }
     n += carry;
-    if (!decode_window(st, sc, n, ev_thresh)) return st->result_buf;
+    if (!decode_window(st, sc, n, ev_thresh, 1)) return;
 
     int cut = commit_cut(sc, n);
     st->carry_n = n - cut;
     memcpy(st->carry_env, sc->raw + cut, (size_t)st->carry_n * sizeof(double));
-    if (st->pow_in) memcpy(st->carry_pow, sc->pw + cut, (size_t)st->carry_n * sizeof(double));
+    if (pow) memcpy(st->carry_pow, sc->pw + cut, (size_t)st->carry_n * sizeof(double));
     int i1 = 0;
     while (i1 < sc->n_wsegs && sc->wsegs[i1].b <= cut) i1++;    /* a gap across the cut ends the text */
     beam_text(st, sc, 0, i1);
-    if (!sc->text[0]) return st->result_buf;
+    if (!sc->text[0]) return;
 
     int last_mdl = 0;
     for (int i = 0; i < i1; i++) if (sc->wsegs[i].cls < C_GE) last_mdl = sc->wsegs[i].mdl;
     st->last_wpm = model_wpm(&sc->models[last_mdl]);
     st->last_cost = timing_cost(sc, 0, i1);
-    if (st->pow_in) {
+    if (pow) {
         memset(sc->marks, 0, (size_t)n);
         for (int i = 0; i < i1; i++)
             if (sc->wsegs[i].cls < C_GE) memset(sc->marks + sc->wsegs[i].a, 1, (size_t)(sc->wsegs[i].b - sc->wsegs[i].a));
@@ -1107,19 +1144,30 @@ const char *itila_feed(itila_t h, const double *envelope, int n, double freq_khz
     }
     strncpy(st->result_buf, sc->text, RESULT_BUF - 1);
     st->result_buf[RESULT_BUF - 1] = '\0';
-    return st->result_buf;
 }
 
-/* itila_feed with the window's linear power (same n samples), carried with the envelope. */
+/* Text of the window up to its last word gap; the envelope after it is kept and decoded with the
+ * next window.  "" when the window shows no CW.  With pow, the window's linear power (same n
+ * samples), carried with the envelope, for the mark and word powers. */
 const char *itila_feed_pow(itila_t h, const double *envelope, const double *pow, int n,
                            double freq_khz, double ev_thresh) {
     itila_state_t *st = (itila_state_t *)h;
-    if (!st->carry_pow) st->carry_pow = (double *)calloc(CARRY_MAX, sizeof(double));
-    if (!st->carry_pow) return itila_feed(h, envelope, n, freq_khz, ev_thresh);
-    st->pow_in = pow;
-    const char *r = itila_feed(h, envelope, n, freq_khz, ev_thresh);
-    st->pow_in = NULL;
-    return r;
+    (void)freq_khz;
+    st->result_buf[0] = '\0';
+    st->last_mark_pow = NAN;
+    st->last_cost = NO_COST;
+    st->n_word_pow = 0;
+    if (pow && !st->carry_pow && !(st->carry_pow = (double *)calloc(CARRY_MAX, sizeof(double)))) pow = NULL;
+    int owned;
+    scratch_t *sc = scratch_get(&owned);
+    if (!sc) { st->carry_n = 0; return st->result_buf; }
+    feed(st, sc, envelope, pow, n, ev_thresh);
+    scratch_put(sc, owned);
+    return st->result_buf;
+}
+
+const char *itila_feed(itila_t h, const double *envelope, int n, double freq_khz, double ev_thresh) {
+    return itila_feed_pow(h, envelope, NULL, n, freq_khz, ev_thresh);
 }
 
 int itila2_get_word_pow(itila_t h, double *out, int max) {
@@ -1158,21 +1206,30 @@ int itila2_set_monitor(itila_t h, int per_over, const char *words, double bonus)
  * force_cut); live: the open text after it.  *last_mark: the last key-down before the cut;
  * *seg_ev: the committed stretch's evidence in nats (its marks' LLR).  Returns the commit point,
  * -1 when the window shows no CW. */
-#define STREAM_FALLBACK_S 3.0     /* no word gap for this long: commit at the window's cut */
-int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, double ev_thresh,
-                       char *stable, char *live, int len, int *last_mark, double *seg_ev,
-                       int force_cut) {
-    itila_state_t *st = (itila_state_t *)h;
-    if (last_mark) *last_mark = -1;
-    if (seg_ev) *seg_ev = NAN;
-    st->last_cost = NO_COST;
-    if (len > 0) { stable[0] = '\0'; live[0] = '\0'; }
-    scratch_t *sc = get_scratch();
-    if (!sc || n < st->sample_rate || n > MAX_ENV || len < 2) return -1;
+#define STREAM_FALLBACK_S 3.0     /* [guess] no word gap for this long: commit at the window's cut */
+#define MARK_DITS    4.0          /* [def] dits a mark takes with the gap after it, on average (a dit 2, a dah 4,
+                                   * letter and word gaps more) */
+static int stream_step(itila_state_t *st, scratch_t *sc, const double *env, int n, int commit_from,
+                       double ev_thresh, char *stable, char *live, int len, int *last_mark,
+                       double *seg_ev, int force_cut) {
+    if (n < st->sample_rate || n > MAX_ENV || len < 2) return -1;
     if (commit_from < 0) commit_from = 0;
     if (commit_from > n) commit_from = n;
     for (int i = 0; i < n; i++) sc->raw[i] = is_num(env[i]) ? env[i] : 0.0;
-    if (!decode_window(st, sc, n, ev_thresh)) return -1;
+    /* The window mostly repeats the last step's.  The models are fitted again only when the new
+     * audio since the last fit could teach one: as long as OVER_MARKS marks at the carried speed. */
+    int fresh = n;                              /* samples since the last step: where its tail lies now */
+    for (int at = n - STREAM_TAIL; st->stream_have && at >= 0; at--)
+        if (memcmp(sc->raw + at, st->stream_tail, sizeof st->stream_tail) == 0) { fresh = n - STREAM_TAIL - at; break; }
+    if (n >= STREAM_TAIL) { memcpy(st->stream_tail, sc->raw + n - STREAM_TAIL, sizeof st->stream_tail); st->stream_have = 1; }
+    st->stream_fresh += fresh;
+    int learn = st->n_bank == 0
+        || st->stream_fresh >= OVER_MARKS * MARK_DITS * exp(st->bank[st->n_bank - 1].mu[C_DIT]);
+    if (!learn && !decode_window(st, sc, n, ev_thresh, 0)) learn = 1;   /* nothing read: fit afresh */
+    if (learn) {
+        st->stream_fresh = 0;
+        if (!decode_window(st, sc, n, ev_thresh, 1)) return -1;
+    }
 
     int cut = commit_cut(sc, n);
     if (cut < commit_from) cut = commit_from;
@@ -1217,15 +1274,33 @@ int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, dou
     return cut;
 }
 
+int itila2_stream_step(itila_t h, const double *env, int n, int commit_from, double ev_thresh,
+                       char *stable, char *live, int len, int *last_mark, double *seg_ev,
+                       int force_cut) {
+    itila_state_t *st = (itila_state_t *)h;
+    if (last_mark) *last_mark = -1;
+    if (seg_ev) *seg_ev = NAN;
+    st->last_cost = NO_COST;
+    if (len > 0) { stable[0] = '\0'; live[0] = '\0'; }
+    int owned;
+    scratch_t *sc = scratch_get(&owned);
+    if (!sc) return -1;
+    int cut = stream_step(st, sc, env, n, commit_from, ev_thresh, stable, live, len, last_mark, seg_ev, force_cut);
+    scratch_put(sc, owned);
+    return cut;
+}
+
 /* ------------------------------------------------------------------ test hook */
 
 /* Test hook: the text of key runs (is_mark, dur in samples) read by the sender model and the beam,
  * with ideal evidence of llr nats per sample.  Returns the text length, -1 on error. */
 int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double llr, char *out, int out_len) {
-    scratch_t *sc = get_scratch();
+    int owned;
+    scratch_t *sc = scratch_get(&owned);
     itila_state_t st;
     memset(&st, 0, sizeof st);
-    if (!sc || out_len < 1) return -1;
+    if (!sc) return -1;
+    if (out_len < 1) { scratch_put(sc, owned); return -1; }
     int T = 0;
     sc->cs[0] = 0.0;
     for (int r = 0; r < n; r++)
@@ -1233,7 +1308,7 @@ int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double l
             sc->llr[T] = is_mark[r] ? llr : -llr;
             sc->cs[T + 1] = sc->cs[T] + sc->llr[T];
         }
-    if (T < 2 * DMIN) { out[0] = '\0'; return 0; }
+    if (T < 2 * DMIN) { out[0] = '\0'; scratch_put(sc, owned); return 0; }
     over_t whole = { 0, T, 0.0 };
     int e_at[2], E = find_edges(sc, &whole, 1, T, e_at), ns;
     model_t m;
@@ -1244,5 +1319,6 @@ int itila2b_test_decode_runs(const int *is_mark, const int *dur, int n, double l
     beam_text(&st, sc, 0, ns);
     strncpy(out, sc->text, (size_t)out_len - 1);
     out[out_len - 1] = '\0';
+    scratch_put(sc, owned);
     return (int)strlen(out);
 }

@@ -186,6 +186,38 @@ def test_stream_step_commits_at_a_word_gap(dec) -> None:
     assert 0 <= last.value < cut and ev.value > 0.0
 
 
+def _step(h: int, env: np.ndarray, commit_from: int = 0) -> tuple[int, str, str]:
+    stable, live = ct.create_string_buffer(1024), ct.create_string_buffer(1024)
+    last, ev = ct.c_int(-1), ct.c_double(0.0)
+    env = np.ascontiguousarray(env)
+    cut = lib.itila2_stream_step(h, env.ctypes.data_as(P), len(env), commit_from, 1.5, stable, live,
+                                 1024, ct.byref(last), ct.byref(ev), -1)
+    return cut, stable.value.decode(), live.value.decode()
+
+
+def test_stream_steps_on_a_sliding_window_follow_a_new_sender(dec) -> None:
+    """A heavy fist, then a light one, through a 20 s window in 0.5 s steps: the models are fitted
+    again as new keying comes in, so the second sender is read with its own timing."""
+    u = DIT_20WPM
+    a = _key(_runs("CQ CQ DE WX7V WX7V K", u, 3.5 * u, 0.6 * u, 4 * u, 10 * u), tail_s=2.5)
+    b = _key(_runs("WX7V DE K3ECT K3ECT MY NAME IS HUGH", u, 3.6 * u, 2.2 * u, 5.5 * u, 12 * u),
+             lead_s=0.0, tail_s=3.0)
+    env = _noisy(np.concatenate([a, b]))
+    win, hop = 20 * RATE_HZ, RATE_HZ // 2
+    texts: list[str] = []
+    last = ("", "")
+    ends = list(range(4 * RATE_HZ, len(env) + 1, hop))
+    for end in ends:
+        _, stable, live = _step(dec, env[max(0, end - win):end])
+        last = (stable, live)
+        texts.append(f"{stable} {live}".strip())
+    again = _step(dec, env[max(0, ends[-1] - win):ends[-1]])
+    assert again[1:] == last                                 # the same window again: the same text
+    assert any("CQ CQ DE WX7V WX7V K" in t for t in texts)
+    assert any("WX7V DE K3ECT K3ECT" in t for t in texts)
+    assert texts[-1].endswith("K3ECT MY NAME IS HUGH")
+
+
 def test_monitor_words_and_no_op_options(dec) -> None:
     assert lib.itila2_set_opts(dec, 24) == 0
     assert lib.itila2_set_monitor(dec, 1, b"WX7V\nK3ECT", 4.0) == 0
