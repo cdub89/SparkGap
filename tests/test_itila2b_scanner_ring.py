@@ -109,7 +109,7 @@ def test_the_monitor_keeps_the_newest_samples() -> None:
     lib.itila_sc_monitor_read.argtypes = [VP, P, ct.c_int, ct.POINTER(ct.c_longlong), P]
     buf, small, end, afc = np.empty(ENV_CAP), np.empty(500), ct.c_longlong(), ct.c_double()
     seen: dict[int, float] = {}
-    trims, last = 0, 0
+    trims, last, e = 0, 0, 0
     try:
         assert lib.itila_sc_monitor_open(sc.h, CENTER + TONE) == 1
         for _ in range(SECONDS * 2):
