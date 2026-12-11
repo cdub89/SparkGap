@@ -492,25 +492,30 @@ static void noise_update(ItilaSc *sc, const double *re, const double *im, int N,
     sc->n0 = sc->n0 > 0.0 ? sc->n0 + a * (n0 - sc->n0) : n0;
 }
 
-HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *seg_q)
+/* Blackman window the segment and FFT it into re/im. */
+static inline __attribute__((always_inline)) void scan_fft(ItilaSc *sc, const double *seg_i, const double *seg_q, int N)
 {
-    int N = sc->energy_win;
-    double *re = sc->scan_re, *im = sc->scan_im, *psd = sc->scan_psd;
-
-    /* Blackman window + load */
+    double *re = sc->scan_re, *im = sc->scan_im;
     for (int k = 0; k < N; k++) {
         re[k] = seg_i[k] * sc->scan_win[k];
         im[k] = seg_q[k] * sc->scan_win[k];
     }
     fft_exec(&sc->plan_scan, re, im);
+}
 
-    /* PSD in dB */
+/* Power spectrum in dB into sc->scan_psd. */
+static inline __attribute__((always_inline)) void scan_psd_db(ItilaSc *sc, int N)
+{
+    const double *re = sc->scan_re, *im = sc->scan_im;
+    double *psd = sc->scan_psd;
     for (int k = 0; k < N; k++)
         psd[k] = 10.0 * log10(re[k]*re[k] + im[k]*im[k] + 1e-20);
+}
 
-    double bin_hz  = (double)sc->sample_rate / N;
-    if (sc->scan_pow) noise_update(sc, re, im, N, bin_hz);
-
+/* CFAR peaks of the PSD into sc->scan_peaks; returns their count. Caller holds sc->lock. */
+static inline __attribute__((always_inline)) int scan_cfar_peaks(ItilaSc *sc, int N, double bin_hz)
+{
+    const double *psd = sc->scan_psd;
     /* Collect LOCAL MAXIMA using CFAR detection - local noise estimate per bin.
      * For each candidate peak, compute median of nearby bins (excluding the peak
      * and its immediate neighbors). Self-calibrates to local QRM conditions. */
@@ -544,19 +549,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             local[nl++] = psd[jj];
         }
         if (nl < 5) continue;
-        /* Median: the nl/2-th smallest (quickselect; same element a full sort would put there) */
-        int lo = 0, hi = nl - 1, kth = nl / 2;
-        while (lo < hi) {
-            double piv = local[(lo + hi) / 2];
-            int a = lo, b = hi;
-            while (a <= b) {
-                while (local[a] < piv) a++;
-                while (local[b] > piv) b--;
-                if (a <= b) { double t = local[a]; local[a] = local[b]; local[b] = t; a++; b--; }
-            }
-            if (kth <= b) hi = b; else if (kth >= a) lo = a; else break;
-        }
-        double local_noise = local[kth];
+        double local_noise = kth_smallest(local, nl, nl / 2);   /* the median */
         if (psd[k] <= local_noise + sc->min_snr) continue;
         /* Parabolic interpolation for sub-bin accuracy */
         double delta = 0.5 * (psd[k-1] - psd[k+1]) /
@@ -574,10 +567,12 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         peaks[np].f_exact = f_abs;
         np++;
     }
-    qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
+    return np;
+}
 
-    /* Bump scan counter and expire stale candidates (haven't been seen in
-     * SC_CAND_EXPIRY_SCANS scans). Recycled slots fall to the allocator. */
+/* Bump the scan counter and expire stale candidates (not seen in SC_CAND_EXPIRY_SCANS scans); freed slots fall to the allocator. */
+static inline __attribute__((always_inline)) void scan_expire_candidates(ItilaSc *sc)
+{
     sc->scan_counter++;
     int64_t expiry_cutoff = sc->scan_counter - SC_CAND_EXPIRY_SCANS;
     for (int c = 0; c < SC_MAX_CANDIDATES; c++) {
@@ -586,7 +581,11 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             sc->cand[c].in_use = 0;
         }
     }
+}
 
+/* Evict stale and excluded bins every scan, mid-decode bins excepted. */
+static inline __attribute__((always_inline)) void scan_sweep_stale_bins(ItilaSc *sc)
+{
     /* Sweep: evict stale bins regardless of capacity. The capacity-only
      * eviction below was a leak - under typical operation each band's
      * scanner stays well below max_bins, so the eviction path never ran
@@ -613,6 +612,21 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             }
         }
     }
+}
+
+HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *seg_q)
+{
+    int N = sc->energy_win;
+    double bin_hz = (double)sc->sample_rate / N;
+
+    scan_fft(sc, seg_i, seg_q, N);
+    scan_psd_db(sc, N);
+    if (sc->scan_pow) noise_update(sc, sc->scan_re, sc->scan_im, N, bin_hz);
+    int np = scan_cfar_peaks(sc, N, bin_hz);
+    ScPeak *peaks = (ScPeak *)sc->scan_peaks;
+    qsort(peaks, np, sizeof(ScPeak), cmp_peak_desc);
+    scan_expire_candidates(sc);
+    scan_sweep_stale_bins(sc);
 
     /* Cluster (50 Hz), keep strongest per cluster, spawn new bins.
      * History: started at 300 Hz, tightened to 150 Hz on 2026-04-22
