@@ -99,7 +99,7 @@ GATED_DEFAULTS = {"spot_validation": "normal", "spot_validation_calls": "rbn+skc
 
 def gated(config: dict) -> bool:
     """config runs the Gated Rule: spot_rule "repeat", itila2's default (as sparkgap._spot_rule_name)."""
-    rule = config.get("spot_rule") or ("repeat" if config.get("cw_decoder", "itila2") == "itila2" else "off")
+    rule = config.get("spot_rule") or ("repeat" if config.get("cw_decoder", "itila2") in ("itila2", "deepcw") else "off")
     return rule == "repeat"
 
 
