@@ -187,6 +187,9 @@ static inline void argmax_step32(const float *__restrict__ row, float add, int32
 #define BEAM_K_MARGIN 7.5         /* posterior log-odds beam prune margin (nats) */
 #define BEAM_K_PROBE  2.5         /* diffused log-prior threshold (nats) for automatic re-probe */
 #define RB_MAX       256          /* max segment length + 2 (1.28 s; QUIET handles longer gaps) */
+#define DW_MAX       0.42         /* fist: |dw| clamp; with RD_MAX it bounds how far back the DP reads */
+#define RD_MIN       2.1
+#define RD_MAX       4.5
 _Static_assert((RB_MAX & (RB_MAX - 1)) == 0, "the DP rows t - d (>= 0) use a mask for % RB_MAX");
 #define BPW          1024         /* 5.12 s ring buffer of backpointers (holds slow-CW adaptive lag) */
 #define HRING        8192         /* 40.96 s power-of-2 history ring (>20 s EM + 5 s BPW) */
@@ -410,6 +413,10 @@ static const struct { char c; const char *code; } MORSE_TBL[] = {
 
 static morse_tree_t g_tr;
 static double g_speeds[K_SPEEDS], g_units[K_SPEEDS];
+/* Per-speed ring rows of A, Gdot and Gdash: a power of two above the furthest lag that speed's element-gap, dit and
+ * dah searches can read at any fist (|dw| <= DW_MAX, rd <= RD_MAX); g_off_* are each speed's first row. */
+static int g_rows_A[K_SPEEDS], g_rows_D[K_SPEEDS], g_rows_H[K_SPEEDS];
+static size_t g_off_A[K_SPEEDS], g_off_D[K_SPEEDS], g_off_H[K_SPEEDS], g_tot_A, g_tot_D, g_tot_H;
 static double g_log_d[RB_MAX];
 static double g_hann256[COH_FFT_N];
 static float  g_log_i0_tbl[LOG_I0_N + 2];
@@ -435,6 +442,13 @@ static inline double log_i0_exact(double z) {
         if (e < 1e-300) e = 1e-300;
         return z + log(e);
     }
+}
+
+/* Rows for a ring read back to lag hi_max: a power of two holding lags 0..hi_max plus one, at most RB_MAX. */
+static int ring_rows(int hi_max) {
+    int r = 1;
+    while (r < hi_max + 2) r <<= 1;
+    return r < RB_MAX ? r : RB_MAX;
 }
 
 static void init_tables_once(void) {
@@ -494,6 +508,16 @@ static void init_tables_once(void) {
     for (int k = 0; k < K_SPEEDS; k++) {
         g_speeds[k] = WPM_MIN * pow(WPM_MAX / WPM_MIN, (double)k / (K_SPEEDS - 1));
         g_units[k] = 240.0 / g_speeds[k];
+    }
+    g_tot_A = g_tot_D = g_tot_H = 0;
+    for (int k = 0; k < K_SPEEDS; k++) {
+        double u = g_units[k];
+        g_rows_A[k] = ring_rows((int)(2.25 * fmax(1.0, u * (1.0 + DW_MAX))) + 2);
+        g_rows_D[k] = ring_rows((int)(2.15 * fmax(1.5, u * (1.0 + DW_MAX))) + 2);
+        g_rows_H[k] = ring_rows((int)(1.75 * fmax(3.0, u * (RD_MAX + DW_MAX))) + 2);
+        g_off_A[k] = g_tot_A; g_tot_A += (size_t)g_rows_A[k];
+        g_off_D[k] = g_tot_D; g_tot_D += (size_t)g_rows_D[k];
+        g_off_H[k] = g_tot_H; g_tot_H += (size_t)g_rows_H[k];
     }
     g_log_d[0] = 0.0;
     for (int d = 1; d < RB_MAX; d++) g_log_d[d] = log((double)d);
@@ -1845,8 +1869,8 @@ static void fist_decay(fist_state_t *f, int64_t t) {
     f->dw_w *= dec; f->dw_m *= dec;
     f->rd_w *= dec; f->rd_m *= dec;
     f->last_t = t;
-    f->dw  = clipd(f->dw_m / (W_PRIOR + f->dw_w), -0.42, 0.42);
-    f->rd  = clipd((W_PRIOR * 3.0 + f->rd_m) / (W_PRIOR + f->rd_w), 2.1, 4.5);
+    f->dw  = clipd(f->dw_m / (W_PRIOR + f->dw_w), -DW_MAX, DW_MAX);
+    f->rd  = clipd((W_PRIOR * 3.0 + f->rd_m) / (W_PRIOR + f->rd_w), RD_MIN, RD_MAX);
 }
 
 static int fist_check_over(fist_state_t *f, double char_pow_mean, int64_t gap_before, double u_k) {
@@ -1857,8 +1881,8 @@ static int fist_check_over(fist_state_t *f, double char_pow_mean, int64_t gap_be
         if (ratio > 4.0 || ratio < 0.25) {
             f->dw_w *= 0.2; f->dw_m *= 0.2;
             f->rd_w *= 0.2; f->rd_m *= 0.2;
-            f->dw  = clipd(f->dw_m / (W_PRIOR + f->dw_w), -0.42, 0.42);
-            f->rd  = clipd((W_PRIOR * 3.0 + f->rd_m) / (W_PRIOR + f->rd_w), 2.1, 4.5);
+            f->dw  = clipd(f->dw_m / (W_PRIOR + f->dw_w), -DW_MAX, DW_MAX);
+            f->rd  = clipd((W_PRIOR * 3.0 + f->rd_m) / (W_PRIOR + f->rd_w), RD_MIN, RD_MAX);
             switched = 1;
         }
     }
@@ -2005,13 +2029,13 @@ static void dp_release(Itila3Chan *c) {
 static int ensure_dp_alloc(Itila3Chan *c) {
     if (c->dp_alloc) return 1;
     const int K = K_SPEEDS;
-    size_t ag_bytes = (size_t)K * RB_MAX * N_STRIDE * sizeof(float);
+    size_t ag_bytes = g_tot_A * N_STRIDE * sizeof(float);
     size_t gl_bytes = (size_t)K * N_STRIDE * sizeof(float);
-    size_t gd_bytes = (size_t)K * RB_MAX * 32 * sizeof(float);
+    size_t gd_bytes = g_tot_D * 32 * sizeof(float), gh_bytes = g_tot_H * 32 * sizeof(float);
     if (posix_memalign((void **)&c->A, 32, ag_bytes) != 0) c->A = NULL;
     if (posix_memalign((void **)&c->G_last, 32, gl_bytes) != 0) c->G_last = NULL;
     if (posix_memalign((void **)&c->Gdot, 32, gd_bytes) != 0) c->Gdot = NULL;
-    if (posix_memalign((void **)&c->Gdash, 32, gd_bytes) != 0) c->Gdash = NULL;
+    if (posix_memalign((void **)&c->Gdash, 32, gh_bytes) != 0) c->Gdash = NULL;
     c->R  = (double *)malloc((size_t)RB_MAX * K * sizeof(double));
     c->RL = (double *)malloc((size_t)RB_MAX * K * sizeof(double));
     c->root_sw_val  = (double  *)malloc((size_t)RB_MAX * K * sizeof(double));
@@ -2032,9 +2056,10 @@ static int ensure_dp_alloc(Itila3Chan *c) {
         return 0;
     }
     for (size_t i = 0; i < (size_t)BPW * K; i++) c->bpR_d[i] = -1;
-    for (size_t i = 0; i < (size_t)K * RB_MAX * N_STRIDE; i++) c->A[i] = -1e20f;
+    for (size_t i = 0; i < g_tot_A * N_STRIDE; i++) c->A[i] = -1e20f;
     for (size_t i = 0; i < (size_t)K * N_STRIDE; i++) c->G_last[i] = -1e20f;
-    for (size_t i = 0; i < (size_t)K * RB_MAX * 32; i++) { c->Gdot[i] = -1e20f; c->Gdash[i] = -1e20f; }
+    for (size_t i = 0; i < g_tot_D * 32; i++) c->Gdot[i] = -1e20f;
+    for (size_t i = 0; i < g_tot_H * 32; i++) c->Gdash[i] = -1e20f;
     for (size_t i = 0; i < (size_t)RB_MAX * K; i++) {
         c->R[i] = -1e30; c->RL[i] = -1e30;
         c->root_sw_val[i] = -1e30; c->root_sw_code[i] = 0;
@@ -2139,14 +2164,16 @@ static void renormalize_dp(Itila3Chan *c) {
     }
     if (mx < -1e15 || fabs(mx) < 100.0) return;
     float fmx = (float)mx;
-    for (size_t i = 0; i < (size_t)K * RB_MAX * N_STRIDE; i++) {
+    for (size_t i = 0; i < g_tot_A * N_STRIDE; i++) {
         if (c->A[i] > -1e15f) c->A[i] -= fmx;
     }
     for (size_t i = 0; i < (size_t)K * N_STRIDE; i++) {
         if (c->G_last[i] > -1e15f) c->G_last[i] -= fmx;
     }
-    for (size_t i = 0; i < (size_t)K * RB_MAX * 32; i++) {
+    for (size_t i = 0; i < g_tot_D * 32; i++) {
         if (c->Gdot[i] > -1e15f) c->Gdot[i] -= fmx;
+    }
+    for (size_t i = 0; i < g_tot_H * 32; i++) {
         if (c->Gdash[i] > -1e15f) c->Gdash[i] -= fmx;
     }
     for (size_t i = 0; i < (size_t)RB_MAX * K; i++) {
@@ -2290,10 +2317,10 @@ HOT_CLONES void sg_itila3_step(void *p) {
         if (c->dp_needs_reset) {
             int r0 = (int)(s_blk % RB_MAX);
             for (int k = 0; k < K; k++) {
-                float *A0  = c->A + ((size_t)k * RB_MAX + r0) * N_STRIDE;
+                float *A0  = c->A + (g_off_A[k] + (size_t)(s_blk & (g_rows_A[k] - 1))) * N_STRIDE;
                 float *G0  = c->G_last + (size_t)k * N_STRIDE;
-                float *Gd0 = c->Gdot + ((size_t)k * RB_MAX + r0) * 32;
-                float *Gh0 = c->Gdash + ((size_t)k * RB_MAX + r0) * 32;
+                float *Gd0 = c->Gdot + (g_off_D[k] + (size_t)(s_blk & (g_rows_D[k] - 1))) * 32;
+                float *Gh0 = c->Gdash + (g_off_H[k] + (size_t)(s_blk & (g_rows_H[k] - 1))) * 32;
                 for (int n = 0; n < N_STRIDE; n++) { A0[n] = -1e20f; G0[n] = -1e20f; }
                 for (int n = 0; n < 32; n++) { Gd0[n] = -1e20f; Gh0[n] = -1e20f; }
                 c->R[(size_t)r0 * K + k] = 0.0;
@@ -2387,6 +2414,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 double lm;
                 lo = (int)(0.42 * m_dit); if (lo < 1) lo = 1;
                 hi = (int)(2.15 * m_dit) + 2; if (hi >= RB_MAX - 2) hi = RB_MAX - 2;
+                if (hi > g_rows_D[k] - 1) hi = g_rows_D[k] - 1;   /* memory safety only: ring_rows is above any hi */
                 c->dit_lo[k] = lo; c->dit_hi[k] = hi;
                 lm = log(m_dit);
                 for (int d = lo; d <= hi; d++) {
@@ -2396,6 +2424,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
 
                 lo = (int)(0.48 * m_dah); if (lo < 1) lo = 1;
                 hi = (int)(1.75 * m_dah) + 2; if (hi >= RB_MAX - 2) hi = RB_MAX - 2;
+                if (hi > g_rows_H[k] - 1) hi = g_rows_H[k] - 1;
                 c->dah_lo[k] = lo; c->dah_hi[k] = hi;
                 lm = log(m_dah);
                 for (int d = lo; d <= hi; d++) {
@@ -2405,6 +2434,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
 
                 lo = (int)(0.30 * m_ge); if (lo < 1) lo = 1;
                 hi = (int)(2.25 * m_ge) + 2; if (hi >= RB_MAX - 2) hi = RB_MAX - 2;
+                if (hi > g_rows_A[k] - 1) hi = g_rows_A[k] - 1;
                 c->ge_lo[k] = lo; c->ge_hi[k] = hi;
                 lm = log(m_ge);
                 for (int d = lo; d <= hi; d++) {
@@ -2489,9 +2519,9 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 if (!c->k_active[k]) {
                     /* Once all RB_MAX ring rows for an inactive slice are cleared, skip dead stores */
                     if (c->k_clean_cnt[k] < RB_MAX) {
-                        float *Ak = c->A + ((size_t)k * RB_MAX + cur) * N_STRIDE;
-                        float *Gdk = c->Gdot + ((size_t)k * RB_MAX + cur) * 32;
-                        float *Ghk = c->Gdash + ((size_t)k * RB_MAX + cur) * 32;
+                        float *Ak = c->A + (g_off_A[k] + (size_t)(t & (g_rows_A[k] - 1))) * N_STRIDE;
+                        float *Gdk = c->Gdot + (g_off_D[k] + (size_t)(t & (g_rows_D[k] - 1))) * 32;
+                        float *Ghk = c->Gdash + (g_off_H[k] + (size_t)(t & (g_rows_H[k] - 1))) * 32;
                         for (int n = 0; n < N_STRIDE; n++) Ak[n] = -1e20f;
                         for (int n = 0; n < 32; n++) { Gdk[n] = -1e20f; Ghk[n] = -1e20f; }
                         if (c->k_clean_cnt[k] == 0) {
@@ -2536,13 +2566,14 @@ HOT_CLONES void sg_itila3_step(void *p) {
 
             for (int k = 0; k < K; k++) {
                 if (!c->k_active[k]) continue;
-                float *__restrict__ Ak_base  = c->A     + (size_t)k * RB_MAX * N_STRIDE;
-                float *__restrict__ Gdk_base = c->Gdot  + (size_t)k * RB_MAX * 32;
-                float *__restrict__ Ghk_base = c->Gdash + (size_t)k * RB_MAX * 32;
-                float *__restrict__ Ak  = Ak_base  + (size_t)cur * N_STRIDE;
+                const int64_t mA = g_rows_A[k] - 1, mD = g_rows_D[k] - 1, mH = g_rows_H[k] - 1;
+                float *__restrict__ Ak_base  = c->A     + g_off_A[k] * N_STRIDE;
+                float *__restrict__ Gdk_base = c->Gdot  + g_off_D[k] * 32;
+                float *__restrict__ Ghk_base = c->Gdash + g_off_H[k] * 32;
+                float *__restrict__ Ak  = Ak_base  + (size_t)(t & mA) * N_STRIDE;
                 float *__restrict__ Gk  = c->G_last + (size_t)k * N_STRIDE;
-                float *__restrict__ Gdk = Gdk_base + (size_t)cur * 32;
-                float *__restrict__ Ghk = Ghk_base + (size_t)cur * 32;
+                float *__restrict__ Gdk = Gdk_base + (size_t)(t & mD) * 32;
+                float *__restrict__ Ghk = Ghk_base + (size_t)(t & mH) * 32;
                 uint8_t *__restrict__ bpAk = c->bpA + ((size_t)b * K + k) * N_STRIDE;
                 uint8_t *__restrict__ bpGk = c->bpG + ((size_t)b * K + k) * N_STRIDE;
                 int dstep = (g_units[k] >= 14.0) ? 2 : 1; /* 10 ms grid <17 WPM (<=6% of dit), 5 ms above */
@@ -2569,7 +2600,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                         best_root_e = sce; best_de = d;
                         best_srce = c->root_sw_code[(size_t)row * K + k];
                     }
-                    const float *__restrict__ gdr = Gdk_base + (size_t)row * 32;
+                    const float *__restrict__ gdr = Gdk_base + (size_t)((t - d) & mD) * 32;
                     argmax_step32(gdr, (float)em_dit, d, vb, vi);
                 }
                 for (int j = 0; j < VK; j++) { memcpy(best_dot + VL * j, &vb[j], sizeof vb[j]); memcpy(bpa_dot + VL * j, &vi[j], sizeof vi[j]); }
@@ -2601,7 +2632,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                         best_root_t = sct; best_dt = d;
                         best_srct = c->root_sw_code[(size_t)row * K + k];
                     }
-                    const float *__restrict__ ghr = Ghk_base + (size_t)row * 32;
+                    const float *__restrict__ ghr = Ghk_base + (size_t)((t - d) & mH) * 32;
                     argmax_step32(ghr, (float)em_dah, d, vb, vi);
                 }
                 for (int j = 0; j < VK; j++) { memcpy(best_dash + VL * j, &vb[j], sizeof vb[j]); memcpy(bpa_dash + VL * j, &vi[j], sizeof vi[j]); }
@@ -2632,7 +2663,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 for (int half = 0; half < N_STRIDE; half += 32) {   /* two 32-lane passes keep each in registers */
                     for (int j = 0; j < VK; j++) { memcpy(&vb[j], Gk + half + VL * j, sizeof vb[j]); memcpy(&vi[j], bpg_tmp + half + VL * j, sizeof vi[j]); }
                     for (int d = dlo; d <= dhi; d += dstep) {
-                        int row = (int)((t - d) & (RB_MAX - 1));
+                        int row = (int)((t - d) & mA);
                         argmax_step32(Ak_base + (size_t)row * N_STRIDE + half, (float)c->lp_ge[k][d], d, vb, vi);
                     }
                     for (int j = 0; j < VK; j++) { memcpy(Gk + half + VL * j, &vb[j], sizeof vb[j]); memcpy(bpg_tmp + half + VL * j, &vi[j], sizeof vi[j]); }
@@ -2727,7 +2758,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
         double ev_k[K_SPEEDS];
         double best_ev = -1e30;
         for (int k = 0; k < K; k++) {
-            const float *Ak_t = c->A + ((size_t)k * RB_MAX + cur) * N_STRIDE;
+            const float *Ak_t = c->A + (g_off_A[k] + (size_t)(t_now & (g_rows_A[k] - 1))) * N_STRIDE;
             const float *Gk_t = c->G_last + (size_t)k * N_STRIDE;
             double ek = RL_t[k];
             if (R_t[k]  > best_sc) { best_sc = R_t[k];  kind = 0; bk = k; bn = 0; }
