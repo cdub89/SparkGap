@@ -57,6 +57,7 @@ static inline void argmax_step32(const float *__restrict__ row, float add, int32
 #define BEAM_K_MARGIN 7.5         /* posterior log-odds beam prune margin (nats) */
 #define BEAM_K_PROBE  2.5         /* diffused log-prior threshold (nats) for automatic re-probe */
 #define RB_MAX       256          /* max segment length + 2 (1.28 s; QUIET handles longer gaps) */
+_Static_assert((RB_MAX & (RB_MAX - 1)) == 0, "the DP rows t - d (>= 0) use a mask for % RB_MAX");
 #define BPW          1024         /* 5.12 s ring buffer of backpointers (holds slow-CW adaptive lag) */
 #define HRING        8192         /* 40.96 s power-of-2 history ring (>20 s EM + 5 s BPW) */
 #define HRING_MASK   (HRING - 1)
@@ -2430,7 +2431,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 int dlo = c->dit_lo[k], dhi = c->dit_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 for (int d = dlo; d <= dhi; d += dstep) {
-                    int row = (int)((t - d) % RB_MAX);
+                    int row = (int)((t - d) & (RB_MAX - 1));
                     double em_dit = seg_llr[d] + c->lp_dit[k][d];
                     double rbest = c->root_sw_val[(size_t)row * K + k];
                     double sce = rbest + em_dit;
@@ -2462,7 +2463,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 dlo = c->dah_lo[k]; dhi = c->dah_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 for (int d = dlo; d <= dhi; d += dstep) {
-                    int row = (int)((t - d) % RB_MAX);
+                    int row = (int)((t - d) & (RB_MAX - 1));
                     double em_dah = seg_llr[d] + c->lp_dah[k][d];
                     double rbest = c->root_sw_val[(size_t)row * K + k];
                     double sct = rbest + em_dah;
@@ -2501,7 +2502,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 for (int half = 0; half < N_STRIDE; half += 32) {   /* two 32-lane passes keep each in registers */
                     for (int j = 0; j < 4; j++) { memcpy(&vb[j], Gk + half + 8 * j, 32); memcpy(&vi[j], bpg_tmp + half + 8 * j, 32); }
                     for (int d = dlo; d <= dhi; d += dstep) {
-                        int row = (int)((t - d) % RB_MAX);
+                        int row = (int)((t - d) & (RB_MAX - 1));
                         argmax_step32(Ak_base + (size_t)row * N_STRIDE + half, (float)c->lp_ge[k][d], d, vb, vi);
                     }
                     for (int j = 0; j < 4; j++) { memcpy(Gk + half + 8 * j, &vb[j], 32); memcpy(bpg_tmp + half + 8 * j, &vi[j], 32); }
@@ -2519,7 +2520,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 double best_rl = -1e30;
                 int best_rld = 1, best_rln = 1;
                 for (int d = dlo; d <= dhi; d += dstep) {
-                    int row = (int)((t - d) % RB_MAX);
+                    int row = (int)((t - d) & (RB_MAX - 1));
                     double sc = c->best_ch_val[(size_t)row * K + k] + c->lp_gl[k][d] + LOG_P_LGAP;
                     if (sc > best_rl) {
                         best_rl = sc; best_rld = d;
@@ -2535,7 +2536,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 double best_w = R_prev[k] + IDLE_STAY;
                 int best_wd = -1, best_wn = 0;
                 for (int d = dlo; d <= dhi; d += dstep) {
-                    int row = (int)((t - d) % RB_MAX);
+                    int row = (int)((t - d) & (RB_MAX - 1));
                     double sc = c->best_ch_val[(size_t)row * K + k] + c->lp_gw[k][d] + LOG_P_WGAP;
                     if (sc > best_w) {
                         best_w = sc; best_wd = d;
