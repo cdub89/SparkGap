@@ -513,9 +513,43 @@ static inline double lognorm_pdf(int d, double mean, double sd) {
     return -log(sd / 0.30) - 0.5 * z * z;
 }
 
-static int cmp_double(const void *a, const void *b) {
-    double x = *(const double *)a, y = *(const double *)b;
-    return (x > y) - (x < y);
+/* Ascending sort with an inline compare, in place of qsort and its callback; same result for non-NaN input. */
+static void sort_double(double *a, int n) {
+    while (n > 16) {
+        double p = a[n / 2];
+        int i = 0, j = n - 1;
+        while (i <= j) {
+            while (a[i] < p) i++;
+            while (a[j] > p) j--;
+            if (i <= j) { double t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+        }
+        if (j + 1 < n - i) { sort_double(a, j + 1); a += i; n -= i; }
+        else { sort_double(a + i, n - i); n = j + 1; }
+    }
+    for (int i = 1; i < n; i++) {
+        double v = a[i];
+        int j = i - 1;
+        while (j >= 0 && a[j] > v) { a[j + 1] = a[j]; j--; }
+        a[j + 1] = v;
+    }
+}
+
+/* The value a sort would put at a[k], without the full sort; reorders a. */
+static double kth_double(double *a, int n, int k) {
+    int lo = 0, hi = n - 1;
+    while (lo < hi) {
+        double p = a[lo + (hi - lo) / 2];
+        int i = lo, j = hi;
+        while (i <= j) {
+            while (a[i] < p) i++;
+            while (a[j] > p) j--;
+            if (i <= j) { double t = a[i]; a[i] = a[j]; a[j] = t; i++; j--; }
+        }
+        if (k <= j) hi = j;
+        else if (k >= i) lo = i;
+        else return a[k];
+    }
+    return a[k];
 }
 
 static inline double sample_mark_llr_fade_fast(
@@ -628,8 +662,7 @@ static double estimate_freq_ring(
         vals[nv++] = p;
         if (p > best_p) { best_p = p; best_k = k; }
     }
-    qsort(vals, (size_t)nv, sizeof(double), cmp_double);
-    double med_p = vals[nv / 2];
+    double med_p = kth_double(vals, nv, nv / 2);
     if (peak_snr_out) *peak_snr_out = (med_p > 1e-30) ? (best_p / med_p) : 0.0;
 
     int im1 = (best_k - 1 + COH_FFT_N) & (COH_FFT_N - 1);
@@ -678,9 +711,8 @@ HOT_CLONES static void estimate_signal_ring(
     }
     double p92_rec = 0.0, p20_rec = 0.0;
     if (rm >= 10) {
-        qsort(rbuf, (size_t)rm, sizeof(double), cmp_double);
-        p20_rec = rbuf[(int)(0.20 * (rm - 1))];
-        p92_rec = rbuf[(int)(0.92 * (rm - 1))];
+        p20_rec = kth_double(rbuf, rm, (int)(0.20 * (rm - 1)));
+        p92_rec = kth_double(rbuf, rm, (int)(0.92 * (rm - 1)));
     }
 
     double y_max = 0.0;
@@ -732,7 +764,7 @@ HOT_CLONES static void estimate_signal_ring(
         ll0 += log(yi / sig0_2) - (yi * yi) / (2.0 * sig0_2);
     }
 
-    qsort(buf, (size_t)m, sizeof(double), cmp_double);
+    sort_double(buf, m);   /* sorted: the ll1 sum below runs in this order */
     double p20 = buf[(int)(0.20 * (m - 1))];
     double p92 = buf[(int)(0.92 * (m - 1))];
     double p92_ref = over_switched ? p92_rec : p92;
@@ -838,8 +870,7 @@ static double psd_peak_hz(const double *psd, double fmax_hz, double *peak_snr_ou
         vals[nv++] = p;
         if (p > best_p) { best_p = p; best_k = k; }
     }
-    qsort(vals, (size_t)nv, sizeof(double), cmp_double);
-    double med_p = vals[nv / 2];
+    double med_p = kth_double(vals, nv, nv / 2);
     if (peak_snr_out) *peak_snr_out = (med_p > 1e-30) ? (best_p / med_p) : 0.0;
 
     int im1 = (best_k - 1 + COH_FFT_N) & (COH_FFT_N - 1);
@@ -1539,15 +1570,13 @@ static double gap_model_log_odds(const gap_model_t *g, double gap_u) {
 
 /* A sender's gap spread from its own gaps: 1.4826 MAD about the median, so a minority of misread gaps (a merged
  * letter's 3-dit gap counted as an element gap) cannot widen it; shrunk from the cold-start width sd0 by the gap
- * model's prior weight as gaps come in, never wider than sd0. Sorts x. */
+ * model's prior weight as gaps come in, never wider than sd0. Reorders x. */
 static double learned_sd(double *x, int n, double sd0) {
     if (n < 3) return sd0;
-    qsort(x, (size_t)n, sizeof(double), cmp_double);
-    double med = x[n / 2];
+    double med = kth_double(x, n, n / 2);
     double dev[EG_RING_N > GAP_RING_N ? EG_RING_N : GAP_RING_N];
     for (int i = 0; i < n; i++) dev[i] = fabs(x[i] - med);
-    qsort(dev, (size_t)n, sizeof(double), cmp_double);
-    double sd = 1.4826 * dev[n / 2];
+    double sd = 1.4826 * kth_double(dev, n, n / 2);
     double shrink = 1.0 / (1.0 + n * 0.25);
     double v = sd * sd + (sd0 * sd0 - sd * sd) * shrink;
     return clipd(sqrt(fmax(v, 0.0)), GAP_SD_MIN, sd0);
@@ -1599,7 +1628,7 @@ static void gap_model_refit(gap_model_t *g, int64_t t_now) {
     gap_run_em(xs, ws, n, mu_l0, mu_w0, 1.5, mu_l0, 1.0, mu_w0, 0.3,
                &ml0, &mw0, &nL0, &nW0, &ll0);
 
-    qsort(sxs, (size_t)n, sizeof(double), cmp_double);
+    sort_double(sxs, n);
     double q25 = sxs[(n - 1) / 4];
     double idle_cut = q25 + log(5.0);
     int nt = n;
