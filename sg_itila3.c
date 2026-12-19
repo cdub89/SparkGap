@@ -27,6 +27,22 @@
 #define HOT_CLONES
 #endif
 
+/* Running argmax over d for 32 lanes held in registers; strict > keeps the first d, as the scalar loop did. */
+typedef float v8f __attribute__((vector_size(32)));
+typedef int32_t v8i __attribute__((vector_size(32)));
+static inline void argmax_step32(const float *__restrict__ row, float add, int32_t d, v8f best[4], v8i idx[4]) {
+    v8f a = {add, add, add, add, add, add, add, add};
+    v8i dv = {d, d, d, d, d, d, d, d};
+    for (int j = 0; j < 4; j++) {
+        v8f sc;
+        memcpy(&sc, row + 8 * j, sizeof sc);
+        sc += a;
+        v8i m = sc > best[j];
+        best[j] = (v8f)(((v8i)sc & m) | ((v8i)best[j] & ~m));
+        idx[j] = (dv & m) | (idx[j] & ~m);
+    }
+}
+
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
 #endif
@@ -2376,6 +2392,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 float best_dot[32] __attribute__((aligned(32)));
                 int32_t bpa_dot[32] __attribute__((aligned(32)));
                 for (int i = 0; i < 32; i++) { best_dot[i] = -1e20f; bpa_dot[i] = 0; }
+                v8f vb[4]; v8i vi[4];
+                for (int j = 0; j < 4; j++) { memcpy(&vb[j], best_dot + 8 * j, 32); memcpy(&vi[j], bpa_dot + 8 * j, 32); }
                 int dlo = c->dit_lo[k], dhi = c->dit_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 for (int d = dlo; d <= dhi; d += dstep) {
@@ -2388,12 +2406,9 @@ HOT_CLONES void sg_itila3_step(void *p) {
                         best_srce = c->root_sw_code[(size_t)row * K + k];
                     }
                     const float *__restrict__ gdr = Gdk_base + (size_t)row * 32;
-                    float fdit = (float)em_dit;
-                    for (int i = 0; i < 32; i++) {
-                        float sc = gdr[i] + fdit;
-                        if (sc > best_dot[i]) { best_dot[i] = sc; bpa_dot[i] = d; }
-                    }
+                    argmax_step32(gdr, (float)em_dit, d, vb, vi);
                 }
+                for (int j = 0; j < 4; j++) { memcpy(best_dot + 8 * j, &vb[j], 32); memcpy(bpa_dot + 8 * j, &vi[j], 32); }
                 for (int i = 0; i < g_tr.n_dot_nr; i++) {
                     int ch = g_tr.dot_nr_kid[i];
                     Ak[ch] = best_dot[i];
@@ -2410,6 +2425,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 float best_dash[32] __attribute__((aligned(32)));
                 int32_t bpa_dash[32] __attribute__((aligned(32)));
                 for (int i = 0; i < 32; i++) { best_dash[i] = -1e20f; bpa_dash[i] = 0; }
+                for (int j = 0; j < 4; j++) { memcpy(&vb[j], best_dash + 8 * j, 32); memcpy(&vi[j], bpa_dash + 8 * j, 32); }
                 dlo = c->dah_lo[k]; dhi = c->dah_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 for (int d = dlo; d <= dhi; d += dstep) {
@@ -2422,12 +2438,9 @@ HOT_CLONES void sg_itila3_step(void *p) {
                         best_srct = c->root_sw_code[(size_t)row * K + k];
                     }
                     const float *__restrict__ ghr = Ghk_base + (size_t)row * 32;
-                    float fdah = (float)em_dah;
-                    for (int i = 0; i < 32; i++) {
-                        float sc = ghr[i] + fdah;
-                        if (sc > best_dash[i]) { best_dash[i] = sc; bpa_dash[i] = d; }
-                    }
+                    argmax_step32(ghr, (float)em_dah, d, vb, vi);
                 }
+                for (int j = 0; j < 4; j++) { memcpy(best_dash + 8 * j, &vb[j], 32); memcpy(bpa_dash + 8 * j, &vi[j], 32); }
                 for (int i = 0; i < g_tr.n_dash_nr; i++) {
                     int ch = g_tr.dash_nr_kid[i];
                     Ak[ch] = best_dash[i];
@@ -2452,14 +2465,13 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 for (int n = 0; n < N_STRIDE; n++) bpg_tmp[n] = 0;
                 dlo = c->ge_lo[k]; dhi = c->ge_hi[k];
                 if (dhi > avail) dhi = (int)avail;
-                for (int d = dlo; d <= dhi; d += dstep) {
-                    int row = (int)((t - d) % RB_MAX);
-                    float lp = (float)c->lp_ge[k][d];
-                    const float *__restrict__ Ar = Ak_base + (size_t)row * N_STRIDE;
-                    for (int n = 0; n < N_STRIDE; n++) {
-                        float sc = Ar[n] + lp;
-                        if (sc > Gk[n]) { Gk[n] = sc; bpg_tmp[n] = d; }
+                for (int half = 0; half < N_STRIDE; half += 32) {   /* two 32-lane passes keep each in registers */
+                    for (int j = 0; j < 4; j++) { memcpy(&vb[j], Gk + half + 8 * j, 32); memcpy(&vi[j], bpg_tmp + half + 8 * j, 32); }
+                    for (int d = dlo; d <= dhi; d += dstep) {
+                        int row = (int)((t - d) % RB_MAX);
+                        argmax_step32(Ak_base + (size_t)row * N_STRIDE + half, (float)c->lp_ge[k][d], d, vb, vi);
                     }
+                    for (int j = 0; j < 4; j++) { memcpy(Gk + half + 8 * j, &vb[j], 32); memcpy(bpg_tmp + half + 8 * j, &vi[j], 32); }
                 }
                 for (int n = 1; n < N; n++) bpGk[n] = (uint8_t)bpg_tmp[n];
 
