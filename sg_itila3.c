@@ -127,6 +127,7 @@ typedef struct {
     int dot_nr_parent[32], dot_nr_kid[32], n_dot_nr;
     int dash_nr_parent[32], dash_nr_kid[32], n_dash_nr;
     int root_e, root_t;
+    int ch_nodes[MAX_NODES], n_ch;   /* the nodes that are characters, ascending */
 } morse_tree_t;
 
 typedef struct {
@@ -355,6 +356,9 @@ static void init_tables_once(void) {
     }
     g_tr.root_e = g_tr.dot[0];
     g_tr.root_t = g_tr.dash[0];
+    g_tr.n_ch = 0;
+    for (int n = 1; n < g_tr.n_nodes; n++)
+        if (g_tr.ch[n]) g_tr.ch_nodes[g_tr.n_ch++] = n;
 
     for (int k = 0; k < K_SPEEDS; k++) {
         g_speeds[k] = WPM_MIN * pow(WPM_MAX / WPM_MIN, (double)k / (K_SPEEDS - 1));
@@ -2481,8 +2485,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
 
                 double bcv = -1e30;
                 int bcn = 1;
-                for (int n = 1; n < N; n++) {
-                    if (!g_tr.ch[n]) continue;
+                for (int i = 0; i < g_tr.n_ch; i++) {
+                    int n = g_tr.ch_nodes[i];
                     double v = (double)Ak[n] + g_tr.char_prior[n];
                     if (v > bcv) { bcv = v; bcn = n; }
                 }
