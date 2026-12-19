@@ -19,6 +19,125 @@
 #include <string.h>
 #ifdef __AVX2__
 #include <immintrin.h>
+#define SG_VEC256 1
+#elif defined(__aarch64__)
+/* The AVX2 intrinsics the signal match uses, on pairs of NEON registers: the same algorithm on ARM (Pi 4). */
+#include <arm_neon.h>
+#define SG_VEC256 1
+typedef struct { float32x4_t lo, hi; } __m256;
+typedef struct { int32x4_t lo, hi; } __m256i;
+#define _CMP_LT_OQ 0x11
+#define _CMP_LE_OQ 0x12
+#define _CMP_GE_OQ 0x1d
+#define _CMP_GT_OQ 0x1e
+#define N2F(op, a, b) ((__m256){ op((a).lo, (b).lo), op((a).hi, (b).hi) })
+#define N2I(op, a, b) ((__m256i){ op((a).lo, (b).lo), op((a).hi, (b).hi) })
+static inline __m256 _mm256_set1_ps(float x) { return (__m256){ vdupq_n_f32(x), vdupq_n_f32(x) }; }
+static inline __m256 _mm256_setzero_ps(void) { return _mm256_set1_ps(0.0f); }
+static inline __m256 _mm256_setr_ps(float a, float b, float c, float d, float e, float f, float g, float h) {
+    float v[8] = {a, b, c, d, e, f, g, h};
+    return (__m256){ vld1q_f32(v), vld1q_f32(v + 4) };
+}
+static inline __m256i _mm256_set1_epi32(int x) { return (__m256i){ vdupq_n_s32(x), vdupq_n_s32(x) }; }
+static inline __m256i _mm256_setr_epi32(int a, int b, int c, int d, int e, int f, int g, int h) {
+    int32_t v[8] = {a, b, c, d, e, f, g, h};
+    return (__m256i){ vld1q_s32(v), vld1q_s32(v + 4) };
+}
+static inline __m256 _mm256_loadu_ps(const float *p) { return (__m256){ vld1q_f32(p), vld1q_f32(p + 4) }; }
+static inline void _mm256_store_ps(float *p, __m256 a) { vst1q_f32(p, a.lo); vst1q_f32(p + 4, a.hi); }
+static inline __m256i _mm256_loadu_si256(const __m256i *p) {
+    const int32_t *q = (const int32_t *)p;
+    return (__m256i){ vld1q_s32(q), vld1q_s32(q + 4) };
+}
+static inline __m256 _mm256_add_ps(__m256 a, __m256 b) { return N2F(vaddq_f32, a, b); }
+static inline __m256 _mm256_sub_ps(__m256 a, __m256 b) { return N2F(vsubq_f32, a, b); }
+static inline __m256 _mm256_mul_ps(__m256 a, __m256 b) { return N2F(vmulq_f32, a, b); }
+static inline __m256 _mm256_fmadd_ps(__m256 a, __m256 b, __m256 c) {      /* a*b + c, one rounding */
+    return (__m256){ vfmaq_f32(c.lo, a.lo, b.lo), vfmaq_f32(c.hi, a.hi, b.hi) };
+}
+static inline __m256 _mm256_fmsub_ps(__m256 a, __m256 b, __m256 c) {      /* a*b - c */
+    return (__m256){ vfmaq_f32(vnegq_f32(c.lo), a.lo, b.lo), vfmaq_f32(vnegq_f32(c.hi), a.hi, b.hi) };
+}
+static inline __m256 _mm256_fnmadd_ps(__m256 a, __m256 b, __m256 c) {     /* c - a*b */
+    return (__m256){ vfmsq_f32(c.lo, a.lo, b.lo), vfmsq_f32(c.hi, a.hi, b.hi) };
+}
+static inline float32x4_t sg_maxq(float32x4_t a, float32x4_t b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
+static inline float32x4_t sg_minq(float32x4_t a, float32x4_t b) { return vbslq_f32(vcltq_f32(a, b), a, b); }
+static inline __m256 _mm256_max_ps(__m256 a, __m256 b) { return N2F(sg_maxq, a, b); }  /* x86: a > b ? a : b */
+static inline __m256 _mm256_min_ps(__m256 a, __m256 b) { return N2F(sg_minq, a, b); }  /* x86: a < b ? a : b */
+static inline __m256 _mm256_floor_ps(__m256 a) { return (__m256){ vrndmq_f32(a.lo), vrndmq_f32(a.hi) }; }
+static inline __m256 _mm256_sqrt_ps(__m256 a) { return (__m256){ vsqrtq_f32(a.lo), vsqrtq_f32(a.hi) }; }
+static inline float32x4_t sg_rcpq(float32x4_t a) { float32x4_t r = vrecpeq_f32(a); return vmulq_f32(r, vrecpsq_f32(a, r)); }
+static inline __m256 _mm256_rcp_ps(__m256 a) { return (__m256){ sg_rcpq(a.lo), sg_rcpq(a.hi) }; }  /* ~16 bits; x86 ~12 */
+static inline __m256 _mm256_cvtepi32_ps(__m256i a) { return (__m256){ vcvtq_f32_s32(a.lo), vcvtq_f32_s32(a.hi) }; }
+static inline __m256i _mm256_cvttps_epi32(__m256 a) { return (__m256i){ vcvtq_s32_f32(a.lo), vcvtq_s32_f32(a.hi) }; }
+static inline __m256i _mm256_castps_si256(__m256 a) {
+    return (__m256i){ vreinterpretq_s32_f32(a.lo), vreinterpretq_s32_f32(a.hi) };
+}
+static inline __m256 _mm256_castsi256_ps(__m256i a) {
+    return (__m256){ vreinterpretq_f32_s32(a.lo), vreinterpretq_f32_s32(a.hi) };
+}
+static inline __m256i _mm256_and_si256(__m256i a, __m256i b) { return N2I(vandq_s32, a, b); }
+static inline __m256i _mm256_or_si256(__m256i a, __m256i b) { return N2I(vorrq_s32, a, b); }
+static inline __m256 _mm256_and_ps(__m256 a, __m256 b) {
+    return _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(a), _mm256_castps_si256(b)));
+}
+static inline __m256i _mm256_add_epi32(__m256i a, __m256i b) { return N2I(vaddq_s32, a, b); }
+static inline __m256i _mm256_sub_epi32(__m256i a, __m256i b) { return N2I(vsubq_s32, a, b); }
+#define _mm256_srli_epi32(a, n) ((__m256i){ vreinterpretq_s32_u32(vshrq_n_u32(vreinterpretq_u32_s32((a).lo), (n))), \
+                                            vreinterpretq_s32_u32(vshrq_n_u32(vreinterpretq_u32_s32((a).hi), (n))) })
+#define _mm256_slli_epi32(a, n) ((__m256i){ vshlq_n_s32((a).lo, (n)), vshlq_n_s32((a).hi, (n)) })
+static inline uint32x4_t sg_cmpq(float32x4_t a, float32x4_t b, int pred) {
+    switch (pred) {
+    case _CMP_LT_OQ: return vcltq_f32(a, b);
+    case _CMP_LE_OQ: return vcleq_f32(a, b);
+    case _CMP_GE_OQ: return vcgeq_f32(a, b);
+    default:         return vcgtq_f32(a, b);
+    }
+}
+static inline __m256 _mm256_cmp_ps(__m256 a, __m256 b, int pred) {
+    return (__m256){ vreinterpretq_f32_u32(sg_cmpq(a.lo, b.lo, pred)), vreinterpretq_f32_u32(sg_cmpq(a.hi, b.hi, pred)) };
+}
+static inline float32x4_t sg_blendvq(float32x4_t a, float32x4_t b, float32x4_t m) {   /* b where m's sign bit is set */
+    uint32x4_t s = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(m), 31));
+    return vbslq_f32(s, b, a);
+}
+static inline __m256 _mm256_blendv_ps(__m256 a, __m256 b, __m256 m) {
+    return (__m256){ sg_blendvq(a.lo, b.lo, m.lo), sg_blendvq(a.hi, b.hi, m.hi) };
+}
+static inline __m256 _mm256_blend_ps(__m256 a, __m256 b, int imm) {                    /* b in lanes whose imm bit is set */
+    float x[8], y[8];
+    _mm256_store_ps(x, a); _mm256_store_ps(y, b);
+    for (int j = 0; j < 8; j++) if (imm >> j & 1) x[j] = y[j];
+    return _mm256_loadu_ps(x);
+}
+static inline int _mm256_movemask_ps(__m256 a) {
+    uint32_t v[8];
+    vst1q_u32(v, vreinterpretq_u32_f32(a.lo)); vst1q_u32(v + 4, vreinterpretq_u32_f32(a.hi));
+    int r = 0;
+    for (int j = 0; j < 8; j++) r |= (int)(v[j] >> 31) << j;
+    return r;
+}
+static inline __m256 _mm256_permutevar8x32_ps(__m256 a, __m256i idx) {
+    float x[8], y[8];
+    int32_t k[8];
+    _mm256_store_ps(x, a);
+    vst1q_s32(k, idx.lo); vst1q_s32(k + 4, idx.hi);
+    for (int j = 0; j < 8; j++) y[j] = x[k[j] & 7];
+    return _mm256_loadu_ps(y);
+}
+static inline __m256 _mm256_shuffle_ps_0x88(__m256 a, __m256 b) {   /* per 128-bit half: a0 a2 b0 b2 */
+    return (__m256){ vuzp1q_f32(a.lo, b.lo), vuzp1q_f32(a.hi, b.hi) };
+}
+#define _mm256_shuffle_ps(a, b, imm) _mm256_shuffle_ps_0x88((a), (b))
+static inline __m256 _mm256_i32gather_ps(const float *base, __m256i idx, int scale) {
+    int32_t k[8];
+    float y[8];
+    (void)scale;
+    vst1q_s32(k, idx.lo); vst1q_s32(k + 4, idx.hi);
+    for (int j = 0; j < 8; j++) y[j] = base[k[j]];
+    return _mm256_loadu_ps(y);
+}
 #endif
 /* Hot loops built twice, AVX2/FMA and baseline, chosen at load time, as in itila2: a portable build gets most of the native speed. */
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
@@ -27,15 +146,26 @@
 #define HOT_CLONES
 #endif
 
-/* Running argmax over d for 32 lanes held in registers; strict > keeps the first d, as the scalar loop did. */
+/* Running argmax over d for 32 lanes held in registers; strict > keeps the first d, as the scalar loop did. Vectors
+ * are one register wide: 8 floats on x86, 4 on ARM (NEON), where GCC splits wider ones into per-lane compares. */
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#define VL 4
+typedef float v8f __attribute__((vector_size(16)));
+typedef int32_t v8i __attribute__((vector_size(16)));
+#define VSPLAT(x) {x, x, x, x}
+#else
+#define VL 8
 typedef float v8f __attribute__((vector_size(32)));
 typedef int32_t v8i __attribute__((vector_size(32)));
-static inline void argmax_step32(const float *__restrict__ row, float add, int32_t d, v8f best[4], v8i idx[4]) {
-    v8f a = {add, add, add, add, add, add, add, add};
-    v8i dv = {d, d, d, d, d, d, d, d};
-    for (int j = 0; j < 4; j++) {
+#define VSPLAT(x) {x, x, x, x, x, x, x, x}
+#endif
+#define VK (32 / VL)
+static inline void argmax_step32(const float *__restrict__ row, float add, int32_t d, v8f best[VK], v8i idx[VK]) {
+    v8f a = VSPLAT(add);
+    v8i dv = VSPLAT(d);
+    for (int j = 0; j < VK; j++) {
         v8f sc;
-        memcpy(&sc, row + 8 * j, sizeof sc);
+        memcpy(&sc, row + VL * j, sizeof sc);
         sc += a;
         v8i m = sc > best[j];
         best[j] = (v8f)(((v8i)sc & m) | ((v8i)best[j] & ~m));
@@ -417,7 +547,7 @@ static inline float fast_log_i0f(float z) {
     return z - 0.5f * lx + 0.125f / z;
 }
 
-#ifdef __AVX2__
+#ifdef SG_VEC256
 static inline __m256 fast_logf_avx2(__m256 x) {
     const __m256i exp_mask = _mm256_set1_epi32(0x007fffff);
     const __m256i exp_one  = _mm256_set1_epi32(0x3f800000);
@@ -1125,7 +1255,7 @@ static inline double coh_seg_llr_blk(
     return coh_seg_llr_blk_mp(is, it, l1, cr_blk, ci_blk, cp);
 }
 
-#ifdef __AVX2__
+#ifdef SG_VEC256
 static inline __m256 coh_piece_vec_avx2(
     __m256 cr0_s, __m256 ci0_s, __m256 cr1_s, __m256 ci1_s, __m256 cr2_s, __m256 ci2_s,
     __m256 cr0_t, __m256 ci0_t, __m256 cr1_t, __m256 ci1_t, __m256 cr2_t, __m256 ci2_t,
@@ -2381,7 +2511,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
             /* Sparse duration seg_llr[d]: 8-wide AVX2 over active duration chunks */
             int64_t avail = t - c->dp_start_t;
             int dlim = (int)(dm_active < avail ? dm_active : avail);
-#ifdef __AVX2__
+#ifdef SG_VEC256
             fill_seg_llr_avx2(seg_llr, dlim, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
 #else
             int d_exact = dlim < 24 ? dlim : 24;
@@ -2426,8 +2556,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 float best_dot[32] __attribute__((aligned(32)));
                 int32_t bpa_dot[32] __attribute__((aligned(32)));
                 for (int i = 0; i < 32; i++) { best_dot[i] = -1e20f; bpa_dot[i] = 0; }
-                v8f vb[4]; v8i vi[4];
-                for (int j = 0; j < 4; j++) { memcpy(&vb[j], best_dot + 8 * j, 32); memcpy(&vi[j], bpa_dot + 8 * j, 32); }
+                v8f vb[VK]; v8i vi[VK];
+                for (int j = 0; j < VK; j++) { memcpy(&vb[j], best_dot + VL * j, sizeof vb[j]); memcpy(&vi[j], bpa_dot + VL * j, sizeof vi[j]); }
                 int dlo = c->dit_lo[k], dhi = c->dit_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 for (int d = dlo; d <= dhi; d += dstep) {
@@ -2442,7 +2572,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                     const float *__restrict__ gdr = Gdk_base + (size_t)row * 32;
                     argmax_step32(gdr, (float)em_dit, d, vb, vi);
                 }
-                for (int j = 0; j < 4; j++) { memcpy(best_dot + 8 * j, &vb[j], 32); memcpy(bpa_dot + 8 * j, &vi[j], 32); }
+                for (int j = 0; j < VK; j++) { memcpy(best_dot + VL * j, &vb[j], sizeof vb[j]); memcpy(bpa_dot + VL * j, &vi[j], sizeof vi[j]); }
                 for (int i = 0; i < g_tr.n_dot_nr; i++) {
                     int ch = g_tr.dot_nr_kid[i];
                     Ak[ch] = best_dot[i];
@@ -2459,7 +2589,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 float best_dash[32] __attribute__((aligned(32)));
                 int32_t bpa_dash[32] __attribute__((aligned(32)));
                 for (int i = 0; i < 32; i++) { best_dash[i] = -1e20f; bpa_dash[i] = 0; }
-                for (int j = 0; j < 4; j++) { memcpy(&vb[j], best_dash + 8 * j, 32); memcpy(&vi[j], bpa_dash + 8 * j, 32); }
+                for (int j = 0; j < VK; j++) { memcpy(&vb[j], best_dash + VL * j, sizeof vb[j]); memcpy(&vi[j], bpa_dash + VL * j, sizeof vi[j]); }
                 dlo = c->dah_lo[k]; dhi = c->dah_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 for (int d = dlo; d <= dhi; d += dstep) {
@@ -2474,7 +2604,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                     const float *__restrict__ ghr = Ghk_base + (size_t)row * 32;
                     argmax_step32(ghr, (float)em_dah, d, vb, vi);
                 }
-                for (int j = 0; j < 4; j++) { memcpy(best_dash + 8 * j, &vb[j], 32); memcpy(bpa_dash + 8 * j, &vi[j], 32); }
+                for (int j = 0; j < VK; j++) { memcpy(best_dash + VL * j, &vb[j], sizeof vb[j]); memcpy(bpa_dash + VL * j, &vi[j], sizeof vi[j]); }
                 for (int i = 0; i < g_tr.n_dash_nr; i++) {
                     int ch = g_tr.dash_nr_kid[i];
                     Ak[ch] = best_dash[i];
@@ -2500,12 +2630,12 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 dlo = c->ge_lo[k]; dhi = c->ge_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 for (int half = 0; half < N_STRIDE; half += 32) {   /* two 32-lane passes keep each in registers */
-                    for (int j = 0; j < 4; j++) { memcpy(&vb[j], Gk + half + 8 * j, 32); memcpy(&vi[j], bpg_tmp + half + 8 * j, 32); }
+                    for (int j = 0; j < VK; j++) { memcpy(&vb[j], Gk + half + VL * j, sizeof vb[j]); memcpy(&vi[j], bpg_tmp + half + VL * j, sizeof vi[j]); }
                     for (int d = dlo; d <= dhi; d += dstep) {
                         int row = (int)((t - d) & (RB_MAX - 1));
                         argmax_step32(Ak_base + (size_t)row * N_STRIDE + half, (float)c->lp_ge[k][d], d, vb, vi);
                     }
-                    for (int j = 0; j < 4; j++) { memcpy(Gk + half + 8 * j, &vb[j], 32); memcpy(bpg_tmp + half + 8 * j, &vi[j], 32); }
+                    for (int j = 0; j < VK; j++) { memcpy(Gk + half + VL * j, &vb[j], sizeof vb[j]); memcpy(bpg_tmp + half + VL * j, &vi[j], sizeof vi[j]); }
                 }
                 for (int n = 1; n < N; n++) bpGk[n] = (uint8_t)bpg_tmp[n];
 
