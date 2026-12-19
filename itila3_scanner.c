@@ -686,9 +686,12 @@ HOT_CLONES static int process_bin_fft(ItilaSc *sc, ScBin *b, int slot, double *y
     double off = b->f_hz - sc->center_hz;
     long k0 = lround(off / df);
     double r = off - k0 * df;
+    long base = (k0 % N + N) % N;   /* (k0 + mm) mod N without a division per sample; |mm| < N */
     for (int m = 0; m < Nd; m++) {
         long mm = m < Nd / 2 ? m : m - Nd;
-        long src = ((k0 + mm) % N + N) % N;
+        long src = base + mm;
+        if (src >= N) src -= N;
+        else if (src < 0) src += N;
         yr[m] =  xr[src] * sc->fH[m];
         yi[m] = -xi[src] * sc->fH[m];
     }
