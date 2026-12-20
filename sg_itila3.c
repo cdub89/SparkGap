@@ -74,9 +74,12 @@ static inline void argmax_step32(const float *__restrict__ row, float add, int32
 #define WPM_MAX      48.0
 #define MAX_NODES    56           /* Morse prefix tree has 55 nodes */
 #define N_STRIDE     64           /* 32-byte AVX2-aligned node stride (8 x float8) */
-#define BEAM_K_MARGIN 7.5         /* posterior log-odds beam prune margin (nats) */
+#define P_STRIDE     32           /* 32-byte aligned parent-node stride (27 internal parents < 32) */
+#define BEAM_K_MARGIN 6.5         /* posterior log-odds beam prune margin (nats) */
 #define BEAM_K_PROBE  2.5         /* diffused log-prior threshold (nats) for automatic re-probe */
 #define RB_MAX       256          /* max segment length + 2 (1.28 s; QUIET handles longer gaps) */
+#define BLK_PAD      16           /* leading zero pad on cr_blk/ci_blk/p_blk so SIMD tail needs no scalar loop */
+#define BLK_LEN      (BLK_PAD + STEP + RB_MAX + 24)
 #define DW_MAX       0.42         /* fist: |dw| clamp; with RD_MAX it bounds how far back the DP reads */
 #define RD_MIN       2.1
 #define RD_MAX       4.5
@@ -154,6 +157,7 @@ typedef struct {
     char ch[MAX_NODES];
     double char_prior[MAX_NODES];
     int n_nodes;
+    int n_parents;   /* internal nodes (1..n_parents < P_STRIDE) that have dot or dash children */
     int dot_kids[MAX_NODES], dot_parents[MAX_NODES], n_dot;
     int dash_kids[MAX_NODES], dash_parents[MAX_NODES], n_dash;
     /* Non-root dot/dash edges padded to 32 for contiguous AVX2 mark transitions */
@@ -253,8 +257,9 @@ typedef struct {
     int     k_clean_cnt[K_SPEEDS]; /* consecutive inactive ticks cleared in RB_MAX ring */
     double  lp_dw, lp_rd, lp_rgl, lp_rgw, lp_sdge, lp_sdgl;
     uint8_t lp_valid[K_SPEEDS];
-    float   *A;                   /* [K][RB_MAX][N_STRIDE] k-major for L1/L2 locality */
-    float   *G_last;              /* [K][N_STRIDE] current-tick element-gap buffer (3 KB, no ring) */
+    float   *A;                   /* [K][rows_A][P_STRIDE] parent-only k-major ring for GE DP */
+    float   *A_last;              /* [K][N_STRIDE] end-of-block snapshot of all nodes for traceback */
+    float   *G_last;              /* [K][P_STRIDE] current-tick element-gap buffer (1.5 KB, no ring) */
     float   *Gdot, *Gdash;        /* [K][RB_MAX][32] k-major AVX2-aligned parent-gathered G buffers */
     double  *R, *RL;
     double  *root_sw_val, *best_ch_val;
@@ -356,23 +361,48 @@ static int ring_rows(int hi_max) {
 
 static void init_tables_once(void) {
     memset(&g_tr, 0, sizeof(g_tr));
+    int t_dot[MAX_NODES], t_dash[MAX_NODES], t_parent[MAX_NODES], t_is_dash[MAX_NODES];
+    char t_ch[MAX_NODES];
     for (int i = 0; i < MAX_NODES; i++) {
+        t_dot[i] = -1; t_dash[i] = -1; t_parent[i] = -1; t_is_dash[i] = 0; t_ch[i] = 0;
         g_tr.dot[i] = -1; g_tr.dash[i] = -1; g_tr.parent[i] = -1;
     }
-    g_tr.n_nodes = 1;
+    int t_nodes = 1;
     for (int i = 0; MORSE_TBL[i].code; i++) {
         int n = 0;
         for (const char *p = MORSE_TBL[i].code; *p; p++) {
-            int *kids = (*p == '.') ? g_tr.dot : g_tr.dash;
+            int *kids = (*p == '.') ? t_dot : t_dash;
             if (kids[n] < 0) {
-                int c = g_tr.n_nodes++;
+                int c = t_nodes++;
                 kids[n] = c;
-                g_tr.parent[c] = n;
-                g_tr.is_dash[c] = (*p == '-');
+                t_parent[c] = n;
+                t_is_dash[c] = (*p == '-');
             }
             n = kids[n];
         }
-        g_tr.ch[n] = MORSE_TBL[i].c;
+        t_ch[n] = MORSE_TBL[i].c;
+    }
+    /* Pack all internal parent nodes (have a dot or dash child) into 1..n_parents (< P_STRIDE=32),
+     * followed by leaf nodes in (n_parents+1)..(n_nodes-1). This lets the GE element-gap DP and
+     * A ring run a single 32-lane pass instead of 64 lanes with identical Morse tree semantics. */
+    int old2new[MAX_NODES];
+    old2new[0] = 0;
+    int next_id = 1;
+    for (int n = 1; n < t_nodes; n++) {
+        if (t_dot[n] >= 0 || t_dash[n] >= 0) old2new[n] = next_id++;
+    }
+    g_tr.n_parents = next_id - 1;
+    for (int n = 1; n < t_nodes; n++) {
+        if (t_dot[n] < 0 && t_dash[n] < 0) old2new[n] = next_id++;
+    }
+    g_tr.n_nodes = t_nodes;
+    for (int n = 0; n < t_nodes; n++) {
+        int nn = old2new[n];
+        g_tr.dot[nn] = (t_dot[n] >= 0) ? old2new[t_dot[n]] : -1;
+        g_tr.dash[nn] = (t_dash[n] >= 0) ? old2new[t_dash[n]] : -1;
+        g_tr.parent[nn] = (t_parent[n] >= 0) ? old2new[t_parent[n]] : -1;
+        g_tr.is_dash[nn] = t_is_dash[n];
+        g_tr.ch[nn] = t_ch[n];
     }
     g_tr.n_dot = g_tr.n_dash = 0;
     g_tr.n_dot_nr = g_tr.n_dash_nr = 0;
@@ -528,8 +558,9 @@ static inline SG_AVX2_TARGET __m256 fast_log_i0f_avx2(__m256 z) {
     const __m256 v_thr    = _mm256_set1_ps(3.75f);
     const __m256 v_inv375 = _mm256_set1_ps(1.0f / 3.75f);
     z = _mm256_max_ps(z, v_zero);
+    __m256 mask_lo = _mm256_cmp_ps(z, v_thr, _CMP_LT_OQ);
 
-    /* Branch A: z < 3.75 */
+    /* Branch A polynomial for z < 3.75 */
     __m256 t = _mm256_min_ps(_mm256_mul_ps(z, v_inv375), _mm256_set1_ps(1.0f));
     __m256 t2 = _mm256_mul_ps(t, t);
     __m256 poly = _mm256_fmadd_ps(t2, _mm256_set1_ps(0.0045813f), _mm256_set1_ps(0.0360768f));
@@ -538,18 +569,16 @@ static inline SG_AVX2_TARGET __m256 fast_log_i0f_avx2(__m256 z) {
     poly = _mm256_fmadd_ps(t2, poly, _mm256_set1_ps(3.0899424f));
     poly = _mm256_fmadd_ps(t2, poly, _mm256_set1_ps(3.5156229f));
     poly = _mm256_fmadd_ps(t2, poly, _mm256_set1_ps(1.0f));
-    __m256 res_lo = fast_logf_avx2(poly);
 
-    /* Branch B: z >= 3.75 (zero division via fast 12-bit rcp_ps; < 2e-5 error for z >= 3.75) */
+    /* One shared fast_logf_avx2 call: poly where z < 3.75, 2*pi*z where z >= 3.75 */
     __m256 zs = _mm256_max_ps(z, v_thr);
-    __m256 l2piz = fast_logf_avx2(_mm256_mul_ps(_mm256_set1_ps(6.28318530718f), zs));
+    __m256 arg = _mm256_blendv_ps(_mm256_mul_ps(_mm256_set1_ps(6.28318530718f), zs), poly, mask_lo);
+    __m256 lv = fast_logf_avx2(arg);
     __m256 inv_z = _mm256_rcp_ps(zs);
     __m256 corr  = _mm256_fmadd_ps(inv_z, _mm256_set1_ps(0.0625f), _mm256_set1_ps(0.125f));
-    __m256 res_hi = _mm256_add_ps(_mm256_fnmadd_ps(_mm256_set1_ps(0.5f), l2piz, zs),
+    __m256 res_hi = _mm256_add_ps(_mm256_fnmadd_ps(_mm256_set1_ps(0.5f), lv, zs),
                                   _mm256_mul_ps(inv_z, corr));
-
-    __m256 mask_lo = _mm256_cmp_ps(z, v_thr, _CMP_LT_OQ);
-    return _mm256_blendv_ps(res_hi, res_lo, mask_lo);
+    return _mm256_blendv_ps(res_hi, lv, mask_lo);
 }
 
 static inline SG_AVX2_TARGET __m256 fast_logaddexpf_avx2(__m256 a, __m256 b) {
@@ -710,16 +739,16 @@ static double kth_double(double *a, int n, int k) {
     return a[k];
 }
 
-static inline double sample_mark_llr_fade_fast(
-    double y, double sig, double inv_sig2,
-    double a_over_sig2, double a2_over_2sig2,
-    double rho, double log_1mr, double log_r, double log_sig2_over_asafe)
+static inline float sample_mark_llr_fade_f(
+    float y, float y2, float log_y, float half_sig, float log_half_sig, float inv_sig2,
+    float a_over_sig2, float a2_over_2sig2,
+    float rho, float log_1mr, float log_r, float log_sig2_over_asafe)
 {
-    double r_log = (double)fast_log_i0f((float)(y * a_over_sig2)) - a2_over_2sig2;
-    if (rho <= 1e-6) return r_log;
-    double y_safe = y > 0.5 * sig ? y : 0.5 * sig;
-    double f_log = log_sig2_over_asafe - (double)fast_logf_scalar((float)y_safe) + (y * y) * (0.5 * inv_sig2);
-    return (double)fast_logaddexpf((float)(log_1mr + r_log), (float)(log_r + f_log));
+    float r_log = fast_log_i0f(y * a_over_sig2) - a2_over_2sig2;
+    if (rho <= 1e-6f) return r_log;
+    float ly = (y > half_sig) ? log_y : log_half_sig;
+    float f_log = log_sig2_over_asafe - ly + y2 * (0.5f * inv_sig2);
+    return fast_logaddexpf(log_1mr + r_log, log_r + f_log);
 }
 
 static void fft256(double *re, double *im) {
@@ -839,11 +868,17 @@ HOT_CLONES static void estimate_signal_ring(
         return;
     }
 
+    float raw_yf[512], raw_y2f[512], raw_logyf[512];
     double sum_y2 = 0.0, sum_log_y = 0.0;
     for (int i = 0; i < m; i++) {
-        double yi = raw_y[i];
-        sum_y2 += yi * yi;
-        sum_log_y += (double)fast_logf_scalar((float)yi);
+        float yf = (float)raw_y[i];
+        float y2f = yf * yf;
+        float lyf = fast_logf_scalar(yf);
+        raw_yf[i] = yf;
+        raw_y2f[i] = y2f;
+        raw_logyf[i] = lyf;
+        sum_y2 += (double)y2f;
+        sum_log_y += (double)lyf;
     }
     double sig0_2 = fmax(sum_y2 / (2.0 * (double)m), 1e-18);
     double sig0 = sqrt(sig0_2);
@@ -863,77 +898,98 @@ HOT_CLONES static void estimate_signal_ring(
 
     for (int it = 0; it < 10; it++) {
         double prev_sig = sig, prev_a = a_est, prev_pi = pi;
-        double w0_sum = 0.0, y2_0_sum = 0.0;
-        double w1_sum = 0.0, y2_1_sum = 0.0;
-        double w1_rec = 0.0, y2_1_rec = 0.0;
-        double pi_log_odds = log(pi / (1.0 - pi));
-        double inv_sig2 = 1.0 / sig2;
-        double a_over_sig2 = a_est * inv_sig2;
-        double a2_over_2sig2 = 0.5 * a_est * a_est * inv_sig2;
-        double rho_em = 0.08 * clipd((a_est / sig - 4.0) / 4.0, 0.0, 1.0);
-        double log_1mr = (rho_em > 1e-6) ? log(1.0 - rho_em) : 0.0;
-        double log_r   = (rho_em > 1e-6) ? log(rho_em) : -30.0;
+        float w0_sum = 0.0f, y2_0_sum = 0.0f;
+        float w1_sum = 0.0f, y2_1_sum = 0.0f;
+        float w1_rec = 0.0f, y2_1_rec = 0.0f;
+        float pi_log_odds = (float)log(pi / (1.0 - pi));
+        float inv_sig2 = (float)(1.0 / sig2);
+        float a_over_sig2 = (float)(a_est / sig2);
+        float a2_over_2sig2 = (float)(0.5 * a_est * a_est / sig2);
+        float rho_em = (float)(0.08 * clipd((a_est / sig - 4.0) / 4.0, 0.0, 1.0));
+        float log_1mr = (rho_em > 1e-6f) ? (float)log(1.0 - (double)rho_em) : 0.0f;
+        float log_r   = (rho_em > 1e-6f) ? (float)log((double)rho_em) : -30.0f;
         double a_safe  = a_est > 1.5 * sig ? a_est : 1.5 * sig;
-        double log_sig2_over_asafe = (rho_em > 1e-6) ? log(sig2 / a_safe) : 0.0;
+        float log_sig2_over_asafe = (rho_em > 1e-6f) ? (float)log(sig2 / a_safe) : 0.0f;
+        float half_sig = (float)(0.5 * sig);
+        float log_half_sig = (rho_em > 1e-6f) ? fast_logf_scalar(half_sig) : 0.0f;
 
-        for (int i = 0; i < m; i++) {
-            double yi = raw_y[i];
-            double y2 = yi * yi;
-            double lr = sample_mark_llr_fade_fast(yi, sig, inv_sig2,
-                                                  a_over_sig2, a2_over_2sig2,
-                                                  rho_em, log_1mr, log_r, log_sig2_over_asafe);
-            double z = lr + pi_log_odds;
-            double g;
-            if (z >= 0.0) {
-                double ez = (double)fast_expf_neg((float)(-z));
-                g = 1.0 / (1.0 + ez);
+        for (int i = 0; i < m_rec; i++) {
+            float y2 = raw_y2f[i];
+            float lr = sample_mark_llr_fade_f(raw_yf[i], y2, raw_logyf[i], half_sig, log_half_sig,
+                                              inv_sig2, a_over_sig2, a2_over_2sig2,
+                                              rho_em, log_1mr, log_r, log_sig2_over_asafe);
+            float z = lr + pi_log_odds;
+            float g;
+            if (z >= 0.0f) {
+                float ez = fast_expf_neg(-z);
+                g = 1.0f / (1.0f + ez);
             } else {
-                double ez = (double)fast_expf_neg((float)z);
-                g = ez / (1.0 + ez);
+                float ez = fast_expf_neg(z);
+                g = ez / (1.0f + ez);
             }
-            double g0 = 1.0 - g;
+            float g0 = 1.0f - g;
             w0_sum += g0; y2_0_sum += g0 * y2;
             w1_sum += g;  y2_1_sum += g * y2;
-            if (i >= m_rec) { w1_rec += g; y2_1_rec += g * y2; }
         }
-        double tot = w0_sum + w1_sum;
-        if (tot > 5.0) pi = clipd((w1_sum + 1.0) / (tot + 4.0), 0.02, 0.70);
-        if (w0_sum > 5.0) {
-            sig2 = fmax(y2_0_sum / (2.0 * w0_sum), sig_min * sig_min);
+        for (int i = m_rec; i < m; i++) {
+            float y2 = raw_y2f[i];
+            float lr = sample_mark_llr_fade_f(raw_yf[i], y2, raw_logyf[i], half_sig, log_half_sig,
+                                              inv_sig2, a_over_sig2, a2_over_2sig2,
+                                              rho_em, log_1mr, log_r, log_sig2_over_asafe);
+            float z = lr + pi_log_odds;
+            float g;
+            if (z >= 0.0f) {
+                float ez = fast_expf_neg(-z);
+                g = 1.0f / (1.0f + ez);
+            } else {
+                float ez = fast_expf_neg(z);
+                g = ez / (1.0f + ez);
+            }
+            float g0 = 1.0f - g;
+            w0_sum += g0; y2_0_sum += g0 * y2;
+            w1_sum += g;  y2_1_sum += g * y2;
+            w1_rec += g;  y2_1_rec += g * y2;
+        }
+        double tot = (double)w0_sum + (double)w1_sum;
+        if (tot > 5.0) pi = clipd(((double)w1_sum + 1.0) / (tot + 4.0), 0.02, 0.70);
+        if (w0_sum > 5.0f) {
+            sig2 = fmax((double)y2_0_sum / (2.0 * (double)w0_sum), sig_min * sig_min);
             sig = sqrt(sig2);
         }
-        if (w1_sum > 3.0) {
-            a_est = sqrt(fmax(0.0, y2_1_sum / w1_sum - 2.0 * sig2));
+        if (w1_sum > 3.0f) {
+            a_est = sqrt(fmax(0.0, (double)y2_1_sum / (double)w1_sum - 2.0 * sig2));
             if (a_est < 0.5 * sig) a_est = 0.5 * sig;
-            if (w1_rec > 3.0) {
-                a_fast = sqrt(fmax(0.0, y2_1_rec / w1_rec - 2.0 * sig2));
+            if (w1_rec > 3.0f) {
+                a_fast = sqrt(fmax(0.0, (double)y2_1_rec / (double)w1_rec - 2.0 * sig2));
                 if (a_fast < 0.5 * sig) a_fast = 0.5 * sig;
             } else a_fast = a_est;
         } else {
             a_est = 0.5 * sig; a_fast = a_est;
         }
-        if (it >= 2 && fabs(sig - prev_sig) <= 1e-4 * sig
-            && fabs(a_est - prev_a) <= 1e-4 * a_est && fabs(pi - prev_pi) <= 1e-4) {
+        if (it >= 2 && fabs(sig - prev_sig) <= 5e-4 * sig
+            && fabs(a_est - prev_a) <= 5e-4 * a_est && fabs(pi - prev_pi) <= 5e-4) {
             break;
         }
     }
 
-    double lp0 = log(1.0 - pi);
-    double lp1_base = log(pi);
-    double inv_sig2 = 1.0 / sig2;
-    double a_over_sig2 = a_est * inv_sig2;
-    double a2_over_2sig2 = 0.5 * a_est * a_est * inv_sig2;
-    double rho_ll = 0.08 * clipd((a_est / sig - 4.0) / 4.0, 0.0, 1.0);
-    double log_1mr_ll = (rho_ll > 1e-6) ? log(1.0 - rho_ll) : 0.0;
-    double log_r_ll   = (rho_ll > 1e-6) ? log(rho_ll) : -30.0;
+    float lp0 = (float)log(1.0 - pi);
+    float lp1_base = (float)log(pi);
+    float inv_sig2 = (float)(1.0 / sig2);
+    float a_over_sig2 = (float)(a_est / sig2);
+    float a2_over_2sig2 = (float)(0.5 * a_est * a_est / sig2);
+    float rho_ll = (float)(0.08 * clipd((a_est / sig - 4.0) / 4.0, 0.0, 1.0));
+    float log_1mr_ll = (rho_ll > 1e-6f) ? (float)log(1.0 - (double)rho_ll) : 0.0f;
+    float log_r_ll   = (rho_ll > 1e-6f) ? (float)log((double)rho_ll) : -30.0f;
     double a_safe_ll  = a_est > 1.5 * sig ? a_est : 1.5 * sig;
-    double log_s2a_ll = (rho_ll > 1e-6) ? log(sig2 / a_safe_ll) : 0.0;
-    double ll1 = sum_log_y - (double)m * log(sig2) - sum_y2 * (0.5 * inv_sig2);
+    float log_s2a_ll = (rho_ll > 1e-6f) ? (float)log(sig2 / a_safe_ll) : 0.0f;
+    float half_sig_ll = (float)(0.5 * sig);
+    float log_hs_ll = (rho_ll > 1e-6f) ? fast_logf_scalar(half_sig_ll) : 0.0f;
+    double ll1 = sum_log_y - (double)m * log(sig2) - sum_y2 * (0.5 / sig2);
     for (int i = 0; i < m; i++) {
-        double lr = sample_mark_llr_fade_fast(raw_y[i], sig, inv_sig2,
-                                              a_over_sig2, a2_over_2sig2,
-                                              rho_ll, log_1mr_ll, log_r_ll, log_s2a_ll);
-        ll1 += (double)fast_logaddexpf((float)lp0, (float)(lp1_base + lr));
+        float lr = sample_mark_llr_fade_f(raw_yf[i], raw_y2f[i], raw_logyf[i], half_sig_ll, log_hs_ll,
+                                          inv_sig2, a_over_sig2, a2_over_2sig2,
+                                          rho_ll, log_1mr_ll, log_r_ll, log_s2a_ll);
+        ll1 += (double)fast_logaddexpf(lp0, lp1_base + lr);
     }
 
     double n_ind = (5.0 * (double)n) / fmax(tau_ms, 5.0);
@@ -1081,10 +1137,10 @@ typedef struct {
     float log_1mr;
     float log_r;
     int   has_sig;
-    float gamma[RB_MAX + 8];
-    float fade_wt[RB_MAX + 8];
-    float fade_occam[RB_MAX + 8];
-    float inv_2d[RB_MAX + 8];
+    float gamma[RB_MAX + 24];
+    float fade_wt[RB_MAX + 24];
+    float fade_occam[RB_MAX + 24];
+    float inv_2d[RB_MAX + 24];
 } coh_params_t;
 
 static inline void fill_coh_params(coh_params_t *p, double a_ref, double rho, int has_sig, int dmax) {
@@ -1094,8 +1150,9 @@ static inline void fill_coh_params(coh_params_t *p, double a_ref, double rho, in
     p->log_1mr = (float)log(1.0 - rho);
     p->log_r = (float)log(fmax(rho, 1e-9));
     p->has_sig = has_sig;
-    if (dmax >= RB_MAX) dmax = RB_MAX - 1;
-    for (int d = 1; d <= dmax; d++) {
+    int dlim = dmax + 16;
+    if (dlim >= RB_MAX + 20) dlim = RB_MAX + 20;
+    for (int d = 1; d <= dlim; d++) {
         double g = (double)d * 0.5 * a_ref * a_ref;
         p->gamma[d] = (float)g;
         p->fade_wt[d] = (float)(g / (1.0 + g));
@@ -1137,8 +1194,8 @@ static inline float coh_piece_llr_single(
  * sinc(2 Hz * 50 ms) = 0.984, cutting fast-dit LLR cost 3x with < 0.14 dB difference). */
 static inline float coh_piece_llr_blk(
     int is, int it,
-    const float cr_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float ci_blk[M_FREQ][STEP + RB_MAX + 4],
+    const float cr_blk[M_FREQ][BLK_LEN],
+    const float ci_blk[M_FREQ][BLK_LEN],
     const coh_params_t *cp)
 {
     int d = it - is;
@@ -1177,15 +1234,15 @@ static inline float coh_piece_llr_blk(
 
 static inline double coh_seg_llr_blk_mp(
     int is, int it, float l1,
-    const float cr_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float ci_blk[M_FREQ][STEP + RB_MAX + 4],
+    const float cr_blk[M_FREQ][BLK_LEN],
+    const float ci_blk[M_FREQ][BLK_LEN],
     const coh_params_t *cp)
 {
     int d = it - is;
     int mid = is + (d >> 1);
     float l2 = coh_piece_llr_blk(is, mid, cr_blk, ci_blk, cp)
              + coh_piece_llr_blk(mid, it, cr_blk, ci_blk, cp);
-    if (d < 28) {
+    if (d < 28 || l2 <= l1 + 1.0f) {
         return (double)fast_logaddexpf(-0.12783337f + l1, -2.1202635f + l2);
     }
     int m1 = is + d / 3;
@@ -1200,9 +1257,9 @@ static inline double coh_seg_llr_blk_mp(
 
 static inline double coh_seg_llr_blk(
     int is, int it,
-    const float cr_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float ci_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float p_blk[STEP + RB_MAX + 4],
+    const float cr_blk[M_FREQ][BLK_LEN],
+    const float ci_blk[M_FREQ][BLK_LEN],
+    const float p_blk[BLK_LEN],
     const coh_params_t *cp)
 {
     float l1 = coh_piece_llr_blk(is, it, cr_blk, ci_blk, cp);
@@ -1267,9 +1324,9 @@ static inline SG_AVX2_TARGET __m256 load_stride2_rev(const float *p) {
 static SG_AVX2_TARGET __attribute__((noinline)) void fill_seg_llr_avx2(
     double *seg_llr, int dlim, int it_b,
     const uint8_t *need_d,
-    const float cr_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float ci_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float p_blk[STEP + RB_MAX + 4],
+    const float cr_blk[M_FREQ][BLK_LEN],
+    const float ci_blk[M_FREQ][BLK_LEN],
+    const float p_blk[BLK_LEN],
     const coh_params_t *cp)
 {
     const __m256i rev_idx  = _mm256_setr_epi32(7, 6, 5, 4, 3, 2, 1, 0);
@@ -1368,16 +1425,17 @@ static SG_AVX2_TARGET __attribute__((noinline)) void fill_seg_llr_avx2(
         }
     }
 
-    /* Part 2: step-2 even d = 26, 28, ..., dlim in 8-wide AVX2 (16 durations per chunk) */
+    /* Part 2: step-2 even d = 26, 28, ..., dlim in 8-wide AVX2 (16 durations per chunk, zero scalar tail via BLK_PAD) */
+    const __m256 v_dlim = _mm256_set1_ps((float)dlim + 0.5f);
     int d = 26;
-    for (; d + 14 <= dlim; d += 16) {
+    for (; d <= dlim; d += 16) {
         /* Skip entire 16-tick span if no active speed needs any duration in [d-1 .. d+15] */
         uint64_t m_a, m_b;
         memcpy(&m_a, &need_d[d - 1], 8);
         memcpy(&m_b, &need_d[d + 7], 8);
         if (!m_a && !m_b && !(d + 15 <= dlim && need_d[d + 15])) continue;
 
-        int base_s = it_b - (d + 14); /* p[14]=it_b-d .. p[0]=it_b-(d+14) */
+        int base_s = it_b - (d + 14); /* p[14]=it_b-d .. p[0]=it_b-(d+14); >= 2 thanks to BLK_PAD */
         __m256 v_gam  = load_stride2_fwd(&cp->gamma[d]);
         __m256 v_fwt  = load_stride2_fwd(&cp->fade_wt[d]);
         __m256 v_focc = load_stride2_fwd(&cp->fade_occam[d]);
@@ -1398,8 +1456,9 @@ static SG_AVX2_TARGET __attribute__((noinline)) void fill_seg_llr_avx2(
             __m256 vp = load_stride2_rev(&p_blk[base_s]);
             __m256 dp = _mm256_sub_ps(p_it, vp);
             __m256 dv = _mm256_add_ps(_mm256_set1_ps((float)d), v_iota2);
-            __m256 m_mp = _mm256_and_ps(_mm256_cmp_ps(l1_v, _mm256_mul_ps(v_072, v_gam), _CMP_LE_OQ),
-                                        _mm256_cmp_ps(dp, _mm256_mul_ps(v_225, dv), _CMP_GE_OQ));
+            __m256 m_mp = _mm256_and_ps(_mm256_cmp_ps(dv, v_dlim, _CMP_LT_OQ),
+                          _mm256_and_ps(_mm256_cmp_ps(l1_v, _mm256_mul_ps(v_072, v_gam), _CMP_LE_OQ),
+                                        _mm256_cmp_ps(dp, _mm256_mul_ps(v_225, dv), _CMP_GE_OQ)));
             if (_mm256_movemask_ps(m_mp)) {
                 /* Even d -> mid = it_b - (d/2) is 100% CONTIGUOUS, d1 = d2 = d/2! */
                 int dh = d >> 1;
@@ -1421,87 +1480,81 @@ static SG_AVX2_TARGET __attribute__((noinline)) void fill_seg_llr_avx2(
                                                cr_it0, ci_it0, cr_it1, ci_it1, cr_it2, ci_it2,
                                                gh, wh, oh, ih, v_aref, v_log1mr, v_logr, use_fade, 0);
                 __m256 l2_v = _mm256_add_ps(p1, p2);
+                __m256 bl2 = fast_logaddexpf_avx2(
+                    _mm256_add_ps(_mm256_set1_ps(-0.12783337f), l1_v),
+                    _mm256_add_ps(_mm256_set1_ps(-2.1202635f), l2_v));
+                /* Only pay 3-piece multipath when 2-piece actually beats l1 + 1.0 on an active lane */
+                __m256 m_l3 = _mm256_and_ps(m_mp, _mm256_cmp_ps(l2_v, _mm256_add_ps(l1_v, _mm256_set1_ps(1.0f)), _CMP_GT_OQ));
+                if (_mm256_movemask_ps(m_l3)) {
+                    int d1_a[8], d2_a[8], d3_a[8], m1_i[8], m2_i[8];
+                    for (int j = 0; j < 8; j++) {
+                        int dj = d + 2 * j;
+                        int a1 = dj / 3;
+                        int a2 = (2 * dj) / 3;
+                        d1_a[j] = a1;
+                        d2_a[j] = a2 - a1;
+                        d3_a[j] = dj - a2;
+                        m1_i[j] = it_b - dj + a1;
+                        m2_i[j] = it_b - dj + a2;
+                    }
+                    __m256i vm1 = _mm256_loadu_si256((const __m256i *)m1_i);
+                    __m256i vm2 = _mm256_loadu_si256((const __m256i *)m2_i);
+                    __m256i vd1 = _mm256_loadu_si256((const __m256i *)d1_a);
+                    __m256i vd2 = _mm256_loadu_si256((const __m256i *)d2_a);
+                    __m256i vd3 = _mm256_loadu_si256((const __m256i *)d3_a);
+                    int sm3 = (d + 14 <= 30);
+                    __m256 c1_1 = _mm256_i32gather_ps(cr_blk[1], vm1, 4), s1_1 = _mm256_i32gather_ps(ci_blk[1], vm1, 4);
+                    __m256 c2_1 = _mm256_i32gather_ps(cr_blk[1], vm2, 4), s2_1 = _mm256_i32gather_ps(ci_blk[1], vm2, 4);
+                    __m256 c1_0 = sm3 ? c1_1 : _mm256_i32gather_ps(cr_blk[0], vm1, 4);
+                    __m256 s1_0 = sm3 ? s1_1 : _mm256_i32gather_ps(ci_blk[0], vm1, 4);
+                    __m256 c2_0 = sm3 ? c2_1 : _mm256_i32gather_ps(cr_blk[0], vm2, 4);
+                    __m256 s2_0 = sm3 ? s2_1 : _mm256_i32gather_ps(ci_blk[0], vm2, 4);
+                    __m256 c1_2 = sm3 ? c1_1 : _mm256_i32gather_ps(cr_blk[2], vm1, 4);
+                    __m256 s1_2 = sm3 ? s1_1 : _mm256_i32gather_ps(ci_blk[2], vm1, 4);
+                    __m256 c2_2 = sm3 ? c2_1 : _mm256_i32gather_ps(cr_blk[2], vm2, 4);
+                    __m256 s2_2 = sm3 ? s2_1 : _mm256_i32gather_ps(ci_blk[2], vm2, 4);
 
-                /* 3-piece multipath in AVX2 (d >= 28; lane 0 of d=26 uses 2-piece blend) */
-                int d1_a[8], d2_a[8], d3_a[8], m1_i[8], m2_i[8];
-                for (int j = 0; j < 8; j++) {
-                    int dj = d + 2 * j;
-                    int a1 = dj / 3;
-                    int a2 = (2 * dj) / 3;
-                    d1_a[j] = a1;
-                    d2_a[j] = a2 - a1;
-                    d3_a[j] = dj - a2;
-                    m1_i[j] = it_b - dj + a1;
-                    m2_i[j] = it_b - dj + a2;
+                    __m256 q1 = coh_piece_vec_avx2(cr0, ci0, cr1, ci1, cr2, ci2,
+                                                   c1_0, s1_0, c1_1, s1_1, c1_2, s1_2,
+                                                   _mm256_i32gather_ps(cp->gamma, vd1, 4),
+                                                   _mm256_i32gather_ps(cp->fade_wt, vd1, 4),
+                                                   _mm256_i32gather_ps(cp->fade_occam, vd1, 4),
+                                                   _mm256_i32gather_ps(cp->inv_2d, vd1, 4),
+                                                   v_aref, v_log1mr, v_logr, use_fade, sm3);
+                    __m256 q2 = coh_piece_vec_avx2(c1_0, s1_0, c1_1, s1_1, c1_2, s1_2,
+                                                   c2_0, s2_0, c2_1, s2_1, c2_2, s2_2,
+                                                   _mm256_i32gather_ps(cp->gamma, vd2, 4),
+                                                   _mm256_i32gather_ps(cp->fade_wt, vd2, 4),
+                                                   _mm256_i32gather_ps(cp->fade_occam, vd2, 4),
+                                                   _mm256_i32gather_ps(cp->inv_2d, vd2, 4),
+                                                   v_aref, v_log1mr, v_logr, use_fade, sm3);
+                    __m256 q3 = coh_piece_vec_avx2(c2_0, s2_0, c2_1, s2_1, c2_2, s2_2,
+                                                   cr_it0, ci_it0, cr_it1, ci_it1, cr_it2, ci_it2,
+                                                   _mm256_i32gather_ps(cp->gamma, vd3, 4),
+                                                   _mm256_i32gather_ps(cp->fade_wt, vd3, 4),
+                                                   _mm256_i32gather_ps(cp->fade_occam, vd3, 4),
+                                                   _mm256_i32gather_ps(cp->inv_2d, vd3, 4),
+                                                   v_aref, v_log1mr, v_logr, use_fade, sm3);
+                    __m256 l3_v = _mm256_add_ps(_mm256_add_ps(q1, q2), q3);
+                    __m256 bl3 = fast_logaddexpf_avx2(
+                        fast_logaddexpf_avx2(_mm256_add_ps(_mm256_set1_ps(-0.19845094f), l1_v),
+                                             _mm256_add_ps(_mm256_set1_ps(-2.1202635f), l2_v)),
+                        _mm256_add_ps(_mm256_set1_ps(-2.8134107f), l3_v));
+                    if (d == 26) bl3 = _mm256_blend_ps(bl3, bl2, 1); /* lane 0 is d=26 (< 28) */
+                    bl2 = _mm256_blendv_ps(bl2, bl3, m_l3);
                 }
-                __m256i vm1 = _mm256_loadu_si256((const __m256i *)m1_i);
-                __m256i vm2 = _mm256_loadu_si256((const __m256i *)m2_i);
-                __m256i vd1 = _mm256_loadu_si256((const __m256i *)d1_a);
-                __m256i vd2 = _mm256_loadu_si256((const __m256i *)d2_a);
-                __m256i vd3 = _mm256_loadu_si256((const __m256i *)d3_a);
-                int sm3 = (d + 14 <= 30);
-                __m256 c1_1 = _mm256_i32gather_ps(cr_blk[1], vm1, 4), s1_1 = _mm256_i32gather_ps(ci_blk[1], vm1, 4);
-                __m256 c2_1 = _mm256_i32gather_ps(cr_blk[1], vm2, 4), s2_1 = _mm256_i32gather_ps(ci_blk[1], vm2, 4);
-                __m256 c1_0 = sm3 ? c1_1 : _mm256_i32gather_ps(cr_blk[0], vm1, 4);
-                __m256 s1_0 = sm3 ? s1_1 : _mm256_i32gather_ps(ci_blk[0], vm1, 4);
-                __m256 c2_0 = sm3 ? c2_1 : _mm256_i32gather_ps(cr_blk[0], vm2, 4);
-                __m256 s2_0 = sm3 ? s2_1 : _mm256_i32gather_ps(ci_blk[0], vm2, 4);
-                __m256 c1_2 = sm3 ? c1_1 : _mm256_i32gather_ps(cr_blk[2], vm1, 4);
-                __m256 s1_2 = sm3 ? s1_1 : _mm256_i32gather_ps(ci_blk[2], vm1, 4);
-                __m256 c2_2 = sm3 ? c2_1 : _mm256_i32gather_ps(cr_blk[2], vm2, 4);
-                __m256 s2_2 = sm3 ? s2_1 : _mm256_i32gather_ps(ci_blk[2], vm2, 4);
-
-                __m256 q1 = coh_piece_vec_avx2(cr0, ci0, cr1, ci1, cr2, ci2,
-                                               c1_0, s1_0, c1_1, s1_1, c1_2, s1_2,
-                                               _mm256_i32gather_ps(cp->gamma, vd1, 4),
-                                               _mm256_i32gather_ps(cp->fade_wt, vd1, 4),
-                                               _mm256_i32gather_ps(cp->fade_occam, vd1, 4),
-                                               _mm256_i32gather_ps(cp->inv_2d, vd1, 4),
-                                               v_aref, v_log1mr, v_logr, use_fade, sm3);
-                __m256 q2 = coh_piece_vec_avx2(c1_0, s1_0, c1_1, s1_1, c1_2, s1_2,
-                                               c2_0, s2_0, c2_1, s2_1, c2_2, s2_2,
-                                               _mm256_i32gather_ps(cp->gamma, vd2, 4),
-                                               _mm256_i32gather_ps(cp->fade_wt, vd2, 4),
-                                               _mm256_i32gather_ps(cp->fade_occam, vd2, 4),
-                                               _mm256_i32gather_ps(cp->inv_2d, vd2, 4),
-                                               v_aref, v_log1mr, v_logr, use_fade, sm3);
-                __m256 q3 = coh_piece_vec_avx2(c2_0, s2_0, c2_1, s2_1, c2_2, s2_2,
-                                               cr_it0, ci_it0, cr_it1, ci_it1, cr_it2, ci_it2,
-                                               _mm256_i32gather_ps(cp->gamma, vd3, 4),
-                                               _mm256_i32gather_ps(cp->fade_wt, vd3, 4),
-                                               _mm256_i32gather_ps(cp->fade_occam, vd3, 4),
-                                               _mm256_i32gather_ps(cp->inv_2d, vd3, 4),
-                                               v_aref, v_log1mr, v_logr, use_fade, sm3);
-                __m256 l3_v = _mm256_add_ps(_mm256_add_ps(q1, q2), q3);
-                __m256 bl3 = fast_logaddexpf_avx2(
-                    fast_logaddexpf_avx2(_mm256_add_ps(_mm256_set1_ps(-0.19845094f), l1_v),
-                                         _mm256_add_ps(_mm256_set1_ps(-2.1202635f), l2_v)),
-                    _mm256_add_ps(_mm256_set1_ps(-2.8134107f), l3_v));
-                if (d == 26) {
-                    __m256 bl2 = fast_logaddexpf_avx2(
-                        _mm256_add_ps(_mm256_set1_ps(-0.12783337f), l1_v),
-                        _mm256_add_ps(_mm256_set1_ps(-2.1202635f), l2_v));
-                    bl3 = _mm256_blend_ps(bl3, bl2, 1); /* lane 0 is d=26 (< 28) */
-                }
-                res_v = _mm256_blendv_ps(l1_v, bl3, m_mp);
+                res_v = _mm256_blendv_ps(l1_v, bl2, m_mp);
             }
         }
         float tmp[8] __attribute__((aligned(32)));
         _mm256_store_ps(tmp, res_v);
         for (int j = 0; j < 8; j++) {
             int dj = d + 2 * j;
+            if (dj > dlim) break;
             seg_llr[dj] = (double)tmp[j];
             if (need_d[dj - 1]) {
                 seg_llr[dj - 1] = 0.5 * (seg_llr[dj - 2] + seg_llr[dj]);
             }
-        }
-    }
-    for (; d <= dlim; d += 2) {
-        int want_cur = need_d[d] || need_d[d - 1] || (d + 1 <= dlim && need_d[d + 1]);
-        if (!want_cur) continue;
-        seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, cp);
-        if (need_d[d - 1]) {
-            seg_llr[d - 1] = 0.5 * (seg_llr[d - 2] + seg_llr[d]);
         }
     }
     if (dlim > 24 && (dlim & 1) && need_d[dlim]) {
@@ -1555,9 +1608,9 @@ static float32x4_t coh_piece_vec_neon(
 static void fill_seg_llr_neon(
     double *seg_llr, int dlim, int it_b,
     const uint8_t *need_d,
-    const float cr_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float ci_blk[M_FREQ][STEP + RB_MAX + 4],
-    const float p_blk[STEP + RB_MAX + 4],
+    const float cr_blk[M_FREQ][BLK_LEN],
+    const float ci_blk[M_FREQ][BLK_LEN],
+    const float p_blk[BLK_LEN],
     const coh_params_t *cp)
 {
     const float32x4_t v_aref   = vdupq_n_f32(cp->a_ref);
@@ -1647,9 +1700,10 @@ static void fill_seg_llr_neon(
         }
     }
 
-    /* Part 2: step-2 even d = 26, 28, ..., dlim in 4-wide NEON (8 durations per chunk) */
+    /* Part 2: step-2 even d = 26, 28, ..., dlim in 4-wide NEON (8 durations per chunk, zero scalar tail via BLK_PAD) */
+    const float32x4_t v_dlim = vdupq_n_f32((float)dlim + 0.5f);
     int d = 26;
-    for (; d + 6 <= dlim; d += 8) {
+    for (; d <= dlim; d += 8) {
         uint64_t m8;
         memcpy(&m8, &need_d[d - 1], 8);
         if (!m8 && !(d + 7 <= dlim && need_d[d + 7])) continue;
@@ -1670,8 +1724,9 @@ static void fill_seg_llr_neon(
         if (cp->has_sig) {
             float32x4_t dp = vsubq_f32(p_it, load_stride2_rev4(&p_blk[base_s]));
             float32x4_t dv = vaddq_f32(vdupq_n_f32((float)d), v_iota2);
-            uint32x4_t m_mp = vandq_u32(vcleq_f32(l1_v, vmulq_f32(v_072, v_gam)),
-                                        vcgeq_f32(dp, vmulq_f32(v_225, dv)));
+            uint32x4_t m_mp = vandq_u32(vcltq_f32(dv, v_dlim),
+                              vandq_u32(vcleq_f32(l1_v, vmulq_f32(v_072, v_gam)),
+                                        vcgeq_f32(dp, vmulq_f32(v_225, dv))));
             if (vmaxvq_u32(m_mp) != 0) {
                 int dh = d >> 1;
                 int base_m = it_b - (dh + 3);
@@ -1687,63 +1742,57 @@ static void fill_seg_llr_neon(
                 float32x4_t p1 = coh_piece_vec_neon(sr, si, mr, mi, gh, wh, oh, ih, v_aref, v_log1mr, v_logr, use_fade, 0);
                 float32x4_t p2 = coh_piece_vec_neon(mr, mi, tr, ti, gh, wh, oh, ih, v_aref, v_log1mr, v_logr, use_fade, 0);
                 float32x4_t l2_v = vaddq_f32(p1, p2);
-
-                int d1_a[4], d2_a[4], d3_a[4], m1_i[4], m2_i[4];
-                for (int j = 0; j < 4; j++) {
-                    int dj = d + 2 * j;
-                    int a1 = dj / 3, a2 = (2 * dj) / 3;
-                    d1_a[j] = a1; d2_a[j] = a2 - a1; d3_a[j] = dj - a2;
-                    m1_i[j] = it_b - dj + a1; m2_i[j] = it_b - dj + a2;
+                float32x4_t bl2 = fast_logaddexpf_neon(
+                    vaddq_f32(vdupq_n_f32(-0.12783337f), l1_v),
+                    vaddq_f32(vdupq_n_f32(-2.1202635f), l2_v));
+                uint32x4_t m_l3 = vandq_u32(m_mp, vcgtq_f32(l2_v, vaddq_f32(l1_v, vdupq_n_f32(1.0f))));
+                if (vmaxvq_u32(m_l3) != 0) {
+                    int d1_a[4], d2_a[4], d3_a[4], m1_i[4], m2_i[4];
+                    for (int j = 0; j < 4; j++) {
+                        int dj = d + 2 * j;
+                        int a1 = dj / 3, a2 = (2 * dj) / 3;
+                        d1_a[j] = a1; d2_a[j] = a2 - a1; d3_a[j] = dj - a2;
+                        m1_i[j] = it_b - dj + a1; m2_i[j] = it_b - dj + a2;
+                    }
+                    int sm3 = (d + 6 <= 30);
+                    float32x4_t c1r[M_FREQ], c1i[M_FREQ], c2r[M_FREQ], c2i[M_FREQ];
+                    int mf0 = sm3 ? 1 : 0, mf1 = sm3 ? 2 : M_FREQ;
+                    for (int m = mf0; m < mf1; m++) {
+                        c1r[m] = gather4_neon(cr_blk[m], m1_i); c1i[m] = gather4_neon(ci_blk[m], m1_i);
+                        c2r[m] = gather4_neon(cr_blk[m], m2_i); c2i[m] = gather4_neon(ci_blk[m], m2_i);
+                    }
+                    float32x4_t q1 = coh_piece_vec_neon(sr, si, c1r, c1i,
+                        gather4_neon(cp->gamma, d1_a), gather4_neon(cp->fade_wt, d1_a),
+                        gather4_neon(cp->fade_occam, d1_a), gather4_neon(cp->inv_2d, d1_a),
+                        v_aref, v_log1mr, v_logr, use_fade, sm3);
+                    float32x4_t q2 = coh_piece_vec_neon(c1r, c1i, c2r, c2i,
+                        gather4_neon(cp->gamma, d2_a), gather4_neon(cp->fade_wt, d2_a),
+                        gather4_neon(cp->fade_occam, d2_a), gather4_neon(cp->inv_2d, d2_a),
+                        v_aref, v_log1mr, v_logr, use_fade, sm3);
+                    float32x4_t q3 = coh_piece_vec_neon(c2r, c2i, tr, ti,
+                        gather4_neon(cp->gamma, d3_a), gather4_neon(cp->fade_wt, d3_a),
+                        gather4_neon(cp->fade_occam, d3_a), gather4_neon(cp->inv_2d, d3_a),
+                        v_aref, v_log1mr, v_logr, use_fade, sm3);
+                    float32x4_t l3_v = vaddq_f32(vaddq_f32(q1, q2), q3);
+                    float32x4_t bl3 = fast_logaddexpf_neon(
+                        fast_logaddexpf_neon(vaddq_f32(vdupq_n_f32(-0.19845094f), l1_v),
+                                             vaddq_f32(vdupq_n_f32(-2.1202635f), l2_v)),
+                        vaddq_f32(vdupq_n_f32(-2.8134107f), l3_v));
+                    if (d == 26) bl3 = vsetq_lane_f32(vgetq_lane_f32(bl2, 0), bl3, 0);
+                    bl2 = vbslq_f32(m_l3, bl3, bl2);
                 }
-                int sm3 = (d + 6 <= 30);
-                float32x4_t c1r[M_FREQ], c1i[M_FREQ], c2r[M_FREQ], c2i[M_FREQ];
-                int mf0 = sm3 ? 1 : 0, mf1 = sm3 ? 2 : M_FREQ;
-                for (int m = mf0; m < mf1; m++) {
-                    c1r[m] = gather4_neon(cr_blk[m], m1_i); c1i[m] = gather4_neon(ci_blk[m], m1_i);
-                    c2r[m] = gather4_neon(cr_blk[m], m2_i); c2i[m] = gather4_neon(ci_blk[m], m2_i);
-                }
-                float32x4_t q1 = coh_piece_vec_neon(sr, si, c1r, c1i,
-                    gather4_neon(cp->gamma, d1_a), gather4_neon(cp->fade_wt, d1_a),
-                    gather4_neon(cp->fade_occam, d1_a), gather4_neon(cp->inv_2d, d1_a),
-                    v_aref, v_log1mr, v_logr, use_fade, sm3);
-                float32x4_t q2 = coh_piece_vec_neon(c1r, c1i, c2r, c2i,
-                    gather4_neon(cp->gamma, d2_a), gather4_neon(cp->fade_wt, d2_a),
-                    gather4_neon(cp->fade_occam, d2_a), gather4_neon(cp->inv_2d, d2_a),
-                    v_aref, v_log1mr, v_logr, use_fade, sm3);
-                float32x4_t q3 = coh_piece_vec_neon(c2r, c2i, tr, ti,
-                    gather4_neon(cp->gamma, d3_a), gather4_neon(cp->fade_wt, d3_a),
-                    gather4_neon(cp->fade_occam, d3_a), gather4_neon(cp->inv_2d, d3_a),
-                    v_aref, v_log1mr, v_logr, use_fade, sm3);
-                float32x4_t l3_v = vaddq_f32(vaddq_f32(q1, q2), q3);
-                float32x4_t bl3 = fast_logaddexpf_neon(
-                    fast_logaddexpf_neon(vaddq_f32(vdupq_n_f32(-0.19845094f), l1_v),
-                                         vaddq_f32(vdupq_n_f32(-2.1202635f), l2_v)),
-                    vaddq_f32(vdupq_n_f32(-2.8134107f), l3_v));
-                if (d == 26) {
-                    float32x4_t bl2 = fast_logaddexpf_neon(
-                        vaddq_f32(vdupq_n_f32(-0.12783337f), l1_v),
-                        vaddq_f32(vdupq_n_f32(-2.1202635f), l2_v));
-                    bl3 = vsetq_lane_f32(vgetq_lane_f32(bl2, 0), bl3, 0);
-                }
-                res_v = vbslq_f32(m_mp, bl3, l1_v);
+                res_v = vbslq_f32(m_mp, bl2, l1_v);
             }
         }
         float tmp[4];
         vst1q_f32(tmp, res_v);
         for (int j = 0; j < 4; j++) {
             int dj = d + 2 * j;
+            if (dj > dlim) break;
             seg_llr[dj] = (double)tmp[j];
             if (need_d[dj - 1]) {
                 seg_llr[dj - 1] = 0.5 * (seg_llr[dj - 2] + seg_llr[dj]);
             }
-        }
-    }
-    for (; d <= dlim; d += 2) {
-        int want_cur = need_d[d] || need_d[d - 1] || (d + 1 <= dlim && need_d[d + 1]);
-        if (!want_cur) continue;
-        seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, cp);
-        if (need_d[d - 1]) {
-            seg_llr[d - 1] = 0.5 * (seg_llr[d - 2] + seg_llr[d]);
         }
     }
     if (dlim > 24 && (dlim & 1) && need_d[dlim]) {
@@ -1774,7 +1823,7 @@ static inline double coh_seg_llr_single(
     int64_t mid = s + (d >> 1);
     float l2 = coh_piece_llr_single(s, mid, a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci)
              + coh_piece_llr_single(mid, t, a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci);
-    if (d < 28) {
+    if (d < 28 || l2 <= l1 + 1.0f) {
         return (double)fast_logaddexpf(-0.12783337f + l1, -2.1202635f + l2);
     }
 
@@ -2192,14 +2241,14 @@ static void seg_words(const char *w, const double *lo, int n, int n_open, uint8_
 }
 
 static void dp_release(Itila3Chan *c) {
-    free(c->A); free(c->G_last); free(c->Gdot); free(c->Gdash); free(c->R); free(c->RL);
+    free(c->A); free(c->A_last); free(c->G_last); free(c->Gdot); free(c->Gdash); free(c->R); free(c->RL);
     free(c->root_sw_val); free(c->root_sw_code); free(c->best_ch_val); free(c->best_ch_node);
     free(c->bpA); free(c->bpG); free(c->bpR_d); free(c->bpR_n);
     free(c->bpRL_d); free(c->bpRL_n); free(c->bpSrc);
     free(c->P_ring);
     for (int m = 0; m < M_FREQ; m++) { free(c->Cr[m]); free(c->Ci[m]); c->Cr[m] = c->Ci[m] = NULL; }
     free(c->lp_dit);
-    c->A = c->G_last = c->Gdot = c->Gdash = NULL;
+    c->A = c->A_last = c->G_last = c->Gdot = c->Gdash = NULL;
     c->R = c->RL = c->root_sw_val = c->best_ch_val = NULL;
     c->root_sw_code = c->bpA = c->bpG = c->bpSrc = NULL;
     c->best_ch_node = c->bpR_d = c->bpR_n = c->bpRL_d = c->bpRL_n = NULL;
@@ -2210,10 +2259,12 @@ static void dp_release(Itila3Chan *c) {
 static int ensure_dp_alloc(Itila3Chan *c) {
     if (c->dp_alloc) return 1;
     const int K = K_SPEEDS;
-    size_t ag_bytes = g_tot_A * N_STRIDE * sizeof(float);
-    size_t gl_bytes = (size_t)K * N_STRIDE * sizeof(float);
+    size_t ag_bytes = g_tot_A * P_STRIDE * sizeof(float);
+    size_t al_bytes = (size_t)K * N_STRIDE * sizeof(float);
+    size_t gl_bytes = (size_t)K * P_STRIDE * sizeof(float);
     size_t gd_bytes = g_tot_D * 32 * sizeof(float), gh_bytes = g_tot_H * 32 * sizeof(float);
     if (posix_memalign((void **)&c->A, 32, ag_bytes) != 0) c->A = NULL;
+    if (posix_memalign((void **)&c->A_last, 32, al_bytes) != 0) c->A_last = NULL;
     if (posix_memalign((void **)&c->G_last, 32, gl_bytes) != 0) c->G_last = NULL;
     if (posix_memalign((void **)&c->Gdot, 32, gd_bytes) != 0) c->Gdot = NULL;
     if (posix_memalign((void **)&c->Gdash, 32, gh_bytes) != 0) c->Gdash = NULL;
@@ -2224,7 +2275,7 @@ static int ensure_dp_alloc(Itila3Chan *c) {
     c->best_ch_val  = (double  *)malloc((size_t)RB_MAX * K * sizeof(double));
     c->best_ch_node = (int16_t *)malloc((size_t)RB_MAX * K * sizeof(int16_t));
     c->bpA    = (uint8_t *)calloc((size_t)BPW * K * MAX_NODES, sizeof(uint8_t));
-    c->bpG    = (uint8_t *)calloc((size_t)BPW * K * MAX_NODES, sizeof(uint8_t));
+    c->bpG    = (uint8_t *)calloc((size_t)BPW * K * P_STRIDE, sizeof(uint8_t));
     c->bpR_d  = (int16_t *)malloc((size_t)BPW * K * sizeof(int16_t));
     c->bpR_n  = (int16_t *)calloc((size_t)BPW * K, sizeof(int16_t));
     c->bpRL_d = (int16_t *)calloc((size_t)BPW * K, sizeof(int16_t));
@@ -2245,15 +2296,16 @@ static int ensure_dp_alloc(Itila3Chan *c) {
         c->lp_gl  = lp_all + 3 * K;
         c->lp_gw  = lp_all + 4 * K;
     }
-    if (!ok_c || !lp_all || !c->A || !c->G_last || !c->Gdot || !c->Gdash || !c->R || !c->RL
+    if (!ok_c || !lp_all || !c->A || !c->A_last || !c->G_last || !c->Gdot || !c->Gdash || !c->R || !c->RL
         || !c->root_sw_val || !c->root_sw_code || !c->best_ch_val || !c->best_ch_node
         || !c->bpA || !c->bpG || !c->bpR_d || !c->bpR_n || !c->bpRL_d || !c->bpRL_n || !c->bpSrc) {
         dp_release(c);      /* a partial allocation is retried from scratch, not leaked */
         return 0;
     }
     for (size_t i = 0; i < (size_t)BPW * K; i++) c->bpR_d[i] = -1;
-    for (size_t i = 0; i < g_tot_A * N_STRIDE; i++) c->A[i] = -1e20f;
-    for (size_t i = 0; i < (size_t)K * N_STRIDE; i++) c->G_last[i] = -1e20f;
+    for (size_t i = 0; i < g_tot_A * P_STRIDE; i++) c->A[i] = -1e20f;
+    for (size_t i = 0; i < (size_t)K * N_STRIDE; i++) c->A_last[i] = -1e20f;
+    for (size_t i = 0; i < (size_t)K * P_STRIDE; i++) c->G_last[i] = -1e20f;
     for (size_t i = 0; i < g_tot_D * 32; i++) c->Gdot[i] = -1e20f;
     for (size_t i = 0; i < g_tot_H * 32; i++) c->Gdash[i] = -1e20f;
     for (size_t i = 0; i < (size_t)RB_MAX * K; i++) {
@@ -2264,8 +2316,8 @@ static int ensure_dp_alloc(Itila3Chan *c) {
     int cur = (int)(c->t_cur % RB_MAX);
     for (int k = 0; k < K; k++) {
         c->R[(size_t)cur * K + k] = 0.0;
-        c->root_sw_val[(size_t)cur * K + k] = 0.0;
-        c->root_sw_code[(size_t)cur * K + k] = (uint8_t)(2 * k);
+        c->root_sw_val[(size_t)k * RB_MAX + cur] = 0.0;
+        c->root_sw_code[(size_t)k * RB_MAX + cur] = (uint8_t)(2 * k);
         c->k_active[k] = 1;
         c->k_logp[k] = 0.0;
         c->k_clean_cnt[k] = 0;
@@ -2351,10 +2403,13 @@ static void renormalize_dp(Itila3Chan *c) {
     }
     if (mx < -1e15 || fabs(mx) < 100.0) return;
     float fmx = (float)mx;
-    for (size_t i = 0; i < g_tot_A * N_STRIDE; i++) {
+    for (size_t i = 0; i < g_tot_A * P_STRIDE; i++) {
         if (c->A[i] > -1e15f) c->A[i] -= fmx;
     }
     for (size_t i = 0; i < (size_t)K * N_STRIDE; i++) {
+        if (c->A_last[i] > -1e15f) c->A_last[i] -= fmx;
+    }
+    for (size_t i = 0; i < (size_t)K * P_STRIDE; i++) {
         if (c->G_last[i] > -1e15f) c->G_last[i] -= fmx;
     }
     for (size_t i = 0; i < g_tot_D * 32; i++) {
@@ -2376,7 +2431,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
     if (!c) return;
     const int N = g_tr.n_nodes;
     const int K = K_SPEEDS;
-    double seg_llr[RB_MAX + 8];
+    double seg_llr[RB_MAX + 24];
     tb_char_t tb_buf[512];
 
     while (1) {
@@ -2400,8 +2455,9 @@ HOT_CLONES void sg_itila3_step(void *p) {
         if (w0 < 0) w0 = 0;
         double dphi = 2.0 * M_PI * c->f_track / (double)RATE;
         double blk_yp_max = 0.0;
-        int blk_hi_cnt = 0;
+        int blk_hi_cnt = 0, blk_hi_cnt2 = 0;
         double hi_thr = 2.5 * c->sig_p_est;
+        double hi_thr2 = 2.8 * c->sig_p_est;
         for (int64_t i = s_blk; i < e_blk; i++) {
             double cs = cos(c->nco_phi), sn = sin(c->nco_phi);
             double zr = (double)c->zr_ring[i & ZRING_MASK];
@@ -2424,6 +2480,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
             c->yp_ring[i & HRING_MASK] = (float)yp;
             if (yp > blk_yp_max) blk_yp_max = yp;
             if (yp > hi_thr) blk_hi_cnt++;
+            if (yp > hi_thr2) blk_hi_cnt2++;
         }
 
         /* Stage 2a+2b: Incremental 1-FFT causal frequency tracker + unbiased EM/BIC.
@@ -2453,14 +2510,23 @@ HOT_CLONES void sg_itila3_step(void *p) {
             c->hs_ring[idx] = (uint8_t)c->has_sig;
         }
 
-        if (c->has_sig || blk_yp_max >= 2.4 * c->sig_p_est) {
+        /* Real key-down detection for O(1) sleep/wake (Rayleigh max-of-50 exceeds 2.4*sig_p
+         * on ~51% of pure-noise blocks, which previously prevented sleep and DP release).
+         * Weak signals near the noise floor (has_sig && amp_est < 2.8*sig_p) stay awake. */
+        int blk_has_key = (blk_hi_cnt2 >= 4 || blk_yp_max >= 4.2 * c->sig_p_est);
+        int weak_sig_on = (c->has_sig && c->amp_est < 2.8 * c->sig_p_est);
+        if (blk_has_key || weak_sig_on || c->cur_wlen > 0) {
             c->last_sig_t = e_blk;
         }
 
-        /* Fast path for quiet/pure-noise bins (O(1) until BIC detects a real keyed signal):
+        /* Fast path for quiet/pure-noise and intra-over silent bins:
          * Dead/noise bins never allocate DP tables. Previously-active bins enter O(1) sleep
-         * after 5 s of silence and release DP buffers after 15 s of silence to keep RAM low. */
-        if (!c->has_sig && (!c->dp_alloc || (c->cur_wlen == 0 && e_blk - c->last_sig_t > 5 * RATE))) {
+         * after 3 s of silence once cur_wlen == 0 (past the 1.8 s max commit lag) even while
+         * the 20 s EM window still has has_sig == 1, and free DP buffers after 15 s of silence. */
+        int idle_sleep = (!c->has_sig && !c->dp_alloc)
+                      || (c->dp_alloc && c->cur_wlen == 0 && e_blk - c->last_sig_t > 3 * RATE
+                          && (c->last_end < 0 || e_blk - c->last_end > 2 * RATE));
+        if (idle_sleep) {
             if (c->dp_alloc) {
                 if (e_blk - c->last_sig_t > DP_RELEASE_TICKS) {
                     dp_release(c);
@@ -2483,18 +2549,20 @@ HOT_CLONES void sg_itila3_step(void *p) {
         if (c->dp_needs_reset) {
             int r0 = (int)(s_blk % RB_MAX);
             for (int k = 0; k < K; k++) {
-                float *A0  = c->A + (g_off_A[k] + (size_t)(s_blk & (g_rows_A[k] - 1))) * N_STRIDE;
-                float *G0  = c->G_last + (size_t)k * N_STRIDE;
+                float *A0  = c->A + (g_off_A[k] + (size_t)(s_blk & (g_rows_A[k] - 1))) * P_STRIDE;
+                float *Al0 = c->A_last + (size_t)k * N_STRIDE;
+                float *G0  = c->G_last + (size_t)k * P_STRIDE;
                 float *Gd0 = c->Gdot + (g_off_D[k] + (size_t)(s_blk & (g_rows_D[k] - 1))) * 32;
                 float *Gh0 = c->Gdash + (g_off_H[k] + (size_t)(s_blk & (g_rows_H[k] - 1))) * 32;
-                for (int n = 0; n < N_STRIDE; n++) { A0[n] = -1e20f; G0[n] = -1e20f; }
+                for (int n = 0; n < P_STRIDE; n++) { A0[n] = -1e20f; G0[n] = -1e20f; }
+                for (int n = 0; n < N_STRIDE; n++) Al0[n] = -1e20f;
                 for (int n = 0; n < 32; n++) { Gd0[n] = -1e20f; Gh0[n] = -1e20f; }
                 c->R[(size_t)r0 * K + k] = 0.0;
                 c->RL[(size_t)r0 * K + k] = -1e30;
-                c->root_sw_val[(size_t)r0 * K + k] = 0.0;
-                c->root_sw_code[(size_t)r0 * K + k] = (uint8_t)(2 * k);
-                c->best_ch_val[(size_t)r0 * K + k] = -1e30;
-                c->best_ch_node[(size_t)r0 * K + k] = 1;
+                c->root_sw_val[(size_t)k * RB_MAX + r0] = 0.0;
+                c->root_sw_code[(size_t)k * RB_MAX + r0] = (uint8_t)(2 * k);
+                c->best_ch_val[(size_t)k * RB_MAX + r0] = -1e30;
+                c->best_ch_node[(size_t)k * RB_MAX + r0] = 1;
                 c->k_active[k] = 1;
                 c->k_logp[k] = 0.0;
                 c->k_clean_cnt[k] = 0;
@@ -2510,8 +2578,10 @@ HOT_CLONES void sg_itila3_step(void *p) {
             c->last_wake_t = e_blk;
             c->last_mark_blk_t = e_blk;
             c->dp_needs_reset = 0;
-            gap_model_reset(&c->gapm);
-            fist_sync_gaps(&c->fist, &c->gapm);
+            if (c->prev_end_committed >= 0 && s_blk - c->prev_end_committed > GAP_RESET_TICKS) {
+                gap_model_reset(&c->gapm);
+                fist_sync_gaps(&c->fist, &c->gapm);
+            }
         }
 
         /* Prefix sums for coherent segment LLR (only computed when DP is active) */
@@ -2566,7 +2636,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
             c->key_yp_ema = (c->key_yp_ema > 0.0) ? (0.85 * c->key_yp_ema + 0.15 * blk_yp_max) : blk_yp_max;
             c->last_mark_blk_t = e_blk;
         }
-        if (e_blk - c->dp_start_t < 500 || e_blk - c->last_wake_t < 400) {
+        if (e_blk - c->dp_start_t < 300 || e_blk - c->last_wake_t < 200) {
             for (int k = 0; k < K; k++) c->k_active[k] = 1;
         } else {
             int k_map = 0;
@@ -2666,17 +2736,24 @@ HOT_CLONES void sg_itila3_step(void *p) {
             if (c->dah_hi[k] > dm_active) dm_active = c->dah_hi[k];
         }
 
+        int dm_blk = (dm_active > 24 && (dm_active & 1) && dm_active + 1 < RB_MAX) ? (dm_active + 1) : dm_active;
         coh_params_t cp;
-        fill_coh_params(&cp, a_ref, rho, c->has_sig, dm_active);
+        fill_coh_params(&cp, a_ref, rho, c->has_sig, dm_blk);
 
         /* Phase 4c: build L1-resident float block prefix sums once per 50-tick block
+         * (with BLK_PAD leading zeros so SIMD Part 2 runs to dlim with no scalar tail)
          * and exact sparse duration mask need_d[] over active speed bins. */
-        int64_t b_base = (s_blk + 1) - dm_active;
+        int64_t b_base = (s_blk + 1) - dm_blk;
         if (b_base < c->dp_start_t) b_base = c->dp_start_t;
         int b_len = (int)(e_blk - b_base) + 1;
-        float cr_blk[M_FREQ][STEP + RB_MAX + 4];
-        float ci_blk[M_FREQ][STEP + RB_MAX + 4];
-        float p_blk[STEP + RB_MAX + 4];
+        float cr_blk[M_FREQ][BLK_LEN];
+        float ci_blk[M_FREQ][BLK_LEN];
+        float p_blk[BLK_LEN];
+        memset(p_blk, 0, BLK_PAD * sizeof(float));
+        for (int m = 0; m < M_FREQ; m++) {
+            memset(cr_blk[m], 0, BLK_PAD * sizeof(float));
+            memset(ci_blk[m], 0, BLK_PAD * sizeof(float));
+        }
         int ib0 = (int)(b_base & PRING_MASK);
         double p0_ref = c->P_ring[ib0];
         double cr0_ref[M_FREQ], ci0_ref[M_FREQ];
@@ -2686,13 +2763,13 @@ HOT_CLONES void sg_itila3_step(void *p) {
         }
         for (int j = 0; j < b_len; j++) {
             int idx = (int)((b_base + j) & PRING_MASK);
-            p_blk[j] = (float)(c->P_ring[idx] - p0_ref);
+            p_blk[BLK_PAD + j] = (float)(c->P_ring[idx] - p0_ref);
             for (int m = 0; m < M_FREQ; m++) {
-                cr_blk[m][j] = (float)(c->Cr[m][idx] - cr0_ref[m]);
-                ci_blk[m][j] = (float)(c->Ci[m][idx] - ci0_ref[m]);
+                cr_blk[m][BLK_PAD + j] = (float)(c->Cr[m][idx] - cr0_ref[m]);
+                ci_blk[m][BLK_PAD + j] = (float)(c->Ci[m][idx] - ci0_ref[m]);
             }
         }
-        uint8_t need_d[RB_MAX + 8];
+        uint8_t need_d[RB_MAX + 24];
         memset(need_d, 0, sizeof(need_d));
         for (int k = 0; k < K; k++) {
             if (!c->k_active[k]) continue;
@@ -2709,7 +2786,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
             int cur = (int)(t % RB_MAX);
             int prev = (int)((t - 1) % RB_MAX);
             int b = (int)(t % BPW);
-            int it_b = (int)(t - b_base);
+            int it_b = BLK_PAD + (int)(t - b_base);
             double *R_cur  = c->R  + (size_t)cur * K;
             double *RL_cur = c->RL + (size_t)cur * K;
             const double *R_prev = c->R + (size_t)prev * K;
@@ -2720,34 +2797,38 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 if (!c->k_active[k]) {
                     /* Once all ring rows for an inactive slice are cleared, skip dead stores */
                     if (c->k_clean_cnt[k] < g_rows_max[k]) {
-                        float *Ak = c->A + (g_off_A[k] + (size_t)(t & (g_rows_A[k] - 1))) * N_STRIDE;
+                        float *Ak = c->A + (g_off_A[k] + (size_t)(t & (g_rows_A[k] - 1))) * P_STRIDE;
                         float *Gdk = c->Gdot + (g_off_D[k] + (size_t)(t & (g_rows_D[k] - 1))) * 32;
                         float *Ghk = c->Gdash + (g_off_H[k] + (size_t)(t & (g_rows_H[k] - 1))) * 32;
-                        for (int n = 0; n < N_STRIDE; n++) Ak[n] = -1e20f;
+                        for (int n = 0; n < P_STRIDE; n++) Ak[n] = -1e20f;
                         for (int n = 0; n < 32; n++) { Gdk[n] = -1e20f; Ghk[n] = -1e20f; }
                         if (c->k_clean_cnt[k] == 0) {
-                            float *Gk = c->G_last + (size_t)k * N_STRIDE;
-                            for (int n = 0; n < N_STRIDE; n++) Gk[n] = -1e20f;
+                            float *Alk = c->A_last + (size_t)k * N_STRIDE;
+                            float *Gk  = c->G_last + (size_t)k * P_STRIDE;
+                            for (int n = 0; n < N_STRIDE; n++) Alk[n] = -1e20f;
+                            for (int n = 0; n < P_STRIDE; n++) Gk[n] = -1e20f;
                         }
                         c->k_clean_cnt[k]++;
                     }
                     R_cur[k] = R_prev[k] + IDLE_STAY;
-                    c->best_ch_val[(size_t)cur * K + k] = -1e30;
-                    c->best_ch_node[(size_t)cur * K + k] = 1;
+                    c->best_ch_val[(size_t)k * RB_MAX + cur] = -1e30;
+                    c->best_ch_node[(size_t)k * RB_MAX + cur] = 1;
                 } else {
                     c->k_clean_cnt[k] = 0;
                 }
             }
 
-            /* Sparse duration seg_llr[d]: SIMD over active duration chunks (runtime AVX2 on x86, native NEON on ARM64) */
+            /* Sparse duration seg_llr[d]: SIMD over active duration chunks (runtime AVX2 on x86, native NEON on ARM64).
+             * Round odd dlim > 24 up to even when dlim+1 is in range so Part 2 even SIMD interpolates dlim with zero scalar tail. */
             int64_t avail = t - c->dp_start_t;
             int dlim = (int)(dm_active < avail ? dm_active : avail);
+            int dlim_simd = (dlim > 24 && (dlim & 1) && dlim + 1 <= avail && dlim + 1 <= dm_blk) ? (dlim + 1) : dlim;
 #ifdef SG_ARM_NEON
-            fill_seg_llr_neon(seg_llr, dlim, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
+            fill_seg_llr_neon(seg_llr, dlim_simd, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
 #else
 #ifdef SG_X86_AVX2
             if (g_use_avx2) {
-                fill_seg_llr_avx2(seg_llr, dlim, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
+                fill_seg_llr_avx2(seg_llr, dlim_simd, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
             } else
 #endif
             {
@@ -2755,7 +2836,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 for (int d = 1; d <= d_exact; d++) {
                     if (need_d[d]) seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, &cp);
                 }
-                for (int d = 26; d <= dlim; d += 2) {
+                for (int d = 26; d <= dlim_simd; d += 2) {
                     int want_cur = need_d[d] || need_d[d - 1] || (d + 1 <= dlim && need_d[d + 1]);
                     if (!want_cur) continue;
                     seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, &cp);
@@ -2766,8 +2847,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
                         seg_llr[d - 1] = 0.5 * (seg_llr[d - 2] + seg_llr[d]);
                     }
                 }
-                if (dlim > 24 && (dlim & 1) && need_d[dlim]) {
-                    seg_llr[dlim] = coh_seg_llr_blk(it_b - dlim, it_b, cr_blk, ci_blk, p_blk, &cp);
+                if (dlim_simd > 24 && (dlim_simd & 1) && need_d[dlim_simd]) {
+                    seg_llr[dlim_simd] = coh_seg_llr_blk(it_b - dlim_simd, it_b, cr_blk, ci_blk, p_blk, &cp);
                 }
             }
 #endif
@@ -2775,18 +2856,24 @@ HOT_CLONES void sg_itila3_step(void *p) {
             for (int k = 0; k < K; k++) {
                 if (!c->k_active[k]) continue;
                 const int64_t mA = g_rows_A[k] - 1, mD = g_rows_D[k] - 1, mH = g_rows_H[k] - 1;
-                float *__restrict__ Ak_base  = c->A     + g_off_A[k] * N_STRIDE;
+                float *__restrict__ Ak_base  = c->A     + g_off_A[k] * P_STRIDE;
                 float *__restrict__ Gdk_base = c->Gdot  + g_off_D[k] * 32;
                 float *__restrict__ Ghk_base = c->Gdash + g_off_H[k] * 32;
-                float *__restrict__ Ak  = Ak_base  + (size_t)(t & mA) * N_STRIDE;
-                float *__restrict__ Gk  = c->G_last + (size_t)k * N_STRIDE;
+                float *__restrict__ Ak_ring  = Ak_base  + (size_t)(t & mA) * P_STRIDE;
+                float *__restrict__ Gk  = c->G_last + (size_t)k * P_STRIDE;
                 float *__restrict__ Gdk = Gdk_base + (size_t)(t & mD) * 32;
                 float *__restrict__ Ghk = Ghk_base + (size_t)(t & mH) * 32;
+                const double  *__restrict__ rswv_k = c->root_sw_val  + (size_t)k * RB_MAX;
+                const uint8_t *__restrict__ rswc_k = c->root_sw_code + (size_t)k * RB_MAX;
+                double  *__restrict__ bcv_k = c->best_ch_val  + (size_t)k * RB_MAX;
+                int16_t *__restrict__ bcn_k = c->best_ch_node + (size_t)k * RB_MAX;
                 uint8_t *__restrict__ bpAk = c->bpA + ((size_t)b * K + k) * MAX_NODES;
-                uint8_t *__restrict__ bpGk = c->bpG + ((size_t)b * K + k) * MAX_NODES;
+                uint8_t *__restrict__ bpGk = c->bpG + ((size_t)b * K + k) * P_STRIDE;
                 int dstep = (g_units[k] >= 14.0) ? 2 : 1; /* 10 ms grid <17 WPM (<=6% of dit), 5 ms above */
 
-                for (int n = 0; n < N_STRIDE; n++) { Ak[n] = -1e20f; Gk[n] = -1e20f; }
+                float Ak[N_STRIDE] __attribute__((aligned(32)));
+                for (int n = 0; n < N_STRIDE; n++) Ak[n] = -1e20f;
+                for (int n = 0; n < P_STRIDE; n++) Gk[n] = -1e20f;
 
                 /* Contiguous 32-wide AVX2 DIT transitions */
                 double best_root_e = -1e30;
@@ -2802,15 +2889,14 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 for (int d = dlo; d <= dhi; d += dstep) {
                     int row = (int)((t - d) & (RB_MAX - 1));
                     double em_dit = seg_llr[d] + c->lp_dit[k][d];
-                    double rbest = c->root_sw_val[(size_t)row * K + k];
-                    double sce = rbest + em_dit;
+                    double sce = rswv_k[row] + em_dit;
                     if (sce > best_root_e) {
                         best_root_e = sce; best_de = d;
-                        best_srce = c->root_sw_code[(size_t)row * K + k];
                     }
                     const float *__restrict__ gdr = Gdk_base + (size_t)((t - d) & mD) * 32;
                     argmax_step32(gdr, (float)em_dit, d, vb, vi);
                 }
+                if (best_root_e > -1e29) best_srce = rswc_k[(t - best_de) & (RB_MAX - 1)];
                 for (int j = 0; j < VK; j++) { memcpy(best_dot + VL * j, &vb[j], sizeof vb[j]); memcpy(bpa_dot + VL * j, &vi[j], sizeof vi[j]); }
                 for (int i = 0; i < g_tr.n_dot_nr; i++) {
                     int ch = g_tr.dot_nr_kid[i];
@@ -2834,15 +2920,14 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 for (int d = dlo; d <= dhi; d += dstep) {
                     int row = (int)((t - d) & (RB_MAX - 1));
                     double em_dah = seg_llr[d] + c->lp_dah[k][d];
-                    double rbest = c->root_sw_val[(size_t)row * K + k];
-                    double sct = rbest + em_dah;
+                    double sct = rswv_k[row] + em_dah;
                     if (sct > best_root_t) {
                         best_root_t = sct; best_dt = d;
-                        best_srct = c->root_sw_code[(size_t)row * K + k];
                     }
                     const float *__restrict__ ghr = Ghk_base + (size_t)((t - d) & mH) * 32;
                     argmax_step32(ghr, (float)em_dah, d, vb, vi);
                 }
+                if (best_root_t > -1e29) best_srct = rswc_k[(t - best_dt) & (RB_MAX - 1)];
                 for (int j = 0; j < VK; j++) { memcpy(best_dash + VL * j, &vb[j], sizeof vb[j]); memcpy(bpa_dash + VL * j, &vi[j], sizeof vi[j]); }
                 for (int i = 0; i < g_tr.n_dash_nr; i++) {
                     int ch = g_tr.dash_nr_kid[i];
@@ -2860,23 +2945,23 @@ HOT_CLONES void sg_itila3_step(void *p) {
                     double v = (double)Ak[n] + g_tr.char_prior[n];
                     if (v > bcv) { bcv = v; bcn = n; }
                 }
-                c->best_ch_val[(size_t)cur * K + k] = bcv;
-                c->best_ch_node[(size_t)cur * K + k] = (int16_t)bcn;
+                bcv_k[cur] = bcv;
+                bcn_k[cur] = (int16_t)bcn;
+                memcpy(Ak_ring, Ak, P_STRIDE * sizeof(float));
+                if (t == e_blk) memcpy(c->A_last + (size_t)k * N_STRIDE, Ak, N_STRIDE * sizeof(float));
 
-                /* AVX2-vectorizable 64-wide intra-character element gap loop */
-                int32_t bpg_tmp[N_STRIDE] __attribute__((aligned(32)));
-                for (int n = 0; n < N_STRIDE; n++) bpg_tmp[n] = 0;
+                /* Single 32-lane GE pass over the 27 packed internal parent nodes (1..n_parents < 32) */
+                int32_t bpg_tmp[P_STRIDE] __attribute__((aligned(32)));
+                for (int n = 0; n < P_STRIDE; n++) bpg_tmp[n] = 0;
                 dlo = c->ge_lo[k]; dhi = c->ge_hi[k];
                 if (dhi > avail) dhi = (int)avail;
-                for (int half = 0; half < N_STRIDE; half += 32) {   /* two 32-lane passes keep each in registers */
-                    for (int j = 0; j < VK; j++) { memcpy(&vb[j], Gk + half + VL * j, sizeof vb[j]); memcpy(&vi[j], bpg_tmp + half + VL * j, sizeof vi[j]); }
-                    for (int d = dlo; d <= dhi; d += dstep) {
-                        int row = (int)((t - d) & mA);
-                        argmax_step32(Ak_base + (size_t)row * N_STRIDE + half, (float)c->lp_ge[k][d], d, vb, vi);
-                    }
-                    for (int j = 0; j < VK; j++) { memcpy(Gk + half + VL * j, &vb[j], sizeof vb[j]); memcpy(bpg_tmp + half + VL * j, &vi[j], sizeof vi[j]); }
+                for (int j = 0; j < VK; j++) { memcpy(&vb[j], Gk + VL * j, sizeof vb[j]); memcpy(&vi[j], bpg_tmp + VL * j, sizeof vi[j]); }
+                for (int d = dlo; d <= dhi; d += dstep) {
+                    int row = (int)((t - d) & mA);
+                    argmax_step32(Ak_base + (size_t)row * P_STRIDE, (float)c->lp_ge[k][d], d, vb, vi);
                 }
-                for (int n = 1; n < N; n++) bpGk[n] = (uint8_t)bpg_tmp[n];
+                for (int j = 0; j < VK; j++) { memcpy(Gk + VL * j, &vb[j], sizeof vb[j]); memcpy(bpg_tmp + VL * j, &vi[j], sizeof vi[j]); }
+                for (int n = 1; n <= g_tr.n_parents; n++) bpGk[n] = (uint8_t)bpg_tmp[n];
 
                 /* Pack parent values ONCE per tick for contiguous 32-wide AVX2 mark transitions */
                 for (int i = 0; i < g_tr.n_dot_nr; i++) Gdk[i] = Gk[g_tr.dot_nr_parent[i]];
@@ -2888,29 +2973,35 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 if (dhi > avail) dhi = (int)avail;
                 double best_rl = -1e30;
                 int best_rld = 1, best_rln = 1;
+                const double *__restrict__ lp_gl_k = c->lp_gl[k];
                 for (int d = dlo; d <= dhi; d += dstep) {
                     int row = (int)((t - d) & (RB_MAX - 1));
-                    double sc = c->best_ch_val[(size_t)row * K + k] + c->lp_gl[k][d] + LOG_P_LGAP;
-                    if (sc > best_rl) {
-                        best_rl = sc; best_rld = d;
-                        best_rln = c->best_ch_node[(size_t)row * K + k];
-                    }
+                    double sc = bcv_k[row] + lp_gl_k[d];
+                    if (sc > best_rl) { best_rl = sc; best_rld = d; }
                 }
-                RL_cur[k] = best_rl;
+                if (best_rl > -1e29) {
+                    RL_cur[k] = best_rl + LOG_P_LGAP;
+                    best_rln = bcn_k[(t - best_rld) & (RB_MAX - 1)];
+                } else {
+                    RL_cur[k] = -1e30;
+                }
                 c->bpRL_d[(size_t)b * K + k] = (int16_t)best_rld;
                 c->bpRL_n[(size_t)b * K + k] = (int16_t)best_rln;
 
                 dlo = c->gw_lo[k]; dhi = c->gw_hi[k];
                 if (dhi > avail) dhi = (int)avail;
                 double best_w = R_prev[k] + IDLE_STAY;
+                double best_wg = best_w - LOG_P_WGAP;
                 int best_wd = -1, best_wn = 0;
+                const double *__restrict__ lp_gw_k = c->lp_gw[k];
                 for (int d = dlo; d <= dhi; d += dstep) {
                     int row = (int)((t - d) & (RB_MAX - 1));
-                    double sc = c->best_ch_val[(size_t)row * K + k] + c->lp_gw[k][d] + LOG_P_WGAP;
-                    if (sc > best_w) {
-                        best_w = sc; best_wd = d;
-                        best_wn = c->best_ch_node[(size_t)row * K + k];
-                    }
+                    double sc = bcv_k[row] + lp_gw_k[d];
+                    if (sc > best_wg) { best_wg = sc; best_wd = d; }
+                }
+                if (best_wd > 0) {
+                    best_w = best_wg + LOG_P_WGAP;
+                    best_wn = bcn_k[(t - best_wd) & (RB_MAX - 1)];
                 }
                 R_cur[k] = best_w;
                 c->bpR_d[(size_t)b * K + k] = (int16_t)best_wd;
@@ -2921,31 +3012,48 @@ HOT_CLONES void sg_itila3_step(void *p) {
             double tick_best_bcv = -1e30;
             for (int k = 0; k < K; k++) {
                 if (c->k_active[k]) {
-                    double v = c->best_ch_val[(size_t)cur * K + k];
+                    double v = c->best_ch_val[(size_t)k * RB_MAX + cur];
                     if (v > tick_best_bcv) tick_best_bcv = v;
                 }
             }
             if (tick_best_bcv > -1e19) {
                 for (int k = 0; k < K; k++) {
                     if (c->k_active[k]) {
-                        blk_ev_sum[k] += clipd(c->best_ch_val[(size_t)cur * K + k] - tick_best_bcv, -15.0, 0.0);
+                        blk_ev_sum[k] += clipd(c->best_ch_val[(size_t)k * RB_MAX + cur] - tick_best_bcv, -15.0, 0.0);
                     }
                 }
                 blk_ev_n++;
             }
 
+            /* Exact O(K) root switch transition: SWITCH_FAR < SWITCH_ADJ < 0, so the global max
+             * plus SWITCH_FAR is strictly dominated whenever k or k+-1 holds that max. */
+            double j_val[K_SPEEDS];
+            uint8_t j_code[K_SPEEDS];
+            double far_val = -1e30;
+            uint8_t far_code = 0;
+            for (int j = 0; j < K; j++) {
+                double rv = R_cur[j], lv = RL_cur[j];
+                double mv = (lv > rv) ? lv : rv;
+                uint8_t mc = (lv > rv) ? (uint8_t)(2 * j + 1) : (uint8_t)(2 * j);
+                j_val[j] = mv;
+                j_code[j] = mc;
+                if (mv > far_val) { far_val = mv; far_code = mc; }
+            }
+            double far_sw = far_val + SWITCH_FAR;
             for (int k = 0; k < K; k++) {
-                double rbest = -1e30;
-                uint8_t rcode = (uint8_t)(2 * k);
-                for (int j = 0; j < K; j++) {
-                    double sw = (j == k) ? 0.0 : (abs(j - k) == 1 ? SWITCH_ADJ : SWITCH_FAR);
-                    double rv = R_cur[j] + sw;
-                    double lv = RL_cur[j] + sw;
-                    if (rv > rbest) { rbest = rv; rcode = (uint8_t)(2 * j); }
-                    if (lv > rbest) { rbest = lv; rcode = (uint8_t)(2 * j + 1); }
+                double rbest = far_sw;
+                uint8_t rcode = far_code;
+                if (j_val[k] > rbest) { rbest = j_val[k]; rcode = j_code[k]; }
+                if (k > 0) {
+                    double av = j_val[k - 1] + SWITCH_ADJ;
+                    if (av > rbest) { rbest = av; rcode = j_code[k - 1]; }
                 }
-                c->root_sw_val[(size_t)cur * K + k] = rbest;
-                c->root_sw_code[(size_t)cur * K + k] = rcode;
+                if (k + 1 < K) {
+                    double av = j_val[k + 1] + SWITCH_ADJ;
+                    if (av > rbest) { rbest = av; rcode = j_code[k + 1]; }
+                }
+                c->root_sw_val[(size_t)k * RB_MAX + cur] = rbest;
+                c->root_sw_code[(size_t)k * RB_MAX + cur] = rcode;
             }
         }
 
@@ -2966,17 +3074,19 @@ HOT_CLONES void sg_itila3_step(void *p) {
         double ev_k[K_SPEEDS];
         double best_ev = -1e30;
         for (int k = 0; k < K; k++) {
-            const float *Ak_t = c->A + (g_off_A[k] + (size_t)(t_now & (g_rows_A[k] - 1))) * N_STRIDE;
-            const float *Gk_t = c->G_last + (size_t)k * N_STRIDE;
+            const float *Ak_t = c->A_last + (size_t)k * N_STRIDE;
+            const float *Gk_t = c->G_last + (size_t)k * P_STRIDE;
             double ek = RL_t[k];
             if (R_t[k]  > best_sc) { best_sc = R_t[k];  kind = 0; bk = k; bn = 0; }
             if (RL_t[k] > best_sc) { best_sc = RL_t[k]; kind = 1; bk = k; bn = 0; }
             for (int n = 1; n < N; n++) {
                 double av = (double)Ak_t[n];
-                double gv = (double)Gk_t[n];
                 if (av > ek) ek = av;
-                if (gv > ek) ek = gv;
                 if (av > best_sc) { best_sc = av; kind = 2; bk = k; bn = n; }
+            }
+            for (int n = 1; n <= g_tr.n_parents; n++) {
+                double gv = (double)Gk_t[n];
+                if (gv > ek) ek = gv;
                 if (gv > best_sc) { best_sc = gv; kind = 3; bk = k; bn = n; }
             }
             ev_k[k] = ek;
@@ -3064,7 +3174,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 }
                 tt -= d;
             } else {
-                int d = c->bpG[((size_t)bb * K + bk) * MAX_NODES + bn];
+                if (bn <= 0 || bn > g_tr.n_parents) break;
+                int d = c->bpG[((size_t)bb * K + bk) * P_STRIDE + bn];
                 if (d <= 0 || tt - d < c->dp_start_t) break;
                 if (n_tb > 0 && tb_buf[n_tb - 1].ch != ' ') {
                     tb_char_t *ch = &tb_buf[n_tb - 1];
