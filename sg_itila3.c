@@ -17,129 +17,19 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef __AVX2__
+#if defined(__AVX2__) || (defined(__x86_64__) && defined(__GNUC__) && !defined(__clang__))
 #include <immintrin.h>
-#define SG_VEC256 1
-#elif defined(__aarch64__)
-/* The AVX2 intrinsics the signal match uses, on pairs of NEON registers: the same algorithm on ARM (Pi 4). */
-#include <arm_neon.h>
-#define SG_VEC256 1
-typedef struct { float32x4_t lo, hi; } __m256;
-typedef struct { int32x4_t lo, hi; } __m256i;
-#define _CMP_LT_OQ 0x11
-#define _CMP_LE_OQ 0x12
-#define _CMP_GE_OQ 0x1d
-#define _CMP_GT_OQ 0x1e
-#define N2F(op, a, b) ((__m256){ op((a).lo, (b).lo), op((a).hi, (b).hi) })
-#define N2I(op, a, b) ((__m256i){ op((a).lo, (b).lo), op((a).hi, (b).hi) })
-static inline __m256 _mm256_set1_ps(float x) { return (__m256){ vdupq_n_f32(x), vdupq_n_f32(x) }; }
-static inline __m256 _mm256_setzero_ps(void) { return _mm256_set1_ps(0.0f); }
-static inline __m256 _mm256_setr_ps(float a, float b, float c, float d, float e, float f, float g, float h) {
-    float v[8] = {a, b, c, d, e, f, g, h};
-    return (__m256){ vld1q_f32(v), vld1q_f32(v + 4) };
-}
-static inline __m256i _mm256_set1_epi32(int x) { return (__m256i){ vdupq_n_s32(x), vdupq_n_s32(x) }; }
-static inline __m256i _mm256_setr_epi32(int a, int b, int c, int d, int e, int f, int g, int h) {
-    int32_t v[8] = {a, b, c, d, e, f, g, h};
-    return (__m256i){ vld1q_s32(v), vld1q_s32(v + 4) };
-}
-static inline __m256 _mm256_loadu_ps(const float *p) { return (__m256){ vld1q_f32(p), vld1q_f32(p + 4) }; }
-static inline void _mm256_store_ps(float *p, __m256 a) { vst1q_f32(p, a.lo); vst1q_f32(p + 4, a.hi); }
-static inline __m256i _mm256_loadu_si256(const __m256i *p) {
-    const int32_t *q = (const int32_t *)p;
-    return (__m256i){ vld1q_s32(q), vld1q_s32(q + 4) };
-}
-static inline __m256 _mm256_add_ps(__m256 a, __m256 b) { return N2F(vaddq_f32, a, b); }
-static inline __m256 _mm256_sub_ps(__m256 a, __m256 b) { return N2F(vsubq_f32, a, b); }
-static inline __m256 _mm256_mul_ps(__m256 a, __m256 b) { return N2F(vmulq_f32, a, b); }
-static inline __m256 _mm256_fmadd_ps(__m256 a, __m256 b, __m256 c) {      /* a*b + c, one rounding */
-    return (__m256){ vfmaq_f32(c.lo, a.lo, b.lo), vfmaq_f32(c.hi, a.hi, b.hi) };
-}
-static inline __m256 _mm256_fmsub_ps(__m256 a, __m256 b, __m256 c) {      /* a*b - c */
-    return (__m256){ vfmaq_f32(vnegq_f32(c.lo), a.lo, b.lo), vfmaq_f32(vnegq_f32(c.hi), a.hi, b.hi) };
-}
-static inline __m256 _mm256_fnmadd_ps(__m256 a, __m256 b, __m256 c) {     /* c - a*b */
-    return (__m256){ vfmsq_f32(c.lo, a.lo, b.lo), vfmsq_f32(c.hi, a.hi, b.hi) };
-}
-static inline float32x4_t sg_maxq(float32x4_t a, float32x4_t b) { return vbslq_f32(vcgtq_f32(a, b), a, b); }
-static inline float32x4_t sg_minq(float32x4_t a, float32x4_t b) { return vbslq_f32(vcltq_f32(a, b), a, b); }
-static inline __m256 _mm256_max_ps(__m256 a, __m256 b) { return N2F(sg_maxq, a, b); }  /* x86: a > b ? a : b */
-static inline __m256 _mm256_min_ps(__m256 a, __m256 b) { return N2F(sg_minq, a, b); }  /* x86: a < b ? a : b */
-static inline __m256 _mm256_floor_ps(__m256 a) { return (__m256){ vrndmq_f32(a.lo), vrndmq_f32(a.hi) }; }
-static inline __m256 _mm256_sqrt_ps(__m256 a) { return (__m256){ vsqrtq_f32(a.lo), vsqrtq_f32(a.hi) }; }
-static inline float32x4_t sg_rcpq(float32x4_t a) { float32x4_t r = vrecpeq_f32(a); return vmulq_f32(r, vrecpsq_f32(a, r)); }
-static inline __m256 _mm256_rcp_ps(__m256 a) { return (__m256){ sg_rcpq(a.lo), sg_rcpq(a.hi) }; }  /* ~16 bits; x86 ~12 */
-static inline __m256 _mm256_cvtepi32_ps(__m256i a) { return (__m256){ vcvtq_f32_s32(a.lo), vcvtq_f32_s32(a.hi) }; }
-static inline __m256i _mm256_cvttps_epi32(__m256 a) { return (__m256i){ vcvtq_s32_f32(a.lo), vcvtq_s32_f32(a.hi) }; }
-static inline __m256i _mm256_castps_si256(__m256 a) {
-    return (__m256i){ vreinterpretq_s32_f32(a.lo), vreinterpretq_s32_f32(a.hi) };
-}
-static inline __m256 _mm256_castsi256_ps(__m256i a) {
-    return (__m256){ vreinterpretq_f32_s32(a.lo), vreinterpretq_f32_s32(a.hi) };
-}
-static inline __m256i _mm256_and_si256(__m256i a, __m256i b) { return N2I(vandq_s32, a, b); }
-static inline __m256i _mm256_or_si256(__m256i a, __m256i b) { return N2I(vorrq_s32, a, b); }
-static inline __m256 _mm256_and_ps(__m256 a, __m256 b) {
-    return _mm256_castsi256_ps(_mm256_and_si256(_mm256_castps_si256(a), _mm256_castps_si256(b)));
-}
-static inline __m256i _mm256_add_epi32(__m256i a, __m256i b) { return N2I(vaddq_s32, a, b); }
-static inline __m256i _mm256_sub_epi32(__m256i a, __m256i b) { return N2I(vsubq_s32, a, b); }
-#define _mm256_srli_epi32(a, n) ((__m256i){ vreinterpretq_s32_u32(vshrq_n_u32(vreinterpretq_u32_s32((a).lo), (n))), \
-                                            vreinterpretq_s32_u32(vshrq_n_u32(vreinterpretq_u32_s32((a).hi), (n))) })
-#define _mm256_slli_epi32(a, n) ((__m256i){ vshlq_n_s32((a).lo, (n)), vshlq_n_s32((a).hi, (n)) })
-static inline uint32x4_t sg_cmpq(float32x4_t a, float32x4_t b, int pred) {
-    switch (pred) {
-    case _CMP_LT_OQ: return vcltq_f32(a, b);
-    case _CMP_LE_OQ: return vcleq_f32(a, b);
-    case _CMP_GE_OQ: return vcgeq_f32(a, b);
-    default:         return vcgtq_f32(a, b);
-    }
-}
-static inline __m256 _mm256_cmp_ps(__m256 a, __m256 b, int pred) {
-    return (__m256){ vreinterpretq_f32_u32(sg_cmpq(a.lo, b.lo, pred)), vreinterpretq_f32_u32(sg_cmpq(a.hi, b.hi, pred)) };
-}
-static inline float32x4_t sg_blendvq(float32x4_t a, float32x4_t b, float32x4_t m) {   /* b where m's sign bit is set */
-    uint32x4_t s = vreinterpretq_u32_s32(vshrq_n_s32(vreinterpretq_s32_f32(m), 31));
-    return vbslq_f32(s, b, a);
-}
-static inline __m256 _mm256_blendv_ps(__m256 a, __m256 b, __m256 m) {
-    return (__m256){ sg_blendvq(a.lo, b.lo, m.lo), sg_blendvq(a.hi, b.hi, m.hi) };
-}
-static inline __m256 _mm256_blend_ps(__m256 a, __m256 b, int imm) {                    /* b in lanes whose imm bit is set */
-    float x[8], y[8];
-    _mm256_store_ps(x, a); _mm256_store_ps(y, b);
-    for (int j = 0; j < 8; j++) if (imm >> j & 1) x[j] = y[j];
-    return _mm256_loadu_ps(x);
-}
-static inline int _mm256_movemask_ps(__m256 a) {
-    uint32_t v[8];
-    vst1q_u32(v, vreinterpretq_u32_f32(a.lo)); vst1q_u32(v + 4, vreinterpretq_u32_f32(a.hi));
-    int r = 0;
-    for (int j = 0; j < 8; j++) r |= (int)(v[j] >> 31) << j;
-    return r;
-}
-static inline __m256 _mm256_permutevar8x32_ps(__m256 a, __m256i idx) {
-    float x[8], y[8];
-    int32_t k[8];
-    _mm256_store_ps(x, a);
-    vst1q_s32(k, idx.lo); vst1q_s32(k + 4, idx.hi);
-    for (int j = 0; j < 8; j++) y[j] = x[k[j] & 7];
-    return _mm256_loadu_ps(y);
-}
-static inline __m256 _mm256_shuffle_ps_0x88(__m256 a, __m256 b) {   /* per 128-bit half: a0 a2 b0 b2 */
-    return (__m256){ vuzp1q_f32(a.lo, b.lo), vuzp1q_f32(a.hi, b.hi) };
-}
-#define _mm256_shuffle_ps(a, b, imm) _mm256_shuffle_ps_0x88((a), (b))
-static inline __m256 _mm256_i32gather_ps(const float *base, __m256i idx, int scale) {
-    int32_t k[8];
-    float y[8];
-    (void)scale;
-    vst1q_s32(k, idx.lo); vst1q_s32(k + 4, idx.hi);
-    for (int j = 0; j < 8; j++) y[j] = base[k[j]];
-    return _mm256_loadu_ps(y);
-}
+#define SG_X86_AVX2 1
+#ifdef __AVX2__
+#define SG_AVX2_TARGET
+#else
+#define SG_AVX2_TARGET __attribute__((target("avx2,fma")))
 #endif
-/* Hot loops built twice, AVX2/FMA and baseline, chosen at load time, as in itila2: a portable build gets most of the native speed. */
+#elif defined(__aarch64__)
+#include <arm_neon.h>
+#define SG_ARM_NEON 1
+#endif
+/* Hot loops built twice, AVX2/FMA and baseline, chosen at load time, as in itila2: a portable build gets native speed. */
 #if defined(__GNUC__) && !defined(__clang__) && defined(__x86_64__)
 #define HOT_CLONES __attribute__((target_clones("arch=x86-64-v3", "default")))
 #else
@@ -192,9 +82,18 @@ static inline void argmax_step32(const float *__restrict__ row, float add, int32
 #define RD_MAX       4.5
 _Static_assert((RB_MAX & (RB_MAX - 1)) == 0, "the DP rows t - d (>= 0) use a mask for % RB_MAX");
 #define BPW          1024         /* 5.12 s ring buffer of backpointers (holds slow-CW adaptive lag) */
-#define HRING        8192         /* 40.96 s power-of-2 history ring (>20 s EM + 5 s BPW) */
+#define HRING        8192         /* 40.96 s power-of-2 yp_ring history (>20 s EM + 5 s BPW) */
 #define HRING_MASK   (HRING - 1)
-#define QCAP         16384        /* 81.92 s SPSC input queue */
+#define ZRING        512          /* 2.56 s raw baseband ring (update_psd reads last COH_FFT_N=256) */
+#define ZRING_MASK   (ZRING - 1)
+#define URING        128          /* 0.64 s NCO-demixed ring (probe reads 4, block reads STEP=50) */
+#define URING_MASK   (URING - 1)
+#define SRING        4096         /* 20.48 s causal a_ref/sig_p/has_sig ring */
+#define SRING_MASK   (SRING - 1)
+#define PRING        2048         /* 10.24 s DP prefix-sum ring (max lookback BPW+RB_MAX=1280) */
+#define PRING_MASK   (PRING - 1)
+#define DP_RELEASE_TICKS (15 * RATE) /* release DP buffers after 15 s of silence */
+#define QCAP         4096         /* 20.48 s SPSC input queue */
 #define QMASK        (QCAP - 1)
 #define M_FREQ       3
 #define COH_FFT_N    256
@@ -298,8 +197,9 @@ typedef struct {
     double mark_llr;
     int d_lgap;
     int d_wgap;
-    int n_dits, n_dahs, n_egaps;
+    int n_dits, n_dahs, n_egaps, n_elem;
     int dits[8], dahs[8], egaps[8];
+    int64_t elem_s[8], elem_e[8];
 } tb_char_t;
 
 typedef struct {
@@ -316,13 +216,13 @@ typedef struct {
     int64_t prev_end_committed;
     int64_t last_renorm_t;
 
-    double *zr_ring, *zi_ring;    /* raw 200 Hz complex baseband */
-    double *ur_ring, *ui_ring;    /* NCO-demixed raw baseband */
-    double *yp_ring;              /* 20 ms coherent probe magnitude */
-    double *Cr[M_FREQ], *Ci[M_FREQ]; /* SNR-normalized soft-limited prefix sums */
-    double *P_ring;               /* prefix sum of |u'|^2 for exact Cauchy-Schwarz skip */
-    double *a_ring, *s_ring;      /* causal a_ref, sig_p per tick */
-    uint8_t *hs_ring;
+    float zr_ring[ZRING], zi_ring[ZRING]; /* raw 200 Hz complex baseband */
+    double ur_ring[URING], ui_ring[URING]; /* NCO-demixed raw baseband */
+    float *yp_ring;               /* 20 ms coherent probe magnitude (HRING) */
+    double *Cr[M_FREQ], *Ci[M_FREQ]; /* SNR-normalized soft-limited prefix sums (PRING, DP-only) */
+    double *P_ring;               /* prefix sum of |u'|^2 for Cauchy-Schwarz skip (PRING, DP-only) */
+    float *a_ring, *s_ring;       /* causal a_ref, sig_p per tick (SRING) */
+    uint8_t *hs_ring;             /* causal has_sig per tick (SRING) */
 
     double f_track;
     int f_locked;
@@ -364,11 +264,11 @@ typedef struct {
     int16_t *bpR_d, *bpR_n, *bpRL_d, *bpRL_n;
     uint8_t *bpSrc;
 
-    double lp_dit[K_SPEEDS][RB_MAX];
-    double lp_dah[K_SPEEDS][RB_MAX];
-    double lp_ge [K_SPEEDS][RB_MAX];
-    double lp_gl [K_SPEEDS][RB_MAX];
-    double lp_gw [K_SPEEDS][RB_MAX];
+    double (*lp_dit)[RB_MAX];     /* DP-only duration tables (freed on quiet sleep) */
+    double (*lp_dah)[RB_MAX];
+    double (*lp_ge )[RB_MAX];
+    double (*lp_gl )[RB_MAX];
+    double (*lp_gw )[RB_MAX];
     int dit_lo[K_SPEEDS], dit_hi[K_SPEEDS];
     int dah_lo[K_SPEEDS], dah_hi[K_SPEEDS];
     int ge_lo[K_SPEEDS],  ge_hi[K_SPEEDS];
@@ -415,7 +315,7 @@ static morse_tree_t g_tr;
 static double g_speeds[K_SPEEDS], g_units[K_SPEEDS];
 /* Per-speed ring rows of A, Gdot and Gdash: a power of two above the furthest lag that speed's element-gap, dit and
  * dah searches can read at any fist (|dw| <= DW_MAX, rd <= RD_MAX); g_off_* are each speed's first row. */
-static int g_rows_A[K_SPEEDS], g_rows_D[K_SPEEDS], g_rows_H[K_SPEEDS];
+static int g_rows_A[K_SPEEDS], g_rows_D[K_SPEEDS], g_rows_H[K_SPEEDS], g_rows_max[K_SPEEDS];
 static size_t g_off_A[K_SPEEDS], g_off_D[K_SPEEDS], g_off_H[K_SPEEDS], g_tot_A, g_tot_D, g_tot_H;
 static double g_log_d[RB_MAX];
 static double g_hann256[COH_FFT_N];
@@ -425,6 +325,9 @@ static double g_df_cos[M_FREQ], g_df_sin[M_FREQ];
 static FILE  *g_dump_fp = NULL;
 static pthread_mutex_t g_dump_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+#ifdef SG_X86_AVX2
+static int g_use_avx2 = 0;
+#endif
 
 static inline double log_i0_exact(double z) {
     if (z <= 0.0) return 0.0;
@@ -515,6 +418,8 @@ static void init_tables_once(void) {
         g_rows_A[k] = ring_rows((int)(2.25 * fmax(1.0, u * (1.0 + DW_MAX))) + 2);
         g_rows_D[k] = ring_rows((int)(2.15 * fmax(1.5, u * (1.0 + DW_MAX))) + 2);
         g_rows_H[k] = ring_rows((int)(1.75 * fmax(3.0, u * (RD_MAX + DW_MAX))) + 2);
+        int rm = g_rows_A[k] > g_rows_D[k] ? g_rows_A[k] : g_rows_D[k];
+        g_rows_max[k] = g_rows_H[k] > rm ? g_rows_H[k] : rm;
         g_off_A[k] = g_tot_A; g_tot_A += (size_t)g_rows_A[k];
         g_off_D[k] = g_tot_D; g_tot_D += (size_t)g_rows_D[k];
         g_off_H[k] = g_tot_H; g_tot_H += (size_t)g_rows_H[k];
@@ -540,6 +445,13 @@ static void init_tables_once(void) {
     if (dp && dp[0]) {
         g_dump_fp = fopen(dp, "a");
     }
+#ifdef SG_X86_AVX2
+#ifdef __AVX2__
+    g_use_avx2 = 1;
+#else
+    g_use_avx2 = (__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+#endif
+#endif
 }
 
 static void init_tables(void) {
@@ -548,6 +460,28 @@ static void init_tables(void) {
 
 static inline double clipd(double x, double lo, double hi) {
     return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static inline float fast_logf_scalar(float x) {
+    union { float f; uint32_t u; } ux = { x };
+    float e = (float)((int)(ux.u >> 23) - 127);
+    ux.u = (ux.u & 0x007fffffu) | 0x3f800000u;
+    float m = ux.f;
+    float y = (m - 1.0f) / (m + 1.0f);
+    float y2 = y * y;
+    float lm = 2.0f * y * (1.0f + y2 * (0.33333333f + y2 * (0.20000000f + y2 * 0.14285714f)));
+    return e * 0.69314718056f + lm;
+}
+
+static inline float fast_expf_neg(float neg_x) {
+    if (neg_x <= -30.0f) return 0.0f;
+    float t = neg_x * 1.44269504089f;
+    float n = floorf(t);
+    float f = t - n;
+    float p = (((0.00961813f * f + 0.05550411f) * f + 0.24022651f) * f + 0.69314718f) * f + 1.0f;
+    union { float f; uint32_t u; } s;
+    s.u = (uint32_t)((int)n + 127) << 23;
+    return p * s.f;
 }
 
 static inline float fast_log_i0f(float z) {
@@ -559,20 +493,12 @@ static inline float fast_log_i0f(float z) {
         return g_log_i0_tbl[idx] + frac * (g_log_i0_tbl[idx + 1] - g_log_i0_tbl[idx]);
     }
     /* Fast IEEE bit-cast logf for z >= 64 (avoids libm logf on strong CW dahs; < 2e-6 error) */
-    float x = 6.28318530718f * z;
-    union { float f; uint32_t u; } ux = { x };
-    float e = (float)((int)(ux.u >> 23) - 127);
-    ux.u = (ux.u & 0x007fffffu) | 0x3f800000u;
-    float m = ux.f;
-    float y = (m - 1.0f) / (m + 1.0f);
-    float y2 = y * y;
-    float lm = 2.0f * y * (1.0f + y2 * (0.33333333f + y2 * (0.20000000f + y2 * 0.14285714f)));
-    float lx = e * 0.69314718056f + lm;
+    float lx = fast_logf_scalar(6.28318530718f * z);
     return z - 0.5f * lx + 0.125f / z;
 }
 
-#ifdef SG_VEC256
-static inline __m256 fast_logf_avx2(__m256 x) {
+#ifdef SG_X86_AVX2
+static inline SG_AVX2_TARGET __m256 fast_logf_avx2(__m256 x) {
     const __m256i exp_mask = _mm256_set1_epi32(0x007fffff);
     const __m256i exp_one  = _mm256_set1_epi32(0x3f800000);
     const __m256i exp_bias = _mm256_set1_epi32(127);
@@ -597,7 +523,7 @@ static inline __m256 fast_logf_avx2(__m256 x) {
     return _mm256_fmadd_ps(e, v_ln2, _mm256_mul_ps(u, p));
 }
 
-static inline __m256 fast_log_i0f_avx2(__m256 z) {
+static inline SG_AVX2_TARGET __m256 fast_log_i0f_avx2(__m256 z) {
     const __m256 v_zero   = _mm256_setzero_ps();
     const __m256 v_thr    = _mm256_set1_ps(3.75f);
     const __m256 v_inv375 = _mm256_set1_ps(1.0f / 3.75f);
@@ -626,7 +552,7 @@ static inline __m256 fast_log_i0f_avx2(__m256 z) {
     return _mm256_blendv_ps(res_hi, res_lo, mask_lo);
 }
 
-static inline __m256 fast_logaddexpf_avx2(__m256 a, __m256 b) {
+static inline SG_AVX2_TARGET __m256 fast_logaddexpf_avx2(__m256 a, __m256 b) {
     __m256 mx = _mm256_max_ps(a, b);
     __m256 mn = _mm256_min_ps(a, b);
     __m256 diff = _mm256_sub_ps(mx, mn);
@@ -648,6 +574,79 @@ static inline __m256 fast_logaddexpf_avx2(__m256 a, __m256 b) {
     l1p = _mm256_fmadd_ps(ex, l1p, _mm256_set1_ps(-0.5002695f));
     l1p = _mm256_fmadd_ps(ex, l1p, _mm256_set1_ps(1.0000180f));
     return _mm256_fmadd_ps(ex, l1p, mx);
+}
+#elif defined(SG_ARM_NEON)
+/* Native 4-wide NEON math (one 128-bit register per vector, exact same polynomials as AVX2). */
+static inline float32x4_t fast_logf_neon(float32x4_t x) {
+    const int32x4_t exp_mask = vdupq_n_s32(0x007fffff);
+    const int32x4_t exp_one  = vdupq_n_s32(0x3f800000);
+    const int32x4_t exp_bias = vdupq_n_s32(127);
+    const float32x4_t v_one   = vdupq_n_f32(1.0f);
+    const float32x4_t v_half  = vdupq_n_f32(0.5f);
+    const float32x4_t v_sqrt2 = vdupq_n_f32(1.41421356f);
+    const float32x4_t v_ln2   = vdupq_n_f32(0.69314718056f);
+    int32x4_t xi = vreinterpretq_s32_f32(x);
+    float32x4_t e = vcvtq_f32_s32(vsubq_s32(vreinterpretq_s32_u32(vshrq_n_u32(vreinterpretq_u32_s32(xi), 23)), exp_bias));
+    float32x4_t m = vreinterpretq_f32_s32(vorrq_s32(vandq_s32(xi, exp_mask), exp_one));
+    uint32x4_t gt = vcgtq_f32(m, v_sqrt2);
+    m = vbslq_f32(gt, vmulq_f32(m, v_half), m);
+    e = vaddq_f32(e, vreinterpretq_f32_u32(vandq_u32(gt, vreinterpretq_u32_f32(v_one))));
+    float32x4_t u = vsubq_f32(m, v_one);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(-0.16666667f), u, vdupq_n_f32(0.14285714f));
+    p = vfmaq_f32(vdupq_n_f32(0.20000000f), u, p);
+    p = vfmaq_f32(vdupq_n_f32(-0.25000000f), u, p);
+    p = vfmaq_f32(vdupq_n_f32(0.33333333f), u, p);
+    p = vfmaq_f32(vdupq_n_f32(-0.50000000f), u, p);
+    p = vfmaq_f32(v_one, u, p);
+    return vfmaq_f32(vmulq_f32(u, p), e, v_ln2);
+}
+
+static inline float32x4_t fast_log_i0f_neon(float32x4_t z) {
+    const float32x4_t v_zero   = vdupq_n_f32(0.0f);
+    const float32x4_t v_thr    = vdupq_n_f32(3.75f);
+    z = vmaxq_f32(z, v_zero);
+    uint32x4_t mask_lo = vcltq_f32(z, v_thr);
+    float32x4_t t = vminq_f32(vmulq_f32(z, vdupq_n_f32(1.0f / 3.75f)), vdupq_n_f32(1.0f));
+    float32x4_t t2 = vmulq_f32(t, t);
+    float32x4_t poly = vfmaq_f32(vdupq_n_f32(0.0360768f), t2, vdupq_n_f32(0.0045813f));
+    poly = vfmaq_f32(vdupq_n_f32(0.2659732f), t2, poly);
+    poly = vfmaq_f32(vdupq_n_f32(1.2067492f), t2, poly);
+    poly = vfmaq_f32(vdupq_n_f32(3.0899424f), t2, poly);
+    poly = vfmaq_f32(vdupq_n_f32(3.5156229f), t2, poly);
+    poly = vfmaq_f32(vdupq_n_f32(1.0f), t2, poly);
+
+    float32x4_t zs = vmaxq_f32(z, v_thr);
+    /* One shared fast_logf_neon call: poly where z < 3.75, 2*pi*z where z >= 3.75 */
+    float32x4_t arg = vbslq_f32(mask_lo, poly, vmulq_f32(vdupq_n_f32(6.28318530718f), zs));
+    float32x4_t lv = fast_logf_neon(arg);
+    float32x4_t r = vrecpeq_f32(zs);
+    float32x4_t inv_z = vmulq_f32(r, vrecpsq_f32(zs, r));
+    float32x4_t corr = vfmaq_f32(vdupq_n_f32(0.125f), inv_z, vdupq_n_f32(0.0625f));
+    float32x4_t res_hi = vaddq_f32(vfmsq_f32(zs, vdupq_n_f32(0.5f), lv), vmulq_f32(inv_z, corr));
+    return vbslq_f32(mask_lo, lv, res_hi);
+}
+
+static inline float32x4_t fast_logaddexpf_neon(float32x4_t a, float32x4_t b) {
+    float32x4_t mx = vmaxq_f32(a, b);
+    float32x4_t mn = vminq_f32(a, b);
+    float32x4_t diff = vsubq_f32(mx, mn);
+    float32x4_t neg_d = vmaxq_f32(vnegq_f32(diff), vdupq_n_f32(-16.0f));
+    float32x4_t t = vmulq_f32(neg_d, vdupq_n_f32(1.44269504089f));
+    float32x4_t n = vrndmq_f32(t);
+    float32x4_t f = vsubq_f32(t, n);
+    float32x4_t p = vfmaq_f32(vdupq_n_f32(0.05550411f), f, vdupq_n_f32(0.00961813f));
+    p = vfmaq_f32(vdupq_n_f32(0.24022651f), f, p);
+    p = vfmaq_f32(vdupq_n_f32(0.69314718f), f, p);
+    p = vfmaq_f32(vdupq_n_f32(1.0f), f, p);
+    int32x4_t ni = vshlq_n_s32(vaddq_s32(vcvtq_s32_f32(n), vdupq_n_s32(127)), 23);
+    float32x4_t ex = vmulq_f32(p, vreinterpretq_f32_s32(ni));
+    uint32x4_t active = vcltq_f32(diff, vdupq_n_f32(14.0f));
+    ex = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(ex), active));
+    float32x4_t l1p = vfmaq_f32(vdupq_n_f32(-0.2237435f), ex, vdupq_n_f32(0.0816158f));
+    l1p = vfmaq_f32(vdupq_n_f32(0.3354837f), ex, l1p);
+    l1p = vfmaq_f32(vdupq_n_f32(-0.5002695f), ex, l1p);
+    l1p = vfmaq_f32(vdupq_n_f32(1.0000180f), ex, l1p);
+    return vfmaq_f32(mx, ex, l1p);
 }
 #endif
 
@@ -714,24 +713,13 @@ static double kth_double(double *a, int n, int k) {
 static inline double sample_mark_llr_fade_fast(
     double y, double sig, double inv_sig2,
     double a_over_sig2, double a2_over_2sig2,
-    double rho, double log_1mr, double log_r, double sig2_over_asafe)
+    double rho, double log_1mr, double log_r, double log_sig2_over_asafe)
 {
     double r_log = (double)fast_log_i0f((float)(y * a_over_sig2)) - a2_over_2sig2;
     if (rho <= 1e-6) return r_log;
     double y_safe = y > 0.5 * sig ? y : 0.5 * sig;
-    double f_log = log(sig2_over_asafe / y_safe) + (y * y) * (0.5 * inv_sig2);
+    double f_log = log_sig2_over_asafe - (double)fast_logf_scalar((float)y_safe) + (y * y) * (0.5 * inv_sig2);
     return (double)fast_logaddexpf((float)(log_1mr + r_log), (float)(log_r + f_log));
-}
-
-static inline double sample_mark_llr_fade(double y, double a, double sig, double sig2) {
-    double inv_sig2 = 1.0 / sig2;
-    double rho = 0.08 * clipd((a / sig - 4.0) / 4.0, 0.0, 1.0);
-    double a_safe = a > 1.5 * sig ? a : 1.5 * sig;
-    double log_1mr = (rho > 1e-6) ? log(1.0 - rho) : 0.0;
-    double log_r   = (rho > 1e-6) ? log(rho) : -30.0;
-    return sample_mark_llr_fade_fast(y, sig, inv_sig2,
-                                     a * inv_sig2, 0.5 * a * a * inv_sig2,
-                                     rho, log_1mr, log_r, sig2 / a_safe);
 }
 
 static void fft256(double *re, double *im) {
@@ -765,78 +753,8 @@ static void fft256(double *re, double *im) {
     }
 }
 
-static double estimate_freq_ring(
-    const double *zr, const double *zi, int64_t w0, int64_t w1,
-    double fmax_hz, double *peak_snr_out, int *nb_out)
-{
-    int64_t n = w1 - w0;
-    if (n < 64) {
-        if (peak_snr_out) *peak_snr_out = 0.0;
-        if (nb_out) *nb_out = 0;
-        return 0.0;
-    }
-    double psd[COH_FFT_N];
-    memset(psd, 0, sizeof(psd));
-    int nb = 0;
-    if (n < COH_FFT_N) {
-        double re[COH_FFT_N], im[COH_FFT_N];
-        memset(re, 0, sizeof(re)); memset(im, 0, sizeof(im));
-        for (int i = 0; i < (int)n; i++) {
-            double w = 0.5 * (1.0 - cos(2.0 * M_PI * (double)i / (double)(n - 1)));
-            int idx = (int)((w0 + i) & HRING_MASK);
-            re[i] = zr[idx] * w;
-            im[i] = zi[idx] * w;
-        }
-        fft256(re, im);
-        for (int k = 0; k < COH_FFT_N; k++) psd[k] = re[k] * re[k] + im[k] * im[k];
-        nb = 1;
-    } else {
-        int step = COH_FFT_N / 2;
-        for (int64_t s = w0; s + COH_FFT_N <= w1; s += step) {
-            double re[COH_FFT_N], im[COH_FFT_N];
-            for (int i = 0; i < COH_FFT_N; i++) {
-                int idx = (int)((s + i) & HRING_MASK);
-                re[i] = zr[idx] * g_hann256[i];
-                im[i] = zi[idx] * g_hann256[i];
-            }
-            fft256(re, im);
-            for (int k = 0; k < COH_FFT_N; k++) psd[k] += re[k] * re[k] + im[k] * im[k];
-            nb++;
-        }
-    }
-    if (nb > 0) for (int k = 0; k < COH_FFT_N; k++) psd[k] /= (double)nb;
-    if (nb_out) *nb_out = nb;
-
-    double df = (double)RATE / (double)COH_FFT_N;
-    int kmax = (int)(fmax_hz / df);
-    if (kmax > COH_FFT_N / 2 - 2) kmax = COH_FFT_N / 2 - 2;
-
-    double vals[COH_FFT_N];
-    int nv = 0;
-    double best_p = -1.0;
-    int best_k = 0;
-    for (int k = -kmax; k <= kmax; k++) {
-        int idx = (k + COH_FFT_N) & (COH_FFT_N - 1);
-        double p = psd[idx];
-        vals[nv++] = p;
-        if (p > best_p) { best_p = p; best_k = k; }
-    }
-    double med_p = kth_double(vals, nv, nv / 2);
-    if (peak_snr_out) *peak_snr_out = (med_p > 1e-30) ? (best_p / med_p) : 0.0;
-
-    int im1 = (best_k - 1 + COH_FFT_N) & (COH_FFT_N - 1);
-    int i0  = (best_k     + COH_FFT_N) & (COH_FFT_N - 1);
-    int ip1 = (best_k + 1 + COH_FFT_N) & (COH_FFT_N - 1);
-    double ym1 = log(fmax(psd[im1], 1e-30));
-    double y0  = log(fmax(psd[i0],  1e-30));
-    double yp1 = log(fmax(psd[ip1], 1e-30));
-    double denom = (ym1 - 2.0 * y0 + yp1);
-    double delta = (fabs(denom) > 1e-12) ? clipd(0.5 * (ym1 - yp1) / denom, -0.5, 0.5) : 0.0;
-    return ((double)best_k + delta) * df;
-}
-
 HOT_CLONES static void estimate_signal_ring(
-    const double *y, int64_t w0, int64_t w1, double tau_ms,
+    const float *y, int64_t w0, int64_t w1, double tau_ms,
     double *sig_io, double *amp_io, int *has_sig_out)
 {
     int64_t n = w1 - w0;
@@ -898,13 +816,21 @@ HOT_CLONES static void estimate_signal_ring(
         }
     }
 
-    double buf[512];
-    int m = 0;
+    int64_t rec_start = w1 - (int64_t)(1.5 * RATE);
+    if (rec_start < w0) rec_start = w0;
+    double raw_y[512], buf[512];
+    int m = 0, m_rec = -1;
     double nz_floor = 1e-6 * y_max;
     for (int64_t i = w0; i < w1 && m < 512; i += stride) {
         double yi = y[i & HRING_MASK];
-        if (yi > nz_floor) buf[m++] = yi;
+        if (yi > nz_floor) {
+            if (m_rec < 0 && i >= rec_start) m_rec = m;
+            raw_y[m] = yi;
+            buf[m] = yi;
+            m++;
+        }
     }
+    if (m_rec < 0) m_rec = m;
     if (m < 10) {
         double sig0 = fmax(y_max * 0.02, 1e-9);
         *sig_io = sig0;
@@ -913,19 +839,18 @@ HOT_CLONES static void estimate_signal_ring(
         return;
     }
 
-    double sum_y2 = 0.0;
-    for (int i = 0; i < m; i++) sum_y2 += buf[i] * buf[i];
+    double sum_y2 = 0.0, sum_log_y = 0.0;
+    for (int i = 0; i < m; i++) {
+        double yi = raw_y[i];
+        sum_y2 += yi * yi;
+        sum_log_y += (double)fast_logf_scalar((float)yi);
+    }
     double sig0_2 = fmax(sum_y2 / (2.0 * (double)m), 1e-18);
     double sig0 = sqrt(sig0_2);
-    double ll0 = 0.0;
-    for (int i = 0; i < m; i++) {
-        double yi = buf[i];
-        ll0 += log(yi / sig0_2) - (yi * yi) / (2.0 * sig0_2);
-    }
+    double ll0 = sum_log_y - (double)m * log(sig0_2) - sum_y2 / (2.0 * sig0_2);
 
-    sort_double(buf, m);   /* sorted: the ll1 sum below runs in this order */
-    double p20 = buf[(int)(0.20 * (m - 1))];
-    double p92 = buf[(int)(0.92 * (m - 1))];
+    double p20 = kth_double(buf, m, (int)(0.20 * (m - 1)));
+    double p92 = kth_double(buf, m, (int)(0.92 * (m - 1)));
     double p92_ref = over_switched ? p92_rec : p92;
     double sig_min = fmax(0.015 * p92_ref, 1e-9);
     double sig = fmax(p20 / 0.6680, sig_min);
@@ -934,11 +859,10 @@ HOT_CLONES static void estimate_signal_ring(
     if (a_est < 1.5 * sig) a_est = 1.5 * sig;
 
     double pi = 0.35;
-    int64_t rec_start = w1 - (int64_t)(1.5 * RATE);
-    if (rec_start < w0) rec_start = w0;
     double a_fast = a_est;
 
     for (int it = 0; it < 10; it++) {
+        double prev_sig = sig, prev_a = a_est, prev_pi = pi;
         double w0_sum = 0.0, y2_0_sum = 0.0;
         double w1_sum = 0.0, y2_1_sum = 0.0;
         double w1_rec = 0.0, y2_1_rec = 0.0;
@@ -950,21 +874,27 @@ HOT_CLONES static void estimate_signal_ring(
         double log_1mr = (rho_em > 1e-6) ? log(1.0 - rho_em) : 0.0;
         double log_r   = (rho_em > 1e-6) ? log(rho_em) : -30.0;
         double a_safe  = a_est > 1.5 * sig ? a_est : 1.5 * sig;
-        double sig2_over_asafe = sig2 / a_safe;
+        double log_sig2_over_asafe = (rho_em > 1e-6) ? log(sig2 / a_safe) : 0.0;
 
-        for (int64_t i = w0; i < w1; i += stride) {
-            double yi = y[i & HRING_MASK];
-            if (yi <= nz_floor) continue;
+        for (int i = 0; i < m; i++) {
+            double yi = raw_y[i];
             double y2 = yi * yi;
             double lr = sample_mark_llr_fade_fast(yi, sig, inv_sig2,
                                                   a_over_sig2, a2_over_2sig2,
-                                                  rho_em, log_1mr, log_r, sig2_over_asafe);
-            double z = clipd(lr + pi_log_odds, -30.0, 30.0);
-            double g = 1.0 / (1.0 + exp(-z));
+                                                  rho_em, log_1mr, log_r, log_sig2_over_asafe);
+            double z = lr + pi_log_odds;
+            double g;
+            if (z >= 0.0) {
+                double ez = (double)fast_expf_neg((float)(-z));
+                g = 1.0 / (1.0 + ez);
+            } else {
+                double ez = (double)fast_expf_neg((float)z);
+                g = ez / (1.0 + ez);
+            }
             double g0 = 1.0 - g;
             w0_sum += g0; y2_0_sum += g0 * y2;
             w1_sum += g;  y2_1_sum += g * y2;
-            if (i >= rec_start) { w1_rec += g; y2_1_rec += g * y2; }
+            if (i >= m_rec) { w1_rec += g; y2_1_rec += g * y2; }
         }
         double tot = w0_sum + w1_sum;
         if (tot > 5.0) pi = clipd((w1_sum + 1.0) / (tot + 4.0), 0.02, 0.70);
@@ -982,20 +912,28 @@ HOT_CLONES static void estimate_signal_ring(
         } else {
             a_est = 0.5 * sig; a_fast = a_est;
         }
+        if (it >= 2 && fabs(sig - prev_sig) <= 1e-4 * sig
+            && fabs(a_est - prev_a) <= 1e-4 * a_est && fabs(pi - prev_pi) <= 1e-4) {
+            break;
+        }
     }
 
-    double ll1 = 0.0;
     double lp0 = log(1.0 - pi);
     double lp1_base = log(pi);
+    double inv_sig2 = 1.0 / sig2;
+    double a_over_sig2 = a_est * inv_sig2;
+    double a2_over_2sig2 = 0.5 * a_est * a_est * inv_sig2;
+    double rho_ll = 0.08 * clipd((a_est / sig - 4.0) / 4.0, 0.0, 1.0);
+    double log_1mr_ll = (rho_ll > 1e-6) ? log(1.0 - rho_ll) : 0.0;
+    double log_r_ll   = (rho_ll > 1e-6) ? log(rho_ll) : -30.0;
+    double a_safe_ll  = a_est > 1.5 * sig ? a_est : 1.5 * sig;
+    double log_s2a_ll = (rho_ll > 1e-6) ? log(sig2 / a_safe_ll) : 0.0;
+    double ll1 = sum_log_y - (double)m * log(sig2) - sum_y2 * (0.5 * inv_sig2);
     for (int i = 0; i < m; i++) {
-        double yi = buf[i];
-        double y2 = yi * yi;
-        double log_r = log(yi / sig2) - y2 / (2.0 * sig2);
-        double lr = sample_mark_llr_fade(yi, a_est, sig, sig2);
-        double t0 = lp0;
-        double t1 = lp1_base + lr;
-        double mx = t0 > t1 ? t0 : t1;
-        ll1 += log_r + mx + log(exp(t0 - mx) + exp(t1 - mx));
+        double lr = sample_mark_llr_fade_fast(raw_y[i], sig, inv_sig2,
+                                              a_over_sig2, a2_over_2sig2,
+                                              rho_ll, log_1mr_ll, log_r_ll, log_s2a_ll);
+        ll1 += (double)fast_logaddexpf((float)lp0, (float)(lp1_base + lr));
     }
 
     double n_ind = (5.0 * (double)n) / fmax(tau_ms, 5.0);
@@ -1055,9 +993,9 @@ static void update_psd_and_track_freq(Itila3Chan *c, int64_t e_blk) {
             int n = (int)e_blk;
             for (int i = 0; i < n; i++) {
                 double w = 0.5 * (1.0 - cos(2.0 * M_PI * (double)i / (double)(n - 1)));
-                int idx = (int)(i & HRING_MASK);
-                re[i] = c->zr_ring[idx] * w;
-                im[i] = c->zi_ring[idx] * w;
+                int idx = (int)(i & ZRING_MASK);
+                re[i] = (double)c->zr_ring[idx] * w;
+                im[i] = (double)c->zi_ring[idx] * w;
             }
             fft256(re, im);
             for (int k = 0; k < COH_FFT_N; k++) {
@@ -1077,9 +1015,9 @@ static void update_psd_and_track_freq(Itila3Chan *c, int64_t e_blk) {
     double re[COH_FFT_N], im[COH_FFT_N];
     int64_t s = e_blk - COH_FFT_N;
     for (int i = 0; i < COH_FFT_N; i++) {
-        int idx = (int)((s + i) & HRING_MASK);
-        re[i] = c->zr_ring[idx] * g_hann256[i];
-        im[i] = c->zi_ring[idx] * g_hann256[i];
+        int idx = (int)((s + i) & ZRING_MASK);
+        re[i] = (double)c->zr_ring[idx] * g_hann256[i];
+        im[i] = (double)c->zi_ring[idx] * g_hann256[i];
     }
     fft256(re, im);
     c->psd_n++;
@@ -1166,34 +1104,30 @@ static inline void fill_coh_params(coh_params_t *p, double a_ref, double rho, in
     }
 }
 
-static inline float coh_piece_llr_ring(
-    int64_t s, int64_t t,
-    double *const Cr[M_FREQ], double *const Ci[M_FREQ],
-    const coh_params_t *cp)
+static inline float coh_piece_llr_single(
+    int64_t s, int64_t t, float a_ref, float half_a2,
+    int use_fade, float log_1mr, float log_r,
+    double *const Cr[M_FREQ], double *const Ci[M_FREQ])
 {
     int d = (int)(t - s);
-    float gamma_d = cp->gamma[d];
-    float fade_wt = cp->fade_wt[d];
-    float fade_occam = cp->fade_occam[d];
-    float inv_2d = cp->inv_2d[d];
-    float a_ref = cp->a_ref;
-    int use_fade = (cp->has_sig && cp->rho > 1e-6f);
-    int is = (int)(s & HRING_MASK);
-    int it = (int)(t & HRING_MASK);
+    float gamma_d = (float)d * half_a2;
+    float fade_wt = use_fade ? (gamma_d / (1.0f + gamma_d)) : 0.0f;
+    float fade_occam = use_fade ? logf(1.0f + gamma_d) : 0.0f;
+    float inv_2d = use_fade ? (0.5f / (float)d) : 0.0f;
+    int is = (int)(s & PRING_MASK);
+    int it = (int)(t & PRING_MASK);
 
     float terms[M_FREQ];
     for (int m = 0; m < M_FREQ; m++) {
         float zr = (float)(Cr[m][it] - Cr[m][is]);
         float zi = (float)(Ci[m][it] - Ci[m][is]);
         float z2 = zr * zr + zi * zi;
-        float zmag = sqrtf(z2);
-
-        float ll_ric = fast_log_i0f(a_ref * zmag) - gamma_d;
+        float ll_ric = fast_log_i0f(a_ref * sqrtf(z2)) - gamma_d;
         if (!use_fade) {
             terms[m] = ll_ric;
         } else {
             float ll_fade = fade_wt * (z2 * inv_2d) - fade_occam;
-            terms[m] = fast_logaddexpf(cp->log_1mr + ll_ric, cp->log_r + ll_fade);
+            terms[m] = fast_logaddexpf(log_1mr + ll_ric, log_r + ll_fade);
         }
     }
     return fast_logaddexpf(fast_logaddexpf(terms[0], terms[1]), terms[2]) - 1.09861229f;
@@ -1279,8 +1213,8 @@ static inline double coh_seg_llr_blk(
     return coh_seg_llr_blk_mp(is, it, l1, cr_blk, ci_blk, cp);
 }
 
-#ifdef SG_VEC256
-static inline __m256 coh_piece_vec_avx2(
+#ifdef SG_X86_AVX2
+static inline SG_AVX2_TARGET __m256 coh_piece_vec_avx2(
     __m256 cr0_s, __m256 ci0_s, __m256 cr1_s, __m256 ci1_s, __m256 cr2_s, __m256 ci2_s,
     __m256 cr0_t, __m256 ci0_t, __m256 cr1_t, __m256 ci1_t, __m256 cr2_t, __m256 ci2_t,
     __m256 v_gam, __m256 v_fwt, __m256 v_focc, __m256 v_i2d,
@@ -1315,7 +1249,7 @@ static inline __m256 coh_piece_vec_avx2(
 }
 
 /* Load 8 floats at stride 2: [p[0], p[2], p[4], ..., p[14]] */
-static inline __m256 load_stride2_fwd(const float *p) {
+static inline SG_AVX2_TARGET __m256 load_stride2_fwd(const float *p) {
     __m256 lo = _mm256_loadu_ps(p);
     __m256 hi = _mm256_loadu_ps(p + 8);
     __m256 sh = _mm256_shuffle_ps(lo, hi, 0x88); /* [p0,p2,p8,p10 | p4,p6,p12,p14] */
@@ -1323,14 +1257,14 @@ static inline __m256 load_stride2_fwd(const float *p) {
 }
 
 /* Load 8 floats at stride -2 ending at p[14]: [p[14], p[12], ..., p[0]] */
-static inline __m256 load_stride2_rev(const float *p) {
+static inline SG_AVX2_TARGET __m256 load_stride2_rev(const float *p) {
     __m256 lo = _mm256_loadu_ps(p);
     __m256 hi = _mm256_loadu_ps(p + 8);
     __m256 sh = _mm256_shuffle_ps(lo, hi, 0x88); /* [p0,p2,p8,p10 | p4,p6,p12,p14] */
     return _mm256_permutevar8x32_ps(sh, _mm256_setr_epi32(7, 6, 3, 2, 5, 4, 1, 0));
 }
 
-static inline void fill_seg_llr_avx2(
+static SG_AVX2_TARGET __attribute__((noinline)) void fill_seg_llr_avx2(
     double *seg_llr, int dlim, int it_b,
     const uint8_t *need_d,
     const float cr_blk[M_FREQ][STEP + RB_MAX + 4],
@@ -1574,39 +1508,281 @@ static inline void fill_seg_llr_avx2(
         seg_llr[dlim] = coh_seg_llr_blk(it_b - dlim, it_b, cr_blk, ci_blk, p_blk, cp);
     }
 }
-#endif
+#elif defined(SG_ARM_NEON)
+/* Native 4-wide NEON coherent segment LLR (fits in ARM64's 32 NEON registers with zero stack bounces). */
+static inline float32x4_t rev4_neon(float32x4_t v) {
+    v = vrev64q_f32(v);
+    return vextq_f32(v, v, 2);
+}
 
-/* Smooth HF multipath-aware coherent segment LLR (zero libm calls + exact skips) */
-static inline double coh_seg_llr_ring(
-    int64_t s, int64_t t,
-    double *const Cr[M_FREQ], double *const Ci[M_FREQ], const double *P_ring,
+static inline float32x4_t load_stride2_fwd4(const float *p) {
+    return vld2q_f32(p).val[0];
+}
+
+static inline float32x4_t load_stride2_rev4(const float *p) {
+    return rev4_neon(vld2q_f32(p).val[0]);
+}
+
+static inline float32x4_t gather4_neon(const float *base, const int idx[4]) {
+    float v[4] = { base[idx[0]], base[idx[1]], base[idx[2]], base[idx[3]] };
+    return vld1q_f32(v);
+}
+
+static float32x4_t coh_piece_vec_neon(
+    const float32x4_t sr[M_FREQ], const float32x4_t si[M_FREQ],
+    const float32x4_t tr[M_FREQ], const float32x4_t ti[M_FREQ],
+    float32x4_t v_gam, float32x4_t v_fwt, float32x4_t v_focc, float32x4_t v_i2d,
+    float32x4_t v_aref, float32x4_t v_log1mr, float32x4_t v_logr, int use_fade, int single_m)
+{
+    float32x4_t terms[M_FREQ];
+    int m0 = single_m ? 1 : 0, m1 = single_m ? 2 : M_FREQ;
+    for (int m = m0; m < m1; m++) {
+        float32x4_t zr = vsubq_f32(tr[m], sr[m]);
+        float32x4_t zi = vsubq_f32(ti[m], si[m]);
+        float32x4_t z2 = vfmaq_f32(vmulq_f32(zi, zi), zr, zr);
+        float32x4_t tm = vsubq_f32(fast_log_i0f_neon(vmulq_f32(v_aref, vsqrtq_f32(z2))), v_gam);
+        if (use_fade) {
+            float32x4_t lf = vfmaq_f32(vnegq_f32(v_focc), v_fwt, vmulq_f32(z2, v_i2d));
+            tm = fast_logaddexpf_neon(vaddq_f32(v_log1mr, tm), vaddq_f32(v_logr, lf));
+        }
+        terms[m] = tm;
+    }
+    if (single_m) return terms[1];
+    return vsubq_f32(fast_logaddexpf_neon(fast_logaddexpf_neon(terms[0], terms[1]), terms[2]),
+                     vdupq_n_f32(1.09861229f));
+}
+
+static void fill_seg_llr_neon(
+    double *seg_llr, int dlim, int it_b,
+    const uint8_t *need_d,
+    const float cr_blk[M_FREQ][STEP + RB_MAX + 4],
+    const float ci_blk[M_FREQ][STEP + RB_MAX + 4],
+    const float p_blk[STEP + RB_MAX + 4],
     const coh_params_t *cp)
 {
-    float l1 = coh_piece_llr_ring(s, t, Cr, Ci, cp);
-    int d = (int)(t - s);
-    if (!cp->has_sig || d < 16) return (double)l1;
+    const float32x4_t v_aref   = vdupq_n_f32(cp->a_ref);
+    const float32x4_t v_log1mr = vdupq_n_f32(cp->log_1mr);
+    const float32x4_t v_logr   = vdupq_n_f32(cp->log_r);
+    const float32x4_t v_072    = vdupq_n_f32(0.72f);
+    const float32x4_t v_225    = vdupq_n_f32(2.25f);
+    const float32x4_t v_15p5   = vdupq_n_f32(15.5f);
+    const float iota_a[4]  = {0.0f, 1.0f, 2.0f, 3.0f};
+    const float iota2_a[4] = {0.0f, 2.0f, 4.0f, 6.0f};
+    const float32x4_t v_iota   = vld1q_f32(iota_a);
+    const float32x4_t v_iota2  = vld1q_f32(iota2_a);
+    const float32x4_t tr[M_FREQ] = { vdupq_n_f32(cr_blk[0][it_b]), vdupq_n_f32(cr_blk[1][it_b]), vdupq_n_f32(cr_blk[2][it_b]) };
+    const float32x4_t ti[M_FREQ] = { vdupq_n_f32(ci_blk[0][it_b]), vdupq_n_f32(ci_blk[1][it_b]), vdupq_n_f32(ci_blk[2][it_b]) };
+    const float32x4_t p_it     = vdupq_n_f32(p_blk[it_b]);
+    const int use_fade         = (cp->has_sig && cp->rho > 1e-6f);
 
-    /* Skip l2/l3 if l1 already captures >72% of coherent energy, OR segment lacks energy
-     * above unit complex noise floor (~2.0*d) to represent a phase-flipped carrier. */
-    float full_e = cp->gamma[d];
+    /* Part 1: exact d = 1..24 in up to 6 native 4-wide NEON chunks */
+    int d_exact = dlim < 24 ? dlim : 24;
+    int d0 = 1;
+    for (; d0 + 3 <= d_exact; d0 += 4) {
+        uint32_t m4;
+        memcpy(&m4, &need_d[d0], 4);
+        if (!m4 && !(d0 == 21 && dlim > 24 && need_d[25])) continue;
+
+        int base = it_b - d0 - 3;
+        float32x4_t v_gam  = vld1q_f32(&cp->gamma[d0]);
+        float32x4_t v_fwt  = vld1q_f32(&cp->fade_wt[d0]);
+        float32x4_t v_focc = vld1q_f32(&cp->fade_occam[d0]);
+        float32x4_t v_i2d  = vld1q_f32(&cp->inv_2d[d0]);
+        int single_m = (d0 + 3 <= 10);
+        float32x4_t sr[M_FREQ], si[M_FREQ];
+        sr[1] = rev4_neon(vld1q_f32(&cr_blk[1][base]));
+        si[1] = rev4_neon(vld1q_f32(&ci_blk[1][base]));
+        if (!single_m) {
+            sr[0] = rev4_neon(vld1q_f32(&cr_blk[0][base]));
+            si[0] = rev4_neon(vld1q_f32(&ci_blk[0][base]));
+            sr[2] = rev4_neon(vld1q_f32(&cr_blk[2][base]));
+            si[2] = rev4_neon(vld1q_f32(&ci_blk[2][base]));
+        }
+        float32x4_t l1_v = coh_piece_vec_neon(sr, si, tr, ti, v_gam, v_fwt, v_focc, v_i2d,
+                                              v_aref, v_log1mr, v_logr, use_fade, single_m);
+        float32x4_t res_v = l1_v;
+        if (cp->has_sig && d0 + 3 >= 16) {
+            float32x4_t dp = vsubq_f32(p_it, rev4_neon(vld1q_f32(&p_blk[base])));
+            float32x4_t dv = vaddq_f32(vdupq_n_f32((float)d0), v_iota);
+            uint32x4_t m_mp = vandq_u32(vcgtq_f32(dv, v_15p5),
+                              vandq_u32(vcleq_f32(l1_v, vmulq_f32(v_072, v_gam)),
+                                        vcgeq_f32(dp, vmulq_f32(v_225, dv))));
+            if (vmaxvq_u32(m_mp) != 0) {
+                int d1_a[4], d2_a[4], m_i[4];
+                for (int j = 0; j < 4; j++) {
+                    int dj = d0 + j;
+                    d1_a[j] = dj >> 1;
+                    d2_a[j] = dj - d1_a[j];
+                    m_i[j]  = it_b - d2_a[j];
+                }
+                int sm_a = (d0 + 3 <= 20);
+                float32x4_t mr[M_FREQ], mi[M_FREQ];
+                mr[1] = gather4_neon(cr_blk[1], m_i); mi[1] = gather4_neon(ci_blk[1], m_i);
+                if (!sm_a) {
+                    mr[0] = gather4_neon(cr_blk[0], m_i); mi[0] = gather4_neon(ci_blk[0], m_i);
+                    mr[2] = gather4_neon(cr_blk[2], m_i); mi[2] = gather4_neon(ci_blk[2], m_i);
+                }
+                float32x4_t p1 = coh_piece_vec_neon(sr, si, mr, mi,
+                    gather4_neon(cp->gamma, d1_a), gather4_neon(cp->fade_wt, d1_a),
+                    gather4_neon(cp->fade_occam, d1_a), gather4_neon(cp->inv_2d, d1_a),
+                    v_aref, v_log1mr, v_logr, use_fade, sm_a);
+                float32x4_t p2 = coh_piece_vec_neon(mr, mi, tr, ti,
+                    gather4_neon(cp->gamma, d2_a), gather4_neon(cp->fade_wt, d2_a),
+                    gather4_neon(cp->fade_occam, d2_a), gather4_neon(cp->inv_2d, d2_a),
+                    v_aref, v_log1mr, v_logr, use_fade, sm_a);
+                float32x4_t l2_v = vaddq_f32(p1, p2);
+                float32x4_t bl_v = fast_logaddexpf_neon(
+                    vaddq_f32(vdupq_n_f32(-0.12783337f), l1_v),
+                    vaddq_f32(vdupq_n_f32(-2.1202635f), l2_v));
+                res_v = vbslq_f32(m_mp, bl_v, l1_v);
+            }
+        }
+        float tmp[4];
+        vst1q_f32(tmp, res_v);
+        for (int j = 0; j < 4; j++) seg_llr[d0 + j] = (double)tmp[j];
+    }
+    for (int d = d0; d <= d_exact; d++) {
+        if (need_d[d] || (d == 24 && dlim > 24 && need_d[25])) {
+            seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, cp);
+        }
+    }
+
+    /* Part 2: step-2 even d = 26, 28, ..., dlim in 4-wide NEON (8 durations per chunk) */
+    int d = 26;
+    for (; d + 6 <= dlim; d += 8) {
+        uint64_t m8;
+        memcpy(&m8, &need_d[d - 1], 8);
+        if (!m8 && !(d + 7 <= dlim && need_d[d + 7])) continue;
+
+        int base_s = it_b - (d + 6);
+        float32x4_t v_gam  = load_stride2_fwd4(&cp->gamma[d]);
+        float32x4_t v_fwt  = load_stride2_fwd4(&cp->fade_wt[d]);
+        float32x4_t v_focc = load_stride2_fwd4(&cp->fade_occam[d]);
+        float32x4_t v_i2d  = load_stride2_fwd4(&cp->inv_2d[d]);
+        float32x4_t sr[M_FREQ], si[M_FREQ];
+        for (int m = 0; m < M_FREQ; m++) {
+            sr[m] = load_stride2_rev4(&cr_blk[m][base_s]);
+            si[m] = load_stride2_rev4(&ci_blk[m][base_s]);
+        }
+        float32x4_t l1_v = coh_piece_vec_neon(sr, si, tr, ti, v_gam, v_fwt, v_focc, v_i2d,
+                                              v_aref, v_log1mr, v_logr, use_fade, 0);
+        float32x4_t res_v = l1_v;
+        if (cp->has_sig) {
+            float32x4_t dp = vsubq_f32(p_it, load_stride2_rev4(&p_blk[base_s]));
+            float32x4_t dv = vaddq_f32(vdupq_n_f32((float)d), v_iota2);
+            uint32x4_t m_mp = vandq_u32(vcleq_f32(l1_v, vmulq_f32(v_072, v_gam)),
+                                        vcgeq_f32(dp, vmulq_f32(v_225, dv)));
+            if (vmaxvq_u32(m_mp) != 0) {
+                int dh = d >> 1;
+                int base_m = it_b - (dh + 3);
+                float32x4_t gh = vld1q_f32(&cp->gamma[dh]);
+                float32x4_t wh = vld1q_f32(&cp->fade_wt[dh]);
+                float32x4_t oh = vld1q_f32(&cp->fade_occam[dh]);
+                float32x4_t ih = vld1q_f32(&cp->inv_2d[dh]);
+                float32x4_t mr[M_FREQ], mi[M_FREQ];
+                for (int m = 0; m < M_FREQ; m++) {
+                    mr[m] = rev4_neon(vld1q_f32(&cr_blk[m][base_m]));
+                    mi[m] = rev4_neon(vld1q_f32(&ci_blk[m][base_m]));
+                }
+                float32x4_t p1 = coh_piece_vec_neon(sr, si, mr, mi, gh, wh, oh, ih, v_aref, v_log1mr, v_logr, use_fade, 0);
+                float32x4_t p2 = coh_piece_vec_neon(mr, mi, tr, ti, gh, wh, oh, ih, v_aref, v_log1mr, v_logr, use_fade, 0);
+                float32x4_t l2_v = vaddq_f32(p1, p2);
+
+                int d1_a[4], d2_a[4], d3_a[4], m1_i[4], m2_i[4];
+                for (int j = 0; j < 4; j++) {
+                    int dj = d + 2 * j;
+                    int a1 = dj / 3, a2 = (2 * dj) / 3;
+                    d1_a[j] = a1; d2_a[j] = a2 - a1; d3_a[j] = dj - a2;
+                    m1_i[j] = it_b - dj + a1; m2_i[j] = it_b - dj + a2;
+                }
+                int sm3 = (d + 6 <= 30);
+                float32x4_t c1r[M_FREQ], c1i[M_FREQ], c2r[M_FREQ], c2i[M_FREQ];
+                int mf0 = sm3 ? 1 : 0, mf1 = sm3 ? 2 : M_FREQ;
+                for (int m = mf0; m < mf1; m++) {
+                    c1r[m] = gather4_neon(cr_blk[m], m1_i); c1i[m] = gather4_neon(ci_blk[m], m1_i);
+                    c2r[m] = gather4_neon(cr_blk[m], m2_i); c2i[m] = gather4_neon(ci_blk[m], m2_i);
+                }
+                float32x4_t q1 = coh_piece_vec_neon(sr, si, c1r, c1i,
+                    gather4_neon(cp->gamma, d1_a), gather4_neon(cp->fade_wt, d1_a),
+                    gather4_neon(cp->fade_occam, d1_a), gather4_neon(cp->inv_2d, d1_a),
+                    v_aref, v_log1mr, v_logr, use_fade, sm3);
+                float32x4_t q2 = coh_piece_vec_neon(c1r, c1i, c2r, c2i,
+                    gather4_neon(cp->gamma, d2_a), gather4_neon(cp->fade_wt, d2_a),
+                    gather4_neon(cp->fade_occam, d2_a), gather4_neon(cp->inv_2d, d2_a),
+                    v_aref, v_log1mr, v_logr, use_fade, sm3);
+                float32x4_t q3 = coh_piece_vec_neon(c2r, c2i, tr, ti,
+                    gather4_neon(cp->gamma, d3_a), gather4_neon(cp->fade_wt, d3_a),
+                    gather4_neon(cp->fade_occam, d3_a), gather4_neon(cp->inv_2d, d3_a),
+                    v_aref, v_log1mr, v_logr, use_fade, sm3);
+                float32x4_t l3_v = vaddq_f32(vaddq_f32(q1, q2), q3);
+                float32x4_t bl3 = fast_logaddexpf_neon(
+                    fast_logaddexpf_neon(vaddq_f32(vdupq_n_f32(-0.19845094f), l1_v),
+                                         vaddq_f32(vdupq_n_f32(-2.1202635f), l2_v)),
+                    vaddq_f32(vdupq_n_f32(-2.8134107f), l3_v));
+                if (d == 26) {
+                    float32x4_t bl2 = fast_logaddexpf_neon(
+                        vaddq_f32(vdupq_n_f32(-0.12783337f), l1_v),
+                        vaddq_f32(vdupq_n_f32(-2.1202635f), l2_v));
+                    bl3 = vsetq_lane_f32(vgetq_lane_f32(bl2, 0), bl3, 0);
+                }
+                res_v = vbslq_f32(m_mp, bl3, l1_v);
+            }
+        }
+        float tmp[4];
+        vst1q_f32(tmp, res_v);
+        for (int j = 0; j < 4; j++) {
+            int dj = d + 2 * j;
+            seg_llr[dj] = (double)tmp[j];
+            if (need_d[dj - 1]) {
+                seg_llr[dj - 1] = 0.5 * (seg_llr[dj - 2] + seg_llr[dj]);
+            }
+        }
+    }
+    for (; d <= dlim; d += 2) {
+        int want_cur = need_d[d] || need_d[d - 1] || (d + 1 <= dlim && need_d[d + 1]);
+        if (!want_cur) continue;
+        seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, cp);
+        if (need_d[d - 1]) {
+            seg_llr[d - 1] = 0.5 * (seg_llr[d - 2] + seg_llr[d]);
+        }
+    }
+    if (dlim > 24 && (dlim & 1) && need_d[dlim]) {
+        seg_llr[dlim] = coh_seg_llr_blk(it_b - dlim, it_b, cr_blk, ci_blk, p_blk, cp);
+    }
+}
+#endif
+
+/* Direct single-duration multipath-aware coherent segment LLR for committed traceback elements
+ * (avoids filling a 4 KB coh_params_t table for every element in the 5 s traceback window). */
+static inline double coh_seg_llr_single(
+    int64_t s, int64_t t, float a_ref, int has_sig,
+    double *const Cr[M_FREQ], double *const Ci[M_FREQ], const double *P_ring)
+{
+    int d = (int)(t - s);
+    float half_a2 = 0.5f * a_ref * a_ref;
+    int use_fade = (has_sig != 0);
+    static const float LOG_1MR = -0.162518929f;   /* log(1.0 - COH_FADE_RHO) */
+    static const float LOG_R   = -1.897119985f;   /* log(COH_FADE_RHO) */
+    float l1 = coh_piece_llr_single(s, t, a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci);
+    if (!has_sig || d < 16) return (double)l1;
+
+    float full_e = (float)d * half_a2;
     if (l1 > 0.72f * full_e) return (double)l1;
-    double pincoh = P_ring[t & HRING_MASK] - P_ring[s & HRING_MASK];
+    double pincoh = P_ring[t & PRING_MASK] - P_ring[s & PRING_MASK];
     if (pincoh < 2.25 * (double)d) return (double)l1;
 
     int64_t mid = s + (d >> 1);
-    float l2 = coh_piece_llr_ring(s, mid, Cr, Ci, cp)
-             + coh_piece_llr_ring(mid, t, Cr, Ci, cp);
-
+    float l2 = coh_piece_llr_single(s, mid, a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci)
+             + coh_piece_llr_single(mid, t, a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci);
     if (d < 28) {
         return (double)fast_logaddexpf(-0.12783337f + l1, -2.1202635f + l2);
     }
 
     int64_t m1 = s + d / 3;
     int64_t m2 = s + (2 * d) / 3;
-    float l3 = coh_piece_llr_ring(s,  m1, Cr, Ci, cp)
-             + coh_piece_llr_ring(m1, m2, Cr, Ci, cp)
-             + coh_piece_llr_ring(m2, t,  Cr, Ci, cp);
-
+    float l3 = coh_piece_llr_single(s,  m1, a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci)
+             + coh_piece_llr_single(m1, m2, a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci)
+             + coh_piece_llr_single(m2, t,  a_ref, half_a2, use_fade, LOG_1MR, LOG_R, Cr, Ci);
     return (double)fast_logaddexpf(
         fast_logaddexpf(-0.19845094f + l1, -2.1202635f + l2),
         -2.8134107f + l3);
@@ -1895,7 +2071,7 @@ static void flush_word(Itila3Chan *c) {
     double bf = c->cur_mllr - (double)c->cur_wlen * CHAR_COST;
     if (bf >= MIN_WORD_BF) {
         int64_t mid = (c->cur_s0 + c->cur_s1) >> 1;
-        double sig_p = c->s_ring[mid & HRING_MASK];
+        double sig_p = (double)c->s_ring[mid & SRING_MASK];
         double noise_p50 = fmax(2.0 * sig_p * sig_p, 1e-18);
         double sig_pow = fmax(c->cur_mpow / (double)fmax(1, c->cur_mn) - noise_p50, 1e-18);
         /* Exact 500 Hz SNR (dB) = 10*log10(P_sig / (10 * noise_p50)) */
@@ -2020,10 +2196,15 @@ static void dp_release(Itila3Chan *c) {
     free(c->root_sw_val); free(c->root_sw_code); free(c->best_ch_val); free(c->best_ch_node);
     free(c->bpA); free(c->bpG); free(c->bpR_d); free(c->bpR_n);
     free(c->bpRL_d); free(c->bpRL_n); free(c->bpSrc);
+    free(c->P_ring);
+    for (int m = 0; m < M_FREQ; m++) { free(c->Cr[m]); free(c->Ci[m]); c->Cr[m] = c->Ci[m] = NULL; }
+    free(c->lp_dit);
     c->A = c->G_last = c->Gdot = c->Gdash = NULL;
     c->R = c->RL = c->root_sw_val = c->best_ch_val = NULL;
     c->root_sw_code = c->bpA = c->bpG = c->bpSrc = NULL;
     c->best_ch_node = c->bpR_d = c->bpR_n = c->bpRL_d = c->bpRL_n = NULL;
+    c->P_ring = NULL;
+    c->lp_dit = c->lp_dah = c->lp_ge = c->lp_gl = c->lp_gw = NULL;
 }
 
 static int ensure_dp_alloc(Itila3Chan *c) {
@@ -2042,16 +2223,31 @@ static int ensure_dp_alloc(Itila3Chan *c) {
     c->root_sw_code = (uint8_t *)malloc((size_t)RB_MAX * K * sizeof(uint8_t));
     c->best_ch_val  = (double  *)malloc((size_t)RB_MAX * K * sizeof(double));
     c->best_ch_node = (int16_t *)malloc((size_t)RB_MAX * K * sizeof(int16_t));
-    c->bpA    = (uint8_t *)calloc((size_t)BPW * K * N_STRIDE, sizeof(uint8_t));
-    c->bpG    = (uint8_t *)calloc((size_t)BPW * K * N_STRIDE, sizeof(uint8_t));
+    c->bpA    = (uint8_t *)calloc((size_t)BPW * K * MAX_NODES, sizeof(uint8_t));
+    c->bpG    = (uint8_t *)calloc((size_t)BPW * K * MAX_NODES, sizeof(uint8_t));
     c->bpR_d  = (int16_t *)malloc((size_t)BPW * K * sizeof(int16_t));
     c->bpR_n  = (int16_t *)calloc((size_t)BPW * K, sizeof(int16_t));
     c->bpRL_d = (int16_t *)calloc((size_t)BPW * K, sizeof(int16_t));
     c->bpRL_n = (int16_t *)calloc((size_t)BPW * K, sizeof(int16_t));
     c->bpSrc  = (uint8_t *)calloc((size_t)BPW * K * 2, sizeof(uint8_t));
-    if (!c->A || !c->G_last || !c->Gdot || !c->Gdash || !c->R || !c->RL || !c->root_sw_val || !c->root_sw_code
-        || !c->best_ch_val || !c->best_ch_node || !c->bpA || !c->bpG
-        || !c->bpR_d || !c->bpR_n || !c->bpRL_d || !c->bpRL_n || !c->bpSrc) {
+    c->P_ring = (double *)calloc(PRING, sizeof(double));
+    int ok_c = (c->P_ring != NULL);
+    for (int m = 0; m < M_FREQ; m++) {
+        c->Cr[m] = (double *)calloc(PRING, sizeof(double));
+        c->Ci[m] = (double *)calloc(PRING, sizeof(double));
+        if (!c->Cr[m] || !c->Ci[m]) ok_c = 0;
+    }
+    double (*lp_all)[RB_MAX] = (double (*)[RB_MAX])malloc((size_t)5 * K * sizeof(*lp_all));
+    c->lp_dit = lp_all;
+    if (lp_all) {
+        c->lp_dah = lp_all + K;
+        c->lp_ge  = lp_all + 2 * K;
+        c->lp_gl  = lp_all + 3 * K;
+        c->lp_gw  = lp_all + 4 * K;
+    }
+    if (!ok_c || !lp_all || !c->A || !c->G_last || !c->Gdot || !c->Gdash || !c->R || !c->RL
+        || !c->root_sw_val || !c->root_sw_code || !c->best_ch_val || !c->best_ch_node
+        || !c->bpA || !c->bpG || !c->bpR_d || !c->bpR_n || !c->bpRL_d || !c->bpRL_n || !c->bpSrc) {
         dp_release(c);      /* a partial allocation is retried from scratch, not leaked */
         return 0;
     }
@@ -2072,10 +2268,15 @@ static int ensure_dp_alloc(Itila3Chan *c) {
         c->root_sw_code[(size_t)cur * K + k] = (uint8_t)(2 * k);
         c->k_active[k] = 1;
         c->k_logp[k] = 0.0;
+        c->k_clean_cnt[k] = 0;
     }
+    memset(c->lp_valid, 0, sizeof(c->lp_valid));
+    for (int m = 0; m < M_FREQ; m++) { c->ph_r[m] = 1.0; c->ph_i[m] = 0.0; }
     c->dp_start_t = c->t_cur;
+    c->last_renorm_t = c->t_cur;
     c->last_wake_t = c->t_cur;
     c->last_mark_blk_t = c->t_cur;
+    c->dp_needs_reset = 0;
     c->dp_alloc = 1;
     return 1;
 }
@@ -2086,24 +2287,12 @@ void *sg_itila3_new(double rate) {
     Itila3Chan *c = (Itila3Chan *)calloc(1, sizeof(Itila3Chan));
     if (!c) return NULL;
 
-    int ok = 1;
-    c->zr_ring = (double *)calloc(HRING, sizeof(double));
-    c->zi_ring = (double *)calloc(HRING, sizeof(double));
-    c->ur_ring = (double *)calloc(HRING, sizeof(double));
-    c->ui_ring = (double *)calloc(HRING, sizeof(double));
-    c->yp_ring = (double *)calloc(HRING, sizeof(double));
-    c->P_ring  = (double *)calloc(HRING, sizeof(double));
-    c->a_ring  = (double *)calloc(HRING, sizeof(double));
-    c->s_ring  = (double *)calloc(HRING, sizeof(double));
-    c->hs_ring = (uint8_t *)calloc(HRING, sizeof(uint8_t));
-    for (int m = 0; m < M_FREQ; m++) {
-        c->Cr[m] = (double *)calloc(HRING, sizeof(double));
-        c->Ci[m] = (double *)calloc(HRING, sizeof(double));
-        if (!c->Cr[m] || !c->Ci[m]) ok = 0;
-    }
+    c->yp_ring = (float *)calloc(HRING, sizeof(float));
+    c->a_ring  = (float *)calloc(SRING, sizeof(float));
+    c->s_ring  = (float *)calloc(SRING, sizeof(float));
+    c->hs_ring = (uint8_t *)calloc(SRING, sizeof(uint8_t));
 
-    if (!ok || !c->zr_ring || !c->zi_ring || !c->ur_ring || !c->ui_ring || !c->yp_ring
-        || !c->P_ring || !c->a_ring || !c->s_ring || !c->hs_ring) {
+    if (!c->yp_ring || !c->a_ring || !c->s_ring || !c->hs_ring) {
         sg_itila3_free(c);
         return NULL;
     }
@@ -2123,9 +2312,7 @@ void *sg_itila3_new(double rate) {
 void sg_itila3_free(void *p) {
     Itila3Chan *c = (Itila3Chan *)p;
     if (!c) return;
-    free(c->zr_ring); free(c->zi_ring); free(c->ur_ring); free(c->ui_ring);
-    free(c->yp_ring); free(c->P_ring); free(c->a_ring); free(c->s_ring); free(c->hs_ring);
-    for (int m = 0; m < M_FREQ; m++) { free(c->Cr[m]); free(c->Ci[m]); }
+    free(c->yp_ring); free(c->a_ring); free(c->s_ring); free(c->hs_ring);
     dp_release(c);
     free(c);
 }
@@ -2203,8 +2390,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
         for (int i = 0; i < STEP; i++) {
             uint64_t qi = (rd + (uint64_t)i) & QMASK;
             int64_t ti = s_blk + i;
-            c->zr_ring[ti & HRING_MASK] = (double)c->q_re[qi];
-            c->zi_ring[ti & HRING_MASK] = (double)c->q_im[qi];
+            c->zr_ring[ti & ZRING_MASK] = c->q_re[qi];
+            c->zi_ring[ti & ZRING_MASK] = c->q_im[qi];
         }
         __atomic_store_n(&c->q_rd, rd + (uint64_t)STEP, __ATOMIC_RELEASE);
 
@@ -2217,10 +2404,10 @@ HOT_CLONES void sg_itila3_step(void *p) {
         double hi_thr = 2.5 * c->sig_p_est;
         for (int64_t i = s_blk; i < e_blk; i++) {
             double cs = cos(c->nco_phi), sn = sin(c->nco_phi);
-            double zr = c->zr_ring[i & HRING_MASK];
-            double zi = c->zi_ring[i & HRING_MASK];
-            c->ur_ring[i & HRING_MASK] = zr * cs + zi * sn;
-            c->ui_ring[i & HRING_MASK] = zi * cs - zr * sn;
+            double zr = (double)c->zr_ring[i & ZRING_MASK];
+            double zi = (double)c->zi_ring[i & ZRING_MASK];
+            c->ur_ring[i & URING_MASK] = zr * cs + zi * sn;
+            c->ui_ring[i & URING_MASK] = zi * cs - zr * sn;
             c->nco_phi += dphi;
             if (c->nco_phi > M_PI) c->nco_phi -= 2.0 * M_PI;
             else if (c->nco_phi < -M_PI) c->nco_phi += 2.0 * M_PI;
@@ -2229,12 +2416,12 @@ HOT_CLONES void sg_itila3_step(void *p) {
             int plen = (int)((i + 1) - p0);
             double pr = 0.0, pi_im = 0.0;
             for (int64_t q = p0; q <= i; q++) {
-                pr += c->ur_ring[q & HRING_MASK];
-                pi_im += c->ui_ring[q & HRING_MASK];
+                pr += c->ur_ring[q & URING_MASK];
+                pi_im += c->ui_ring[q & URING_MASK];
             }
             pr /= (double)plen; pi_im /= (double)plen;
             double yp = sqrt(pr * pr + pi_im * pi_im);
-            c->yp_ring[i & HRING_MASK] = yp;
+            c->yp_ring[i & HRING_MASK] = (float)yp;
             if (yp > blk_yp_max) blk_yp_max = yp;
             if (yp > hi_thr) blk_hi_cnt++;
         }
@@ -2253,34 +2440,6 @@ HOT_CLONES void sg_itila3_step(void *p) {
         double sig0 = fmax(2.0 * c->sig_p_est, 1e-9);
         double inv_sig0 = 1.0 / sig0;
 
-        for (int64_t i = s_blk; i < e_blk; i++) {
-            double ur = c->ur_ring[i & HRING_MASK] * inv_sig0;
-            double ui = c->ui_ring[i & HRING_MASK] * inv_sig0;
-            double umag = sqrt(ur * ur + ui * ui);
-            if (umag > 1e-12) {
-                double sc = (COH_RMAX * tanh(umag / COH_RMAX)) / umag;
-                ur *= sc; ui *= sc;
-            }
-            int ip = (int)(i & HRING_MASK);
-            int in = (int)((i + 1) & HRING_MASK);
-            c->P_ring[in] = c->P_ring[ip] + (ur * ur + ui * ui);
-            for (int m = 0; m < M_FREQ; m++) {
-                double cm = c->ph_r[m], sm = c->ph_i[m];
-                double xr = ur * cm - ui * sm;
-                double xi = ur * sm + ui * cm;
-                c->Cr[m][in] = c->Cr[m][ip] + xr;
-                c->Ci[m][in] = c->Ci[m][ip] + xi;
-                double ncm = cm * g_df_cos[m] - sm * g_df_sin[m];
-                double nsm = sm * g_df_cos[m] + cm * g_df_sin[m];
-                c->ph_r[m] = ncm; c->ph_i[m] = nsm;
-            }
-        }
-        /* Re-normalize phasors once per block to prevent floating-point drift */
-        for (int m = 0; m < M_FREQ; m++) {
-            double r = sqrt(c->ph_r[m] * c->ph_r[m] + c->ph_i[m] * c->ph_i[m]);
-            if (r > 1e-12) { c->ph_r[m] /= r; c->ph_i[m] /= r; }
-        }
-
         double a_raw_norm = c->amp_est * inv_sig0;
         double a_ref = c->has_sig ? fmax(COH_RMAX * tanh(a_raw_norm / COH_RMAX), 0.75) : 1.65;
         double rho = c->has_sig ? (COH_FADE_RHO * clipd((a_raw_norm - 1.5) / 2.0, 0.0, 1.0)) : 0.0;
@@ -2288,9 +2447,9 @@ HOT_CLONES void sg_itila3_step(void *p) {
         c->rho_cur = rho;
 
         for (int64_t i = s_blk; i < e_blk; i++) {
-            int idx = (int)(i & HRING_MASK);
-            c->a_ring[idx] = a_ref;
-            c->s_ring[idx] = c->sig_p_est;
+            int idx = (int)(i & SRING_MASK);
+            c->a_ring[idx] = (float)a_ref;
+            c->s_ring[idx] = (float)c->sig_p_est;
             c->hs_ring[idx] = (uint8_t)c->has_sig;
         }
 
@@ -2298,13 +2457,20 @@ HOT_CLONES void sg_itila3_step(void *p) {
             c->last_sig_t = e_blk;
         }
 
-        /* Fast path for quiet/pure-noise bins (O(1) until BIC detects a real keyed signal!):
-         * Dead/noise bins never allocate DP tables and cost ~0.0003 cores.
-         * Previously-active bins enter O(1) sleep after 5 s of silence (dp_needs_reset = 1)
-         * and re-seed a single ring row on wake (zero ring clearing during silence). */
+        /* Fast path for quiet/pure-noise bins (O(1) until BIC detects a real keyed signal):
+         * Dead/noise bins never allocate DP tables. Previously-active bins enter O(1) sleep
+         * after 5 s of silence and release DP buffers after 15 s of silence to keep RAM low. */
         if (!c->has_sig && (!c->dp_alloc || (c->cur_wlen == 0 && e_blk - c->last_sig_t > 5 * RATE))) {
             if (c->dp_alloc) {
-                c->dp_needs_reset = 1;
+                if (e_blk - c->last_sig_t > DP_RELEASE_TICKS) {
+                    dp_release(c);
+                    c->dp_alloc = 0;
+                    c->dp_needs_reset = 0;
+                    gap_model_reset(&c->gapm);
+                    fist_sync_gaps(&c->fist, &c->gapm);
+                } else {
+                    c->dp_needs_reset = 1;
+                }
                 c->last_wake_t = e_blk;
             }
             c->t_cur = e_blk;
@@ -2333,6 +2499,12 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 c->k_logp[k] = 0.0;
                 c->k_clean_cnt[k] = 0;
             }
+            int p0 = (int)(s_blk & PRING_MASK);
+            c->P_ring[p0] = 0.0;
+            for (int m = 0; m < M_FREQ; m++) {
+                c->Cr[m][p0] = 0.0; c->Ci[m][p0] = 0.0;
+                c->ph_r[m] = 1.0; c->ph_i[m] = 0.0;
+            }
             c->dp_start_t = s_blk;
             c->last_renorm_t = s_blk;
             c->last_wake_t = e_blk;
@@ -2340,6 +2512,35 @@ HOT_CLONES void sg_itila3_step(void *p) {
             c->dp_needs_reset = 0;
             gap_model_reset(&c->gapm);
             fist_sync_gaps(&c->fist, &c->gapm);
+        }
+
+        /* Prefix sums for coherent segment LLR (only computed when DP is active) */
+        for (int64_t i = s_blk; i < e_blk; i++) {
+            double ur = c->ur_ring[i & URING_MASK] * inv_sig0;
+            double ui = c->ui_ring[i & URING_MASK] * inv_sig0;
+            double umag = sqrt(ur * ur + ui * ui);
+            if (umag > 1e-12) {
+                double sc = (COH_RMAX * tanh(umag / COH_RMAX)) / umag;
+                ur *= sc; ui *= sc;
+            }
+            int ip = (int)(i & PRING_MASK);
+            int in = (int)((i + 1) & PRING_MASK);
+            c->P_ring[in] = c->P_ring[ip] + (ur * ur + ui * ui);
+            for (int m = 0; m < M_FREQ; m++) {
+                double cm = c->ph_r[m], sm = c->ph_i[m];
+                double xr = ur * cm - ui * sm;
+                double xi = ur * sm + ui * cm;
+                c->Cr[m][in] = c->Cr[m][ip] + xr;
+                c->Ci[m][in] = c->Ci[m][ip] + xi;
+                double ncm = cm * g_df_cos[m] - sm * g_df_sin[m];
+                double nsm = sm * g_df_cos[m] + cm * g_df_sin[m];
+                c->ph_r[m] = ncm; c->ph_i[m] = nsm;
+            }
+        }
+        /* Re-normalize phasors once per block to prevent floating-point drift */
+        for (int m = 0; m < M_FREQ; m++) {
+            double r = sqrt(c->ph_r[m] * c->ph_r[m] + c->ph_i[m] * c->ph_i[m]);
+            if (r > 1e-12) { c->ph_r[m] /= r; c->ph_i[m] /= r; }
         }
 
         /* Tempered causal Bayesian log-posterior beam pruning over WPM bins:
@@ -2476,7 +2677,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
         float cr_blk[M_FREQ][STEP + RB_MAX + 4];
         float ci_blk[M_FREQ][STEP + RB_MAX + 4];
         float p_blk[STEP + RB_MAX + 4];
-        int ib0 = (int)(b_base & HRING_MASK);
+        int ib0 = (int)(b_base & PRING_MASK);
         double p0_ref = c->P_ring[ib0];
         double cr0_ref[M_FREQ], ci0_ref[M_FREQ];
         for (int m = 0; m < M_FREQ; m++) {
@@ -2484,7 +2685,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
             ci0_ref[m] = c->Ci[m][ib0];
         }
         for (int j = 0; j < b_len; j++) {
-            int idx = (int)((b_base + j) & HRING_MASK);
+            int idx = (int)((b_base + j) & PRING_MASK);
             p_blk[j] = (float)(c->P_ring[idx] - p0_ref);
             for (int m = 0; m < M_FREQ; m++) {
                 cr_blk[m][j] = (float)(c->Cr[m][idx] - cr0_ref[m]);
@@ -2517,8 +2718,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 R_cur[k] = -1e30; RL_cur[k] = -1e30;
                 c->bpR_d[(size_t)b * K + k] = -1;
                 if (!c->k_active[k]) {
-                    /* Once all RB_MAX ring rows for an inactive slice are cleared, skip dead stores */
-                    if (c->k_clean_cnt[k] < RB_MAX) {
+                    /* Once all ring rows for an inactive slice are cleared, skip dead stores */
+                    if (c->k_clean_cnt[k] < g_rows_max[k]) {
                         float *Ak = c->A + (g_off_A[k] + (size_t)(t & (g_rows_A[k] - 1))) * N_STRIDE;
                         float *Gdk = c->Gdot + (g_off_D[k] + (size_t)(t & (g_rows_D[k] - 1))) * 32;
                         float *Ghk = c->Gdash + (g_off_H[k] + (size_t)(t & (g_rows_H[k] - 1))) * 32;
@@ -2538,29 +2739,36 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 }
             }
 
-            /* Sparse duration seg_llr[d]: 8-wide AVX2 over active duration chunks */
+            /* Sparse duration seg_llr[d]: SIMD over active duration chunks (runtime AVX2 on x86, native NEON on ARM64) */
             int64_t avail = t - c->dp_start_t;
             int dlim = (int)(dm_active < avail ? dm_active : avail);
-#ifdef SG_VEC256
-            fill_seg_llr_avx2(seg_llr, dlim, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
+#ifdef SG_ARM_NEON
+            fill_seg_llr_neon(seg_llr, dlim, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
 #else
-            int d_exact = dlim < 24 ? dlim : 24;
-            for (int d = 1; d <= d_exact; d++) {
-                if (need_d[d]) seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, &cp);
-            }
-            for (int d = 26; d <= dlim; d += 2) {
-                int want_cur = need_d[d] || need_d[d - 1] || (d + 1 <= dlim && need_d[d + 1]);
-                if (!want_cur) continue;
-                seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, &cp);
-                if (need_d[d - 1]) {
-                    if (!need_d[d - 2] && d - 2 <= 24) {
-                        seg_llr[d - 2] = coh_seg_llr_blk(it_b - (d - 2), it_b, cr_blk, ci_blk, p_blk, &cp);
-                    }
-                    seg_llr[d - 1] = 0.5 * (seg_llr[d - 2] + seg_llr[d]);
+#ifdef SG_X86_AVX2
+            if (g_use_avx2) {
+                fill_seg_llr_avx2(seg_llr, dlim, it_b, need_d, cr_blk, ci_blk, p_blk, &cp);
+            } else
+#endif
+            {
+                int d_exact = dlim < 24 ? dlim : 24;
+                for (int d = 1; d <= d_exact; d++) {
+                    if (need_d[d]) seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, &cp);
                 }
-            }
-            if (dlim > 24 && (dlim & 1) && need_d[dlim]) {
-                seg_llr[dlim] = coh_seg_llr_blk(it_b - dlim, it_b, cr_blk, ci_blk, p_blk, &cp);
+                for (int d = 26; d <= dlim; d += 2) {
+                    int want_cur = need_d[d] || need_d[d - 1] || (d + 1 <= dlim && need_d[d + 1]);
+                    if (!want_cur) continue;
+                    seg_llr[d] = coh_seg_llr_blk(it_b - d, it_b, cr_blk, ci_blk, p_blk, &cp);
+                    if (need_d[d - 1]) {
+                        if (!need_d[d - 2] && d - 2 <= 24) {
+                            seg_llr[d - 2] = coh_seg_llr_blk(it_b - (d - 2), it_b, cr_blk, ci_blk, p_blk, &cp);
+                        }
+                        seg_llr[d - 1] = 0.5 * (seg_llr[d - 2] + seg_llr[d]);
+                    }
+                }
+                if (dlim > 24 && (dlim & 1) && need_d[dlim]) {
+                    seg_llr[dlim] = coh_seg_llr_blk(it_b - dlim, it_b, cr_blk, ci_blk, p_blk, &cp);
+                }
             }
 #endif
 
@@ -2574,8 +2782,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 float *__restrict__ Gk  = c->G_last + (size_t)k * N_STRIDE;
                 float *__restrict__ Gdk = Gdk_base + (size_t)(t & mD) * 32;
                 float *__restrict__ Ghk = Ghk_base + (size_t)(t & mH) * 32;
-                uint8_t *__restrict__ bpAk = c->bpA + ((size_t)b * K + k) * N_STRIDE;
-                uint8_t *__restrict__ bpGk = c->bpG + ((size_t)b * K + k) * N_STRIDE;
+                uint8_t *__restrict__ bpAk = c->bpA + ((size_t)b * K + k) * MAX_NODES;
+                uint8_t *__restrict__ bpGk = c->bpG + ((size_t)b * K + k) * MAX_NODES;
                 int dstep = (g_units[k] >= 14.0) ? 2 : 1; /* 10 ms grid <17 WPM (<=6% of dit), 5 ms above */
 
                 for (int n = 0; n < N_STRIDE; n++) { Ak[n] = -1e20f; Gk[n] = -1e20f; }
@@ -2827,16 +3035,15 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 }
                 tt = s; kind = 2; bn = node;
             } else if (kind == 2) {
-                int d = c->bpA[((size_t)bb * K + bk) * N_STRIDE + bn];
+                int d = c->bpA[((size_t)bb * K + bk) * MAX_NODES + bn];
                 if (d <= 0 || tt - d < c->dp_start_t) break;
                 if (n_tb > 0 && tb_buf[n_tb - 1].ch != ' ') {
                     tb_char_t *ch = &tb_buf[n_tb - 1];
-                    int ridx = (int)((tt > 0 ? tt - 1 : 0) & HRING_MASK);
-                    coh_params_t cp_tb;
-                    fill_coh_params(&cp_tb, c->a_ring[ridx], c->hs_ring[ridx] ? COH_FADE_RHO : 0.0, c->hs_ring[ridx], d);
-                    double lr_seg = coh_seg_llr_ring(
-                        tt - d, tt, c->Cr, c->Ci, c->P_ring, &cp_tb);
-                    ch->mark_llr += lr_seg;
+                    if (ch->n_elem < 8) {
+                        ch->elem_s[ch->n_elem] = tt - d;
+                        ch->elem_e[ch->n_elem] = tt;
+                        ch->n_elem++;
+                    }
                     ch->mark_n += d;
                     ch->start = tt - d;
                     if (g_tr.is_dash[bn]) {
@@ -2857,7 +3064,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 }
                 tt -= d;
             } else {
-                int d = c->bpG[((size_t)bb * K + bk) * N_STRIDE + bn];
+                int d = c->bpG[((size_t)bb * K + bk) * MAX_NODES + bn];
                 if (d <= 0 || tt - d < c->dp_start_t) break;
                 if (n_tb > 0 && tb_buf[n_tb - 1].ch != ' ') {
                     tb_char_t *ch = &tb_buf[n_tb - 1];
@@ -2908,6 +3115,14 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 continue;
             }
             int seg_break = (seg_pos < seg_n && seg_brk[seg_pos++]);
+
+            /* Compute mark_llr only for characters actually committing at the frontier */
+            for (int e = 0; e < ch->n_elem; e++) {
+                int64_t es = ch->elem_s[e], ee = ch->elem_e[e];
+                int ridx = (int)((ee > 0 ? ee - 1 : 0) & SRING_MASK);
+                ch->mark_llr += coh_seg_llr_single(
+                    es, ee, c->a_ring[ridx], c->hs_ring[ridx], c->Cr, c->Ci, c->P_ring);
+            }
 
             double mpow = 0.0;
             if (ch->end > ch->start && ch->start >= t_now - HRING + 4) {

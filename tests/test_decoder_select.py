@@ -92,7 +92,7 @@ def test_itila3_process_ready_reads_one_word_records(monkeypatch) -> None:
     def fake_decode_ready(_h, win_samples, buf, max_res):
         calls["decode_ready"] += 1
         assert win_samples.value == 6000 and max_res.value >= 2
-        for idx, rec in enumerate((_it3_record(7035000.0, 1.0, 1.3, 22.0, 9.5, 18.5, 20, b"WX7V"),
+        for idx, rec in enumerate((_it3_record(7035000.0, 1.0, 1.3, 22.0, 9.5, 18.5, 20, b"K1ABC"),
                                    _it3_record(7038000.0, 2.0, 2.2, 14.0, 4.0, float("nan"), 18, b"CQ"))):
             ct.memmove(ct.addressof(buf) + idx * sparkgap.RESULT_SIZE, rec, sparkgap.RESULT_SIZE)
         return 2
@@ -107,12 +107,12 @@ def test_itila3_process_ready_reads_one_word_records(monkeypatch) -> None:
     scanner._window_sec = 30.0
     scanner._bins = {}
     scanner._closed = []
-    scanner.valid_calls = {"WX7V"}
+    scanner.valid_calls = {"K1ABC"}
 
     scanner._process_ready()
 
     assert calls["decode_ready"] == 1
-    assert [(a[0], a[1], a[2]) for a in streamed] == [(pytest.approx(7035.0), "WX7V", 20),
+    assert [(a[0], a[1], a[2]) for a in streamed] == [(pytest.approx(7035.0), "K1ABC", 20),
                                                       (pytest.approx(7038.0), "CQ", 18)]
     assert streamed[0][3] == pytest.approx(18.5) and streamed[1][3] == pytest.approx(14.0)   # NaN: the bin's SNR
     assert streamed[0][4] == pytest.approx(0.3) and streamed[1][4] == pytest.approx(0.2)     # word_dur = t1 - t0
@@ -120,7 +120,7 @@ def test_itila3_process_ready_reads_one_word_records(monkeypatch) -> None:
     assert st["snr500"] == pytest.approx(18.5) and scanner._bins[7038000.0]["snr500"] is None
     assert math.isfinite(st["c_seen"]) and st["c_seen"] > 1_000_000_000.0
     intent = st["pending"][0]
-    assert intent.decoder == "itila3" and intent.window_text == "WX7V" and intent.cost is None
+    assert intent.decoder == "itila3" and intent.window_text == "K1ABC" and intent.cost is None
     assert intent.decode == (pytest.approx(1.0), pytest.approx(1.3), pytest.approx(9.5))
 
 
@@ -226,15 +226,15 @@ def test_itila3_zero_spin_pool_and_sleep_wake():
         lib.itila_sc_set_decode_threads(sc, 4)
         lib.itila_sc_set_threads(sc, 2)
 
-        # Build 25 WPM Morse envelope for "CQ DE WX7V  " repeated
+        # Build 25 WPM Morse envelope for "CQ DE K1ABC  " repeated
         morse = {
             "C": "-.-.", "Q": "--.-", "D": "-..", "E": ".",
-            "W": ".--", "X": "-..-", "7": "--...", "V": "...-",
+            "K": "-.-", "1": ".----", "A": ".-", "B": "-...",
         }
         dit_s = 1.2 / 25.0
         dit_n = int(round(dit_s * sr))
         env = []
-        for ch in "CQ DE WX7V CQ DE WX7V ":
+        for ch in "CQ DE K1ABC CQ DE K1ABC ":
             if ch == " ":
                 env.extend([0.0] * (4 * dit_n))
                 continue
@@ -277,18 +277,106 @@ def test_itila3_zero_spin_pool_and_sleep_wake():
                     key = round(f_hz / 1000.0)
                     decoded_by_freq[key] = (decoded_by_freq.get(key, "") + " " + txt).strip()
 
-        # All 4 signal frequencies (7026, 7034, 7042, 7050 kHz) must decode WX7V
+        # All 4 signal frequencies (7026, 7034, 7042, 7050 kHz) must decode K1ABC
         # both before AND after the 27 s O(1) sleep (4 total sent -> >= 3 decoded).
         for target in (7026, 7034, 7042, 7050):
             txt = decoded_by_freq.get(target, "")
-            assert txt.count("WX7V") >= 3, f"freq {target} kHz decoded: {txt!r}"
+            assert txt.count("K1ABC") >= 3, f"freq {target} kHz decoded: {txt!r}"
     finally:
         lib.itila_sc_free(sc)
 
 
 def test_itila3_silences_itila2_scanner_hooks(monkeypatch):
-    """Phase 5 (#6): itila2-only scanner hooks (afc/fold/tone_lock) are silent no-ops in itila3 mode."""
+    """Phase 5 (#6): itila2-only scanner hooks (afc/tone_lock) are silent no-ops in itila3 mode;
+    itila2_fold_mask is supported by libitila3_scanner.so."""
     monkeypatch.setattr(sparkgap, "_itila3_mode", True)
     assert sparkgap._select_afc(True) is False
-    assert sparkgap._select_fold_mask(True) is False
+    assert sparkgap._select_fold_mask(True) is True
     assert sparkgap._select_tone_lock(8.0) == 0.0
+    sparkgap._select_fold_mask(False)
+
+
+def test_itila3_fold_mask_decodes_and_locks_after_feed():
+    """itila3_scanner.c: itila_sc_set_fold toggles only before first IQ and decodes CW cleanly."""
+    import ctypes as ct
+    import math
+    import os
+    import numpy as np
+
+    lib_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "libitila3_scanner.so")
+    if not os.path.exists(lib_path):
+        pytest.skip("libitila3_scanner.so not built")
+    lib = ct.CDLL(lib_path)
+    lib.itila_sc_create.restype = ct.c_void_p
+    lib.itila_sc_create.argtypes = [
+        ct.c_int, ct.c_double, ct.c_int, ct.c_double, ct.c_int, ct.c_int,
+        ct.c_double, ct.c_double, ct.c_double,
+        ct.POINTER(ct.c_double), ct.c_int, ct.POINTER(ct.c_double),
+    ]
+    lib.itila_sc_free.argtypes = [ct.c_void_p]
+    lib.itila_sc_set_fold.restype = ct.c_int
+    lib.itila_sc_set_fold.argtypes = [ct.c_void_p, ct.c_int]
+    lib.itila_sc_feed_iq.argtypes = [
+        ct.c_void_p, ct.POINTER(ct.c_double), ct.POINTER(ct.c_double), ct.c_int,
+    ]
+    lib.itila_sc_decode_ready.argtypes = [ct.c_void_p, ct.c_int, ct.c_void_p, ct.c_int]
+    lib.itila_sc_decode_ready.restype = ct.c_int
+    lib.itila_sc_env_drops.restype = ct.c_ulonglong
+    lib.itila_sc_env_drops.argtypes = [ct.c_void_p]
+
+    sr = 96_000
+    center = 14_038_000.0
+    sc = lib.itila_sc_create(sr, center, 32, 10.0, 6000, 4096, 50.0, 14_000_000.0, 14_075_000.0, None, 0, None)
+    assert sc
+    try:
+        assert lib.itila_sc_set_fold(sc, 1) == 1
+        assert lib.itila_sc_set_fold(sc, 0) == 0
+        assert lib.itila_sc_set_fold(sc, 1) == 1
+
+        morse = {
+            "C": "-.-.", "Q": "--.-", "D": "-..", "E": ".",
+            "K": "-.-", "1": ".----", "A": ".-", "B": "-...",
+        }
+        dit_n = int(round(1.2 / 25.0 * sr))
+        env = []
+        for ch in "CQ DE K1ABC CQ DE K1ABC ":
+            if ch == " ":
+                env.extend([0.0] * (4 * dit_n))
+                continue
+            for el in morse[ch]:
+                env.extend([1.0] * ((3 if el == "-" else 1) * dit_n))
+                env.extend([0.0] * dit_n)
+            env.extend([0.0] * (2 * dit_n))
+        full_env = np.concatenate([
+            np.zeros(int(0.5 * sr), dtype=np.float64),
+            np.array(env, dtype=np.float64),
+            np.zeros(int(2.5 * sr), dtype=np.float64),
+        ])
+        rng = np.random.default_rng(11)
+        blk = 4800
+        resbuf = (ct.c_char * (sparkgap.RESULT_SIZE * 64))()
+        words = []
+        ph = 0.0
+        df = 6000.0
+        for pos in range(0, len(full_env), blk):
+            e = full_env[pos:pos + blk]
+            n = len(e)
+            t = np.arange(n, dtype=np.float64)
+            ang = ph + 2.0 * math.pi * df / sr * t
+            re = np.ascontiguousarray(rng.normal(0.0, 0.015, n) + 0.25 * e * np.cos(ang), dtype=np.float64)
+            im = np.ascontiguousarray(rng.normal(0.0, 0.015, n) + 0.25 * e * np.sin(ang), dtype=np.float64)
+            ph = (ph + 2.0 * math.pi * df / sr * n) % (2.0 * math.pi)
+            lib.itila_sc_feed_iq(sc, re.ctypes.data_as(ct.POINTER(ct.c_double)),
+                                 im.ctypes.data_as(ct.POINTER(ct.c_double)), n)
+            if pos == 0:
+                assert lib.itila_sc_set_fold(sc, 0) == 1
+            nr = lib.itila_sc_decode_ready(sc, 6000, resbuf, 64)
+            raw = bytes(resbuf)
+            for k in range(nr):
+                _, *_, txt = sparkgap._it3_word(raw, k * sparkgap.RESULT_SIZE)
+                if txt:
+                    words.append(txt)
+        assert words.count("K1ABC") >= 2, f"folded decode words: {words!r}"
+        assert lib.itila_sc_env_drops(sc) == 0
+    finally:
+        lib.itila_sc_free(sc)

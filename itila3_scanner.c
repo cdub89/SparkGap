@@ -81,6 +81,7 @@ static const double WIDE_TAPS[SC_WIDE_LEN] = {
 #define SC_PREROLL_SEC 1.0   /* IQ replayed into a new bin */
 #define SC_MAX_EXCL    64    /* exclusion zones (RTTY tones) at once */
 #define SC_MAX_THREADS 16    /* itila_sc_set_threads cap */
+#define SC_FOLD_FG     1000.0 /* folded mask: response table from -1 to +1 kHz */
 
 /* Stage 1 to 12 kHz (fallback when ITILA_SC_FIR1=1): firwin(N, fc, window=('kaiser', beta), fs=rate). */
 #define FIR1W_192K_LEN 32
@@ -201,7 +202,8 @@ HOT_CLONES static void fft_exec(const FftPlan *p, double *re, double *im)
     }
 }
 
-static int  front_init(struct ItilaSc *sc);
+static void fft3_exec(const struct ItilaSc *sc, double *re, double *im);
+static int  front_init(struct ItilaSc *sc, int fold);
 static void front_free(struct ItilaSc *sc);
 
 /* ---- per-bin state (single coherent 200 Hz complex path, no dual envelope buffers) ---- */
@@ -268,9 +270,15 @@ struct ItilaSc {
 
     /* Shared FFT front end (stage 1 overlap-save: 1 forward FFT per block, 1 small IFFT per bin) */
     int     fft_front;
+    int     fold;
     int     fN, fNd, fP, fL;
-    FftPlan plan_N, plan_Nd;
+    int     fR, fM2, fP2;
+    FftPlan plan_N, plan_Nd, plan_n3;
     double *fH;
+    double *f3_wr, *f3_wi, *f3_re, *f3_im;
+    double  fD, fG_step;
+    int     fG_n, fJ;
+    double *fG_re, *fG_im, *fE_re, *fE_im;
     double *blk_i, *blk_q;
     int     blk_n;
     int64_t blk_start;
@@ -280,6 +288,7 @@ struct ItilaSc {
     int64_t *ring_a;
     double *scr_re[SC_MAX_THREADS], *scr_im[SC_MAX_THREADS];
     int     job_slot;
+    int     drain_cursor;
 
     double iq_res_i[SC_DEC1];
     double iq_res_q[SC_DEC1];
@@ -723,12 +732,89 @@ HOT_CLONES static int process_bin_fft(ItilaSc *sc, ScBin *b, int slot, double *y
     return drops;
 }
 
+/* Folded mask (itila2_fold_mask): stage 2 (12 kHz -> 2 kHz) and WIDE_TAPS folded into the FFT mask,
+ * one 512-pt inverse FFT straight to 2 kHz per bin, bypassing per-bin FIR_S2_200 and WIDE_TAPS. */
+HOT_CLONES static int process_bin_fold(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
+{
+    const double *xr = sc->ring_re[slot], *xi = sc->ring_im[slot];
+    int N = sc->fN, M = sc->fM2;
+    double df  = (double)sc->sample_rate / N;
+    double off = b->f_hz - sc->center_hz;
+    long k0 = lround(off / df);
+    double sh = off - k0 * df;
+    long base = (k0 % N + N) % N;
+
+    memset(yr, 0, (size_t)M * sizeof(double));
+    memset(yi, 0, (size_t)M * sizeof(double));
+    int J = sc->fJ;
+    const double *Gr = sc->fG_re, *Gi = sc->fG_im;
+    const double *Er = sc->fE_re + J, *Ei = sc->fE_im + J;
+    double cs = cos(2.0 * M_PI * sh * sc->fD), sn = sin(2.0 * M_PI * sh * sc->fD);
+    double g0 = (-J * df - sh + SC_FOLD_FG) / sc->fG_step, gs = df / sc->fG_step;
+    for (int mm = -J; mm <= J; mm++) {
+        long src = base + mm;
+        if (src < 0) src += N; else if (src >= N) src -= N;
+        double fq = g0 + (mm + J) * gs;
+        int gi = (int)fq;
+        double a = fq - gi;
+        double gr = Gr[gi] + a * (Gr[gi + 1] - Gr[gi]), gim = Gi[gi] + a * (Gi[gi + 1] - Gi[gi]);
+        double hr = gr * Er[mm] - gim * Ei[mm], hi = gr * Ei[mm] + gim * Er[mm];
+        double qr = hr * cs - hi * sn, qi = hr * sn + hi * cs;
+        int m = mm < 0 ? mm + M : mm;
+        yr[m] =   xr[src] * qr - xi[src] * qi;
+        yi[m] = -(xr[src] * qi + xi[src] * qr);
+    }
+    fft_exec(&sc->plan_Nd, yr, yi);
+
+    long ph = (long)(((int64_t)k0 % N * (sc->ring_a[slot] % N)) % N);
+    double th = -2.0 * M_PI * (double)ph / N;
+    double pc = cos(th) / N, ps = sin(th) / N;
+    double step = -2.0 * M_PI * sh * sc->fR / sc->sample_rate;
+    double c_step = cos(step), s_step = sin(step);
+    double cp = b->c_phase, sp = b->s_phase;
+    int drops = 0;
+    int t0 = sc->fP2, t1 = M;
+    int64_t first = sc->ring_a[slot] + (int64_t)t0 * sc->fR;
+    if (first < b->start_in) {
+        int64_t skip = (b->start_in - first + sc->fR - 1) / sc->fR;
+        t0 = skip >= t1 - t0 ? t1 : t0 + (int)skip;
+    }
+    for (int t = t0; t < t1; t++) {
+        double rc = pc * cp - ps * sp, rs = pc * sp + ps * cp;
+        double zr = yr[t], zi = -yi[t];
+        double w_i = zr * rc - zi * rs, w_q = zr * rs + zi * rc;
+        double cn = cp * c_step - sp * s_step;
+        sp = sp * c_step + cp * s_step; cp = cn;
+        drops += bin_push_2k(b, w_i, w_q);
+    }
+    double norm = 1.0 / sqrt(cp * cp + sp * sp);
+    b->c_phase = cp * norm;
+    b->s_phase = sp * norm;
+    return drops;
+}
+
+static void fft3_exec(const ItilaSc *sc, double *re, double *im)
+{
+    int N = sc->fN, n2 = N / 3;
+    double *tr = sc->f3_re, *ti = sc->f3_im;
+    for (int j = 0; j < 3; j++)
+        for (int m = 0; m < n2; m++) { tr[j * n2 + m] = re[3 * m + j]; ti[j * n2 + m] = im[3 * m + j]; }
+    for (int j = 0; j < 3; j++) fft_exec(&sc->plan_n3, tr + j * n2, ti + j * n2);
+    for (int k = 0; k < N; k++) {
+        int m = k % n2, k2 = (2 * k) % N;
+        double br = tr[n2 + m], bi = ti[n2 + m], cr = tr[2 * n2 + m], ci = ti[2 * n2 + m];
+        double w1r = sc->f3_wr[k], w1i = sc->f3_wi[k], w2r = sc->f3_wr[k2], w2i = sc->f3_wi[k2];
+        re[k] = tr[m] + br * w1r - bi * w1i + cr * w2r - ci * w2i;
+        im[k] = ti[m] + br * w1i + bi * w1r + cr * w2i + ci * w2r;
+    }
+}
+
 static int preroll_fft(ItilaSc *sc, ScBin *b, int slot, double *yr, double *yi)
 {
     int drops = 0;
     for (int age = sc->ring_cnt - 1; age >= 1; age--) {
         int k = ((slot - age) % sc->ring_k + sc->ring_k) % sc->ring_k;
-        drops += process_bin_fft(sc, b, k, yr, yi);
+        drops += sc->fold ? process_bin_fold(sc, b, k, yr, yi) : process_bin_fft(sc, b, k, yr, yi);
     }
     return drops;
 }
@@ -741,7 +827,8 @@ static int process_one(ItilaSc *sc, ScBin *b, int stripe, const double *i_full, 
             b->need_preroll = 0;
             drops += preroll_fft(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe]);
         }
-        return drops + process_bin_fft(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe]);
+        return drops + (sc->fold ? process_bin_fold(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe])
+                                 : process_bin_fft(sc, b, sc->job_slot, sc->scr_re[stripe], sc->scr_im[stripe]));
     }
     if (b->need_preroll) {
         b->need_preroll = 0;
@@ -958,14 +1045,83 @@ static void preroll_push(ItilaSc *sc, const double *i_full, const double *q_full
     sc->pre_n = sc->pre_n + n < len ? sc->pre_n + n : len;
 }
 
-static int front_init(ItilaSc *sc)
+static int fold_init(ItilaSc *sc)
 {
-    sc->fNd = 1024;
-    sc->fN  = sc->fNd * sc->dec1;
-    sc->fP  = 64 * sc->dec1;
+    int N = sc->fN, M = sc->fM2;
+    double df = (double)sc->sample_rate / N;
+    sc->f3_wr = (double *)malloc((size_t)N * sizeof(double));
+    sc->f3_wi = (double *)malloc((size_t)N * sizeof(double));
+    sc->f3_re = (double *)malloc((size_t)N * sizeof(double));
+    sc->f3_im = (double *)malloc((size_t)N * sizeof(double));
+    if (!sc->f3_wr || !sc->f3_wi || !sc->f3_re || !sc->f3_im) return 0;
+    for (int k = 0; k < N; k++) {
+        sc->f3_wr[k] = cos(-2.0 * M_PI * k / N);
+        sc->f3_wi[k] = sin(-2.0 * M_PI * k / N);
+    }
+    sc->fG_step = df / 8.0;
+    sc->fG_n = (int)(2.0 * SC_FOLD_FG / sc->fG_step) + 2;
+    sc->fD = 0.5 * (FIR_S2_200_LEN - 1) / 12000.0 + 0.5 * (SC_WIDE_LEN - 1) / 2000.0;
+    if ((FIR_S2_200_LEN - 1) / (double)SC_DEC2 + SC_WIDE_LEN > sc->fP2) return 0;
+    sc->fG_re = (double *)malloc((size_t)sc->fG_n * sizeof(double));
+    sc->fG_im = (double *)malloc((size_t)sc->fG_n * sizeof(double));
+    if (!sc->fG_re || !sc->fG_im) return 0;
+    double peak = 0.0, f_cut = 0.0;
+    for (int i = 0; i < sc->fG_n; i++) {
+        double f = -SC_FOLD_FG + i * sc->fG_step;
+        double ar = 0.0, ai = 0.0, br = 0.0, bi = 0.0;
+        for (int k = 0; k < FIR_S2_200_LEN; k++) {
+            ar += FIR_S2_200[k] * cos(2.0 * M_PI * f * k / 12000.0);
+            ai -= FIR_S2_200[k] * sin(2.0 * M_PI * f * k / 12000.0);
+        }
+        for (int k = 0; k < SC_WIDE_LEN; k++) {
+            br += WIDE_TAPS[k] * cos(2.0 * M_PI * f * k / 2000.0);
+            bi -= WIDE_TAPS[k] * sin(2.0 * M_PI * f * k / 2000.0);
+        }
+        double hr = ar * br - ai * bi, hi = ar * bi + ai * br;
+        double er = cos(2.0 * M_PI * f * sc->fD), ei = sin(2.0 * M_PI * f * sc->fD);
+        sc->fG_re[i] = hr * er - hi * ei;
+        sc->fG_im[i] = hr * ei + hi * er;
+        double mag = hypot(hr, hi);
+        if (mag > peak) peak = mag;
+    }
+    for (int i = 0; i < sc->fG_n; i++) {
+        double f = fabs(-SC_FOLD_FG + i * sc->fG_step);
+        if (hypot(sc->fG_re[i], sc->fG_im[i]) > 1e-5 * peak && f > f_cut) f_cut = f;
+    }
+    int J = (int)ceil((f_cut + df) / df);
+    if (J > M / 2 - 1) J = M / 2 - 1;
+    if ((J + 1) * df + df >= SC_FOLD_FG) return 0;
+    sc->fJ = J;
+    sc->fE_re = (double *)malloc((size_t)(2 * J + 1) * sizeof(double));
+    sc->fE_im = (double *)malloc((size_t)(2 * J + 1) * sizeof(double));
+    if (!sc->fE_re || !sc->fE_im) return 0;
+    for (int mm = -J; mm <= J; mm++) {
+        sc->fE_re[mm + J] = cos(-2.0 * M_PI * mm * df * sc->fD);
+        sc->fE_im[mm + J] = sin(-2.0 * M_PI * mm * df * sc->fD);
+    }
+    return 1;
+}
+
+static int front_init(ItilaSc *sc, int fold)
+{
+    sc->fold = fold;
+    if (sc->fold) {
+        sc->fR  = SC_DEC2 * sc->dec1;
+        sc->fM2 = 512;
+        sc->fP2 = 128;
+        sc->fNd = sc->fM2;
+        sc->fN  = sc->fM2 * sc->fR;
+        sc->fP  = sc->fP2 * sc->fR;
+    } else {
+        sc->fNd = 1024;
+        sc->fN  = sc->fNd * sc->dec1;
+        sc->fP  = 64 * sc->dec1;
+    }
     sc->fL  = sc->fN - sc->fP;
     sc->ring_k = (sc->pre_len + sc->fL - 1) / sc->fL + 1;
-    int ok = fft_plan_init(&sc->plan_N, sc->fN) && fft_plan_init(&sc->plan_Nd, sc->fNd);
+    int ok = (sc->fold ? fft_plan_init(&sc->plan_n3, sc->fN / 3) : fft_plan_init(&sc->plan_N, sc->fN))
+             && fft_plan_init(&sc->plan_Nd, sc->fNd);
+    if (ok && sc->fold) ok = fold_init(sc);
     sc->fH    = (double *)calloc((size_t)sc->fNd, sizeof(double));
     sc->blk_i = (double *)calloc((size_t)sc->fN, sizeof(double));
     sc->blk_q = (double *)calloc((size_t)sc->fN, sizeof(double));
@@ -989,7 +1145,7 @@ static int front_init(ItilaSc *sc)
         double f = fabs((m < sc->fNd / 2 ? m : m - sc->fNd) * df);
         sc->fH[m] = f <= 4800.0 ? 1.0 : f >= 6000.0 ? 0.0 : 0.5 * (1.0 + cos(M_PI * (f - 4800.0) / 1200.0));
     }
-    sc->blk_n = sc->fP / 2;
+    sc->blk_n = sc->fold ? sc->fP : sc->fP / 2;
     sc->blk_start = -sc->blk_n;
     return 1;
 }
@@ -998,6 +1154,7 @@ static void front_free(ItilaSc *sc)
 {
     fft_plan_free(&sc->plan_N);
     fft_plan_free(&sc->plan_Nd);
+    fft_plan_free(&sc->plan_n3);
     for (int k = 0; k < sc->ring_k; k++) {
         if (sc->ring_re) free(sc->ring_re[k]);
         if (sc->ring_im) free(sc->ring_im[k]);
@@ -1010,7 +1167,29 @@ static void front_free(ItilaSc *sc)
     }
     free(sc->fH); free(sc->blk_i); free(sc->blk_q);
     sc->fH = sc->blk_i = sc->blk_q = NULL;
+    free(sc->f3_wr); free(sc->f3_wi); free(sc->f3_re); free(sc->f3_im);
+    sc->f3_wr = sc->f3_wi = sc->f3_re = sc->f3_im = NULL;
+    free(sc->fG_re); free(sc->fG_im); free(sc->fE_re); free(sc->fE_im);
+    sc->fG_re = sc->fG_im = sc->fE_re = sc->fE_im = NULL;
     sc->ring_k = sc->ring_w = sc->ring_cnt = 0;
+    sc->fold = 0;
+}
+
+int itila_sc_set_fold(ItilaSc *sc, int on)
+{
+    if (!sc) return 0;
+    pthread_mutex_lock(&sc->lock);
+    on = on != 0;
+    if (sc->fft_front && sc->in_fed == 0 && sc->n_bins == 0 && on != sc->fold) {
+        front_free(sc);
+        if (!front_init(sc, on)) {
+            front_free(sc);
+            if (!front_init(sc, 0)) { front_free(sc); sc->fft_front = 0; }
+        }
+    }
+    int r = sc->fold;
+    pthread_mutex_unlock(&sc->lock);
+    return r;
 }
 
 /* ---- public scanner API ---- */
@@ -1086,7 +1265,7 @@ ItilaSc *itila_sc_create(int sample_rate, double center_hz,
 
     const char *fir1_env = getenv("ITILA_SC_FIR1");
     sc->fft_front = !(fir1_env && fir1_env[0] == '1');
-    if (sc->fft_front && !front_init(sc)) { itila_sc_free(sc); return NULL; }
+    if (sc->fft_front && !front_init(sc, 0)) { itila_sc_free(sc); return NULL; }
 
     return sc;
 }
@@ -1224,7 +1403,8 @@ void itila_sc_feed_iq(ItilaSc *sc, const double *i_arr, const double *q_arr, int
             int slot = sc->ring_w;
             memcpy(sc->ring_re[slot], sc->blk_i, (size_t)sc->fN * sizeof(double));
             memcpy(sc->ring_im[slot], sc->blk_q, (size_t)sc->fN * sizeof(double));
-            fft_exec(&sc->plan_N, sc->ring_re[slot], sc->ring_im[slot]);
+            if (sc->fold) fft3_exec(sc, sc->ring_re[slot], sc->ring_im[slot]);
+            else          fft_exec(&sc->plan_N, sc->ring_re[slot], sc->ring_im[slot]);
             sc->ring_a[slot] = sc->blk_start;
             sc->ring_w = (slot + 1) % sc->ring_k;
             if (sc->ring_cnt < sc->ring_k) sc->ring_cnt++;
@@ -1528,7 +1708,6 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
         }
     }
     int n_thr = __atomic_load_n(&sc->dec_threads, __ATOMIC_ACQUIRE);
-    if (sc->n_threads > n_thr) n_thr = sc->n_threads;
     if (n_thr < 1) n_thr = 1;
     pthread_mutex_unlock(&sc->lock);
 
@@ -1571,8 +1750,11 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
     }
 
     /* Phase 3 streaming FIFO: emit committed words immediately as sg_itila3 produces them
-     * (no 30 s window drain hold). env_n still wraps at window_samples for legacy stats. */
-    for (int bi = 0; bi < SC_MAX_BINS && n_results < max_results; bi++) {
+     * (no 30 s window drain hold). Round-robin drain_cursor prevents burst starvation when
+     * max_results fills, and env_n always wraps across all active bins so env_drops stays 0. */
+    int start = sc->drain_cursor % SC_MAX_BINS;
+    for (int off = 0; off < SC_MAX_BINS && n_results < max_results; off++) {
+        int bi = (start + off) % SC_MAX_BINS;
         ScBin *b = &sc->bins[bi];
         if (!b->active) continue;
         if (b->it3 && !b->in_decode && sg_itila3_outlen(b->it3) > 0) {
@@ -1586,8 +1768,16 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                 r->wpm  = sg_itila3_wpm(b->it3);
                 n_results++;
             }
+            if (n_results >= max_results) {
+                sc->drain_cursor = (sg_itila3_outlen(b->it3) > 0) ? bi : ((bi + 1) % SC_MAX_BINS);
+                break;
+            }
         }
-        if (b->env_n >= window_samples) {
+    }
+    if (n_results < max_results) sc->drain_cursor = 0;
+    for (int bi = 0; bi < SC_MAX_BINS; bi++) {
+        ScBin *b = &sc->bins[bi];
+        if (b->active && b->env_n >= window_samples) {
             int rem = b->env_n - window_samples;
             b->env_n = rem > 0 ? rem : 0;
         }
