@@ -3016,11 +3016,11 @@ def _select_afc(on):
 _fold_mask = False   # config itila2_fold_mask: the per-bin filters in the FFT mask, 2 kHz straight out
 
 def _select_fold_mask(on):
-    """Config key itila2_fold_mask (default off): the itila2 scanner folds stage 2 and the Hann / wide
+    """Config key itila2_fold_mask (default off): the scanner folds stage 2 and the Hann / wide
     filters into each bin's FFT mask and inverse-FFTs each path straight to 2 kHz (itila_sc_set_fold),
     instead of a 12 kHz inverse FFT and the time-domain filters (about 30% less CPU at 192 kHz)."""
     global _fold_mask
-    _fold_mask = bool(on) and not _itila3_mode
+    _fold_mask = bool(on)
     if _fold_mask:
         log.info("ITILA scanner: filters folded into the FFT mask (itila2_fold_mask)")
     return _fold_mask
@@ -4314,7 +4314,7 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             return None
         log.info("Loaded %s (sr=%d center=%.0f Hz bins=%d)", _scanner_lib_path,
                  sample_rate, center_hz, max_bins)
-        if _fold_mask and not _itila3_mode:      # before any IQ: it sets the FFT front end's block size
+        if _fold_mask:                           # before any IQ: it sets the FFT front end's block size
             if hasattr(lib, 'itila_sc_set_fold'):
                 lib.itila_sc_set_fold.restype = _ct.c_int
                 lib.itila_sc_set_fold.argtypes = [_ct.c_void_p, _ct.c_int]
