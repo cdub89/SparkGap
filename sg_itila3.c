@@ -147,6 +147,7 @@ _Static_assert((RB_MAX & (RB_MAX - 1)) == 0, "the DP rows t - d (>= 0) use a mas
 #define HIST_TICKS   (20 * RATE)  /* 20 s causal EM horizon */
 #define MIN_WORD_BF  1.5
 #define TOKEN_PRIOR  2.0          /* log bonus for a callsign-shaped word or a common word (itila2's) */
+#define FRAG_PENALTY 4.0          /* log cost of a 1-3 letter fragment that fits nothing, split off a call it would complete */
 #define SEG_MAX      96           /* letters weighed at once: the open word and the look-ahead */
 
 typedef struct {
@@ -2220,24 +2221,72 @@ static double token_prior(const char *w, int n) {
     return 0.0;
 }
 
+/* A 1-3 letter word that is not a prosign or CW word heard after a call: the tail of a call split off at a long gap.
+ * Only 1-2 letter words are listed: a 3-letter piece completes a call only after a word ending in its digit (K1 ABC). */
+static int is_fragment(const char *w, int n) {
+    static const char *const fits[] = {
+        "K", "R", "KN", "SK", "BK", "AR", "BT", "TU", "DE", "ES", "UR", "OP", "DX", "CW", "FB", "OM", "HI",
+        "GM", "GA", "GE", "GN", "EE", "E", "T", "I", NULL
+    };
+    if (n < 1 || n > 3) return 0;
+    for (int i = 0; i < n; i++)
+        if (w[i] < 'A' || w[i] > 'Z') return 0;
+    for (int i = 0; fits[i]; i++)
+        if ((int)strlen(fits[i]) == n && memcmp(w, fits[i], (size_t)n) == 0) return 0;
+    return 1;
+}
+
+/* A call a fragment completes: 4-6 letters and digits, a digit second or third, 1-3 letters after the last digit. */
+static int call_join(const char *w, int n) {
+    if (n < 4 || n > 6 || (w[0] >= '0' && w[0] <= '9' && w[1] >= '0' && w[1] <= '9')) return 0;
+    int last_dig = -1;
+    for (int i = 0; i < n; i++) {
+        if (w[i] >= '0' && w[i] <= '9') last_dig = i;
+        else if (w[i] < 'A' || w[i] > 'Z') return 0;
+    }
+    int first_dig = (w[1] >= '0' && w[1] <= '9') ? 1 : (w[2] >= '0' && w[2] <= '9') ? 2 : -1;
+    return first_dig > 0 && last_dig < n - 1 && n - 1 - last_dig <= 3;
+}
+
 /* Word breaks over the open word and the look-ahead letters w[0..n): the break set maximising each broken gap's
  * log-odds lo[i] (the gap before letter i) plus each word's token prior, a growing word scored as it stands.
+ * A fragment split off the word before it costs FRAG_PENALTY when the two joined make a call, unless it starts
+ * that word again (a call sent twice); the DP state keeps that word's length (SEG_PREV: 6 or more).
  * No break inside the first n_open letters (already committed to the open word). Sets brk[i] for i in 1..n-1. */
+#define SEG_PREV 6
 static void seg_words(const char *w, const double *lo, int n, int n_open, uint8_t *brk) {
-    double best[SEG_MAX + 1];
-    int bp[SEG_MAX + 1];
+    double best[SEG_MAX + 1][SEG_PREV + 1];
+    int bp[SEG_MAX + 1][SEG_PREV + 1];
+    uint8_t bl[SEG_MAX + 1][SEG_PREV + 1];
     if (n <= 0 || n > SEG_MAX) return;
-    best[0] = 0.0;
     for (int j = 1; j <= n; j++) {
-        best[j] = token_prior(w, j);
-        bp[j] = 0;
+        for (int l = 1; l <= SEG_PREV; l++) best[j][l] = -1e300;
+        int l0 = j < SEG_PREV ? j : SEG_PREV;
+        best[j][l0] = token_prior(w, j);
+        bp[j][l0] = 0;
         for (int i = (n_open > 1 ? n_open : 1); i < j; i++) {
-            double v = best[i] + lo[i] + token_prior(w + i, j - i);
-            if (v > best[j]) { best[j] = v; bp[j] = i; }
+            int m = j - i, lj = m < SEG_PREV ? m : SEG_PREV;
+            double base = lo[i] + token_prior(w + i, m);
+            int frag = is_fragment(w + i, m);
+            for (int l = 1; l <= SEG_PREV; l++) {
+                if (best[i][l] <= -1e299) continue;
+                double v = best[i][l] + base;
+                if (frag && l < SEG_PREV && call_join(w + i - l, l + m)
+                    && !(m <= l && memcmp(w + i, w + i - l, (size_t)m) == 0)) v -= FRAG_PENALTY;
+                if (v > best[j][lj]) { best[j][lj] = v; bp[j][lj] = i; bl[j][lj] = (uint8_t)l; }
+            }
         }
     }
+    int l = SEG_PREV;                  /* on a tie, the longer last word (fewer breaks), as before */
+    for (int k = SEG_PREV - 1; k >= 1; k--)
+        if (best[n][k] > best[n][l]) l = k;
     memset(brk, 0, (size_t)n);
-    for (int j = n; j > 0 && bp[j] > 0; j = bp[j]) brk[bp[j]] = 1;
+    for (int j = n; j > 0 && bp[j][l] > 0; ) {
+        int i = bp[j][l];
+        brk[i] = 1;
+        l = bl[j][l];
+        j = i;
+    }
 }
 
 static void dp_release(Itila3Chan *c) {
