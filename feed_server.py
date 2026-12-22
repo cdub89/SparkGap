@@ -275,6 +275,7 @@ class FeedServer:
         self.pending = 0  # connections in _handshake; touched only on the loop
         # status page counters, kept on the loop
         self.n_windows = 0
+        self.n_words = 0  # itila3: words decoded, its status tile in place of windows
         self.calls: set[str] = set()
         self.spot_times: collections.deque[float] = collections.deque()
         self.bins_peak = 0
@@ -481,6 +482,7 @@ class FeedServer:
 
     def _on_stream(self, msg: dict[str, Any]) -> None:
         now = msg["utc"]
+        self.n_words += len(msg["text"].split())
         khz = msg["khz"]
         bucket = round(khz * 50)  # 0.02 kHz bucket
         prev = self._stream_rows.get(bucket)
@@ -548,6 +550,8 @@ class FeedServer:
                       "dropped": c.dropped_rows} for c in self.clients],
             problems=self.problems.summary(),
         )
+        if self.hello.get("decoder") == "itila3":
+            msg["words"] = self.n_words
         self.status = msg
         self._broadcast(msg)
 
@@ -558,6 +562,7 @@ class FeedServer:
         self.signals.clear()
         self.spots.clear()
         self.n_windows = 0                     # a new band counts from zero, as a restart would
+        self.n_words = 0
         self.calls.clear()
         self.spot_times.clear()
         self.bins_peak = 0

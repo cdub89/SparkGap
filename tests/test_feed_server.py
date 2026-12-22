@@ -961,6 +961,7 @@ def test_publish_stream_coalesces_rows_and_replays_in_snapshot(feed: FeedServer)
     feed.publish_stream(7030.4, "AB2EW DE WZ6T", 21.0, 20.0, utc=t0 + 8.0)
     m3 = c.json("window")
     assert m3["row_id"] == 2 and m3["text"] == "AB2EW DE WZ6T"
+    wait_for(lambda: feed.n_words == 9)  # every word, not the 2 rows
 
     # A late-joining browser receives the exact 2 coalesced rows in its snapshot (zero seam)
     late = WS(feed.port)
