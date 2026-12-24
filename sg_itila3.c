@@ -2507,7 +2507,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
         double blk_yp_max = 0.0;
         int blk_hi_cnt = 0, blk_hi_cnt2 = 0;
         double hi_thr = 2.5 * c->sig_p_est;
-        double hi_thr2 = 2.8 * c->sig_p_est;
+        double hi_thr2 = 3.2 * c->sig_p_est;   /* C arm: the key test's probe level (2.8 counted 50 overlapping ticks) */
         for (int64_t i = s_blk; i < e_blk; i++) {
             double cs = cos(c->nco_phi), sn = sin(c->nco_phi);
             double zr = (double)c->zr_ring[i & ZRING_MASK];
@@ -2530,7 +2530,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
             c->yp_ring[i & HRING_MASK] = (float)yp;
             if (yp > blk_yp_max) blk_yp_max = yp;
             if (yp > hi_thr) blk_hi_cnt++;
-            if (yp > hi_thr2) blk_hi_cnt2++;
+            if ((i & 3) == 0 && yp > hi_thr2) blk_hi_cnt2++;   /* non-overlapping 4-tick probes */
         }
 
         /* Stage 2a+2b: Incremental 1-FFT causal frequency tracker + unbiased EM/BIC.
@@ -2563,7 +2563,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
         /* Real key-down detection for O(1) sleep/wake (Rayleigh max-of-50 exceeds 2.4*sig_p
          * on ~51% of pure-noise blocks, which previously prevented sleep and DP release).
          * Weak signals near the noise floor (has_sig && amp_est < 2.8*sig_p) stay awake. */
-        int blk_has_key = (blk_hi_cnt2 >= 4 || blk_yp_max >= 4.2 * c->sig_p_est);
+        int blk_has_key = (blk_hi_cnt2 >= 2 || blk_yp_max >= 4.2 * c->sig_p_est);   /* noise: one block in ~29 s */
         int weak_sig_on = (c->has_sig && c->amp_est < 2.8 * c->sig_p_est);
         if (blk_has_key || weak_sig_on || c->cur_wlen > 0) {
             c->last_sig_t = e_blk;
