@@ -560,6 +560,15 @@ def _log_result_drops(lib, h, n_rx, names, seen):
     return now
 
 
+def file_band_name(center_khz):
+    """The bands[] name of a recording centred at center_khz (file mode's per_band_min_snr), else None."""
+    for name, khz in BAND_CENTRES_KHZ.items():
+        if abs(khz - center_khz) < 1:
+            return name
+    below = [(edge, name) for name, edge in BANDS.items() if edge <= center_khz < edge + 200]
+    return max(below)[1] if below else None   # the band whose lower edge is just under the centre
+
+
 def _rbn_utc(t):
     return time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(t))
 
@@ -11675,6 +11684,15 @@ def run_file_mode(args, config):
         sys.exit(str(e))
 
     speeds = config.get('decoder_speeds', [0, 25, 30, 35])
+    # per_band_min_snr as live mode applies it: keyed by the centre in Hz, else by the band's name
+    file_min_snr = float(config.get('signal_min_snr', 12))
+    per_band_min_snr = config.get('per_band_min_snr', {}) or {}
+    override = per_band_min_snr.get(str(int(round(args.center_khz * 1000))))
+    if override is None:
+        override = per_band_min_snr.get(file_band_name(args.center_khz))
+    if override is not None:
+        log.info("Per-band min_snr override for %.1f kHz: %.1f -> %.1f dB", args.center_khz, file_min_snr, float(override))
+        file_min_snr = float(override)
     manager = InstanceManager(
         sample_rate=file_rate,
         decoder_bin=config.get('decoder_bin', './uhsdr_cw'),
@@ -11694,7 +11712,7 @@ def run_file_mode(args, config):
         # use_pfb_scanner instead of letting the InstanceManager defaults
         # (8.0, 200, False) silently apply. Pre-fix divergence documented
         # in feedback_file_vs_live_config_divergence.md.
-        itila_min_snr=float(config.get('signal_min_snr', 12)),
+        itila_min_snr=file_min_snr,
         itila_max_bins=int(config.get('itila_max_bins', 200)),
         use_pfb_scanner=bool(config.get('use_pfb_scanner', False)),
         valid_calls=calls,  # required for the SCP-bias path in extractor
