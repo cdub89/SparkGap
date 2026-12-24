@@ -14,5 +14,8 @@ int   sg_itila3_take_word(void *p, char *word, int max, double *t0, double *t1, 
 int   sg_itila3_tap_take(void *p, char *committed, int max_c, char *live, int max_l, int *wpm_out);
 void  sg_itila3_tap_reset(void *p);
 int   sg_itila3_wpm(void *p);
+/* why the channel's last block slept or woke (a bins log figure, read without the worker's lock) */
+enum { SG_WAKE_ASLEEP, SG_WAKE_KEY, SG_WAKE_WEAK, SG_WAKE_WORD, SG_WAKE_GRACE, SG_WAKE_N };
+int   sg_itila3_state(void *p, int *dp_alloc);
 
 #endif

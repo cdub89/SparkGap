@@ -1467,6 +1467,22 @@ int itila_sc_bin_count(ItilaSc *sc)
     return n;
 }
 
+/* the bins by why their decoder last slept or woke (SG_WAKE_*), and out[SG_WAKE_N] those holding DP tables */
+void itila3_sc_states(ItilaSc *sc, int *out)
+{
+    for (int k = 0; k <= SG_WAKE_N; k++) out[k] = 0;
+    if (!sc) return;
+    pthread_mutex_lock(&sc->lock);
+    for (int i = 0; i < SC_MAX_BINS; i++) {
+        if (!sc->bins[i].active) continue;
+        if (!sc->bins[i].it3) { out[SG_WAKE_ASLEEP]++; continue; }   /* no decoder yet: nothing runs */
+        int dp = 0, why = sg_itila3_state(sc->bins[i].it3, &dp);
+        if (why >= 0 && why < SG_WAKE_N) out[why]++;
+        out[SG_WAKE_N] += dp != 0;
+    }
+    pthread_mutex_unlock(&sc->lock);
+}
+
 int itila_sc_env_n(ItilaSc *sc, double f_hz)
 {
     int n = 0;
