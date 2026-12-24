@@ -40,6 +40,11 @@
 #define SC_CAND_EXPIRY_SCANS   10
 #define SC_CAND_CLUSTER_HZ     75.0
 #define SC_CAND_AVG_HZ         25.0
+/* The tail of a strong bin's dit smears into peaks beside it (W1AW 12-24: bins 80-113 Hz off, junk): no spawn hit
+ * within SC_SKIRT_HZ of a bin SC_SKIRT_DB stronger, its strength held and let fall SC_SKIRT_FALL_DB a scan. */
+#define SC_SKIRT_HZ            150.0
+#define SC_SKIRT_DB            20.0
+#define SC_SKIRT_FALL_DB       1.0
 
 #include "itila_fir_coeffs.h"
 
@@ -242,6 +247,7 @@ typedef struct {
     int64_t last_evidence;
     int64_t last_peak;                 /* 12 kHz units: a scan last found a peak on this bin */
     double  snr_db;
+    double  hot_pow;                   /* its peaks' power held, dB: SC_SKIRT_FALL_DB less each scan */
     int     in_decode;                 /* set while sg_itila3_step runs off sc->lock */
 } ScBin;
 
@@ -474,6 +480,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
     /* Unconditional sweep of stale (>300 s) or excluded bins */
     int rate_12k = sc->sample_rate / sc->dec1;
     for (int b = 0; b < SC_MAX_BINS; b++) {
+        sc->bins[b].hot_pow -= SC_SKIRT_FALL_DB;
         if (!sc->bins[b].active || sc->bins[b].in_decode) continue;
         int64_t age      = sc->total_samples - sc->bins[b].created_sample;
         int64_t since_ev = sc->total_samples - sc->bins[b].last_evidence;
@@ -502,6 +509,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
                 if (!seen_scan[b]) {
                     sc->bins[b].snr_db = peaks[i].snr;
                     sc->bins[b].last_peak = sc->total_samples;
+                    if (peaks[i].power > sc->bins[b].hot_pow) sc->bins[b].hot_pow = peaks[i].power;
                     seen_scan[b] = 1;
                 }
                 found = 1;
@@ -510,6 +518,11 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         }
         if (found) continue;
         if (sc->paused) continue;
+        int skirt = 0;
+        for (int b = 0; b < SC_MAX_BINS && !skirt; b++)
+            skirt = sc->bins[b].active && sc->bins[b].hot_pow - peaks[i].power >= SC_SKIRT_DB
+                    && fabs(sc->bins[b].f_hz - peaks[i].f_exact) <= SC_SKIRT_HZ;
+        if (skirt) continue;
 
         /* Lazy spawn candidate accumulation */
         int cand_idx = -1;
@@ -599,6 +612,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         bin->s_phase        = 0.0;
         bin->snr_db         = peaks[i].snr;
         bin->last_peak      = sc->total_samples;
+        bin->hot_pow        = peaks[i].power;
         bin->need_preroll   = 1;
         bin->start_in       = sc->in_fed - sc->pre_len;
         sc->preroll_pending = 1;
