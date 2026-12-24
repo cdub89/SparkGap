@@ -11468,11 +11468,19 @@ class _Itila3TapHub:
         self._open_khz = None
         self._open_sc = None
         self._last_live = ""
+        self._restart = False
         self.mon = None
 
     def request(self, khz):
         with self._lock:
             self._req_khz = float(khz) if khz is not None and float(khz) > 0 else None
+            self._restart = False
+
+    def restart(self, khz):
+        """Clear in the browser: the watched bin's decoder starts over at the next step."""
+        self.request(khz)
+        with self._lock:
+            self._restart = self._req_khz is not None
 
     def heard_window(self, *_args, **_kwargs):
         pass
@@ -11494,6 +11502,9 @@ class _Itila3TapHub:
         if hasattr(lib, 'itila_sc_tap_is_pinned'):
             lib.itila_sc_tap_is_pinned.restype = _ct.c_int
             lib.itila_sc_tap_is_pinned.argtypes = [_ct.c_void_p]
+        if hasattr(lib, 'itila_sc_tap_restart'):
+            lib.itila_sc_tap_restart.restype = _ct.c_int
+            lib.itila_sc_tap_restart.argtypes = [_ct.c_void_p]
         lib._it3_tap_bound = True
         return True
 
@@ -11539,6 +11550,16 @@ class _Itila3TapHub:
         if self._open_sc is None:
             return None
         lib, h = self._open_sc
+        with self._lock:
+            restart = self._restart and self._req_khz == self._open_khz
+        if restart and hasattr(lib, 'itila_sc_tap_restart'):
+            rc = lib.itila_sc_tap_restart(h)
+            if rc != 0:   # 0: the bin is decoding now, asked again next step
+                with self._lock:
+                    self._restart = False
+                self._last_live = ""
+            if rc > 0:
+                log.info("ITILA decoder restarted %.2f kHz (Clear)", self._open_khz)
         cbuf = _ct.create_string_buffer(1024)
         lbuf = _ct.create_string_buffer(128)
         wpm_c = _ct.c_int(0)
@@ -11569,6 +11590,7 @@ def _monitor_hub(config, tracker, forced=False):
         hub = _Itila3TapHub()
         if _gui_feed is not None:
             _gui_feed.on_monitor = hub.request
+            _gui_feed.on_monitor_restart = hub.restart
         return hub
     if not (config.get('live_monitor') or forced):
         return None

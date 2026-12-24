@@ -3019,6 +3019,7 @@ function bindInput() {
       clearedUtc: newest ? newest.rawUtc : now(),
     };
     if (i.mon) i.mon.live = "";
+    if (i.ws && i.ws.readyState === WebSocket.OPEN && i.selKhz > 0) i.ws.send(JSON.stringify({ type: "monitor", khz: i.selKhz, restart: true }));
     renderDetail();
   };
   $("dCopy").onclick = () => {
