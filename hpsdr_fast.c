@@ -134,6 +134,7 @@ typedef struct {
     volatile int result_write;
     volatile int result_read;
     volatile int result_count;
+    uint64_t result_drops;          /* results lost to a full ring (under result_lock) */
     pthread_mutex_t result_lock;
 
     /* FT8 channelizer per band — 2-stage decimation like CW */
@@ -900,7 +901,7 @@ static void *decode_worker(void *arg) {
             if (n_dec > 0) {
                 pthread_mutex_lock(&h->result_lock);
                 for (int d = 0; d < n_dec; d++) {
-                    if (h->result_count >= RESULT_MAX) break;
+                    if (h->result_count >= RESULT_MAX) { h->result_drops += (uint64_t)(n_dec - d); break; }
                     int wp = h->result_write;
                     memcpy(h->result_buf + wp * RESULT_SIZE,
                            dec_buf + d * RESULT_SIZE, RESULT_SIZE);
@@ -1081,6 +1082,12 @@ int hpsdr_iq_snapshot_read(HpsdrFast *h, int rx,
 
 uint64_t hpsdr_pkt_count(HpsdrFast *h) { return h->pkt_count; }
 uint64_t hpsdr_drop_count(HpsdrFast *h) { return h->drop_count; }
+uint64_t hpsdr_result_drops(HpsdrFast *h) {
+    pthread_mutex_lock(&h->result_lock);
+    uint64_t n = h->result_drops;
+    pthread_mutex_unlock(&h->result_lock);
+    return n;
+}
 uint64_t hpsdr_pkt_lost(HpsdrFast *h) { return h->pkt_lost; }
 int hpsdr_n_receivers(HpsdrFast *h) { return h->n_receivers; }
 

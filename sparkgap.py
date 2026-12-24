@@ -248,6 +248,9 @@ def _get_hpsdr_fast():
             lib.hpsdr_pkt_count.argtypes = [_ct.c_void_p]
             lib.hpsdr_drop_count.restype = _ct.c_uint64
             lib.hpsdr_drop_count.argtypes = [_ct.c_void_p]
+            if hasattr(lib, 'hpsdr_result_drops'):
+                lib.hpsdr_result_drops.restype = _ct.c_uint64
+                lib.hpsdr_result_drops.argtypes = [_ct.c_void_p]
             lib.hpsdr_n_receivers.restype = _ct.c_int
             lib.hpsdr_n_receivers.argtypes = [_ct.c_void_p]
             lib.hpsdr_drain_to_scanner.restype = _ct.c_int
@@ -10937,6 +10940,7 @@ class SparkGap:
                         rl = self.receiver.lib
                         pkts  = rl.hpsdr_pkt_count(self.receiver._h)
                         rdrop = rl.hpsdr_drop_count(self.receiver._h)
+                        res_drop = rl.hpsdr_result_drops(self.receiver._h) if hasattr(rl, 'hpsdr_result_drops') else 0
                         env_drops_total = 0
                         bins_total = 0
                         bins_peak = 0
@@ -10984,9 +10988,9 @@ class SparkGap:
                         # taking a percentage (8 rx: 20 samples/rx/packet).
                         n_rx = max(1, int(getattr(self.receiver, 'n_receivers', 1)))
                         samples = pkts * 2 * (504 // (6 * n_rx + 2)) * n_rx
-                        log.info("Health: ring_drops=%d/%d samples (%.4f%%) env_drops=%d bins=%d peak=%d",
+                        log.info("Health: ring_drops=%d/%d samples (%.4f%%) env_drops=%d result_drops=%d bins=%d peak=%d",
                                  rdrop, samples, 100.0 * rdrop / max(samples, 1),
-                                 env_drops_total, bins_total, bins_peak)
+                                 env_drops_total, res_drop, bins_total, bins_peak)
                         if hasattr(self.receiver, 'restarts'):
                             self.receiver.restarts()     # logs a warning when the radio had to be restarted
                         # Per-band breakdown.  Format: name:total|<30s,<60s,<300s,300s+
