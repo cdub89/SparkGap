@@ -2565,7 +2565,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
          * Weak signals near the noise floor (has_sig && amp_est < 2.8*sig_p) stay awake. */
         int blk_has_key = (blk_hi_cnt2 >= 4 || blk_yp_max >= 4.2 * c->sig_p_est);
         int weak_sig_on = (c->has_sig && c->amp_est < 2.8 * c->sig_p_est);
-        if (blk_has_key || c->cur_wlen > 0) {   /* B1 arm: weak_sig_on no longer holds a bin awake */
+        if (blk_has_key || weak_sig_on || c->cur_wlen > 0) {
             c->last_sig_t = e_blk;
         }
 
