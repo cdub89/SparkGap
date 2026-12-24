@@ -239,6 +239,7 @@ typedef struct {
     int     env_n;
     int64_t created_sample;            /* 12 kHz units */
     int64_t last_evidence;
+    int64_t last_peak;                 /* 12 kHz units: a scan last found a peak on this bin */
     double  snr_db;
     int     in_decode;                 /* set while sg_itila3_step runs off sc->lock */
 } ScBin;
@@ -499,6 +500,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
                 /* peaks[] is descending by power: keep the strongest matching peak in this scan */
                 if (!seen_scan[b]) {
                     sc->bins[b].snr_db = peaks[i].snr;
+                    sc->bins[b].last_peak = sc->total_samples;
                     seen_scan[b] = 1;
                 }
                 found = 1;
@@ -548,16 +550,23 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         sc->spawn_promoted++;
 
         /* Capacity eviction (PR B fix): when full, evict the oldest/weakest non-evidenced
-         * bin (>=60 s old) that is weaker than the incoming peak so stronger new signals can spawn. */
+         * bin (>=60 s old) that is weaker than the incoming peak so stronger new signals can spawn.
+         * A bin with no peak for 10 s goes first, longest silent first: its snr_db is from its last peak. */
         if (sc->n_bins >= sc->max_bins) {
             int evicted = -1;
             double worst_snr = peaks[i].snr;
-            int64_t oldest_age = 0;
+            int64_t oldest_age = 0, longest_quiet = 0;
             for (int b = 0; b < SC_MAX_BINS; b++) {
                 if (!sc->bins[b].active || sc->bins[b].in_decode) continue;
                 if (sc->bins[b].last_evidence != 0) continue;
                 int64_t age = sc->total_samples - sc->bins[b].created_sample;
                 if (age < 60 * rate_12k) continue;
+                int64_t quiet = sc->total_samples - sc->bins[b].last_peak;
+                if (quiet >= 10 * rate_12k) {
+                    if (quiet > longest_quiet) { longest_quiet = quiet; evicted = b; }
+                    continue;
+                }
+                if (longest_quiet > 0) continue;
                 if (sc->bins[b].snr_db < worst_snr ||
                     (sc->bins[b].snr_db == worst_snr && age > oldest_age)) {
                     worst_snr = sc->bins[b].snr_db;
@@ -588,6 +597,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         bin->c_phase        = 1.0;
         bin->s_phase        = 0.0;
         bin->snr_db         = peaks[i].snr;
+        bin->last_peak      = sc->total_samples;
         bin->need_preroll   = 1;
         bin->start_in       = sc->in_fed - sc->pre_len;
         sc->preroll_pending = 1;
