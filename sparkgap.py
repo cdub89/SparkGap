@@ -4376,6 +4376,9 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
             _ct.POINTER(_ct.c_double), _ct.POINTER(_ct.c_double), _ct.c_int]
         lib.itila_sc_bin_count.restype  = _ct.c_int
         lib.itila_sc_bin_count.argtypes = [_ct.c_void_p]
+        if hasattr(lib, 'itila3_sc_states'):   # itila3: its bins by why they sleep or wake
+            lib.itila3_sc_states.restype  = None
+            lib.itila3_sc_states.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_int)]
         lib.itila_sc_env_n.restype  = _ct.c_int
         lib.itila_sc_env_n.argtypes = [_ct.c_void_p, _ct.c_double]
         lib.itila_sc_mark_evidence.restype  = None
@@ -10906,11 +10909,16 @@ class SparkGap:
                 # "decoders" above counts the per-signal decoder instances; the
                 # ITILA path decodes scanner bins instead, so report those too.
                 itila_bins = 0
+                states = [0] * 6   # itila3: asleep, key, weak, word, grace, holding DP tables
                 for mgr in self.managers:
                     w = getattr(mgr, '_itila_scanner', None)
                     sc = getattr(w, '_sc', None) if w else None
                     if sc and sc._h:
                         itila_bins += sc._lib.itila_sc_bin_count(sc._h)
+                        if hasattr(sc._lib, 'itila3_sc_states'):
+                            got = (_ct.c_int * 6)()
+                            sc._lib.itila3_sc_states(sc._h, got)
+                            states = [a + b for a, b in zip(states, got)]
                 if itila_bins:
                     rss_mb = 0
                     try:
@@ -10918,7 +10926,8 @@ class SparkGap:
                             rss_mb = int(fh.read().split()[1]) * os.sysconf('SC_PAGE_SIZE') // 1048576
                     except (OSError, ValueError):
                         pass
-                    log.info("ITILA bins: %d active, memory %d MB", itila_bins, rss_mb)
+                    log.info("ITILA bins: %d active, memory %d MB%s", itila_bins, rss_mb,
+                             ", asleep %d, key %d, weak %d, word %d, grace %d, dp %d" % tuple(states) if any(states) else "")
                 if not use_c and self.receiver:
                     log.info("IQ trimmed before scanner: %.1fs total", self._iq_trimmed / live_rate)
                 # Ring + env-cap drop telemetry (added 2026-04-26 to verify

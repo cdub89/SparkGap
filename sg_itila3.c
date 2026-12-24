@@ -250,6 +250,7 @@ typedef struct {
     int     dp_needs_reset;       /* O(1) sleep flag: re-init 1 ring row when signal returns */
     int64_t dp_start_t;
     int64_t last_sig_t;
+    uint8_t wake_why;             /* its last block: SG_WAKE_* (sg_itila3_state), for the bins log */
     int64_t last_wake_t;          /* wake all K speeds after onset / silence / over-switch */
     int64_t last_mark_blk_t;      /* last block with energy above noise probe threshold */
     double  key_yp_ema;           /* smoothed key-down probe peak for over-switch detection */
@@ -2575,6 +2576,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
         int idle_sleep = (!c->has_sig && !c->dp_alloc)
                       || (c->dp_alloc && c->cur_wlen == 0 && e_blk - c->last_sig_t > 3 * RATE
                           && (c->last_end < 0 || e_blk - c->last_end > 2 * RATE));
+        c->wake_why = idle_sleep ? SG_WAKE_ASLEEP : c->cur_wlen > 0 ? SG_WAKE_WORD
+                    : blk_has_key ? SG_WAKE_KEY : weak_sig_on ? SG_WAKE_WEAK : SG_WAKE_GRACE;
         if (idle_sleep) {
             if (c->dp_alloc) {
                 if (e_blk - c->last_sig_t > DP_RELEASE_TICKS) {
@@ -3439,6 +3442,13 @@ void sg_itila3_tap_reset(void *p) {
     if (!c) return;
     c->tap_olen = 0;
     c->tap_out[0] = '\0';
+}
+
+int sg_itila3_state(void *p, int *dp_alloc) {
+    Itila3Chan *c = (Itila3Chan *)p;
+    if (!c) return SG_WAKE_ASLEEP;
+    if (dp_alloc) *dp_alloc = c->dp_alloc;
+    return c->wake_why;
 }
 
 int sg_itila3_wpm(void *p) {
