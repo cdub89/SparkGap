@@ -295,6 +295,7 @@ class FeedServer:
         self.on_why: Callable[[str, float], str] | None = None
         # monitor messages (Live Monitor): SparkGap sets this to open the monitor at kHz, None closes it
         self.on_monitor: Callable[[float | None], None] | None = None
+        self.on_monitor_restart: Callable[[float], None] | None = None  # itila3: Clear restarts the watched decoder
         # every decoded window's (kHz, text), on the publishing thread: the monitor's calls heard
         self.on_window_text: Callable[[float, str], None] | None = None
 
@@ -926,17 +927,21 @@ class FeedServer:
         elif isinstance(msg, dict) and msg.get("type") == "why":
             self._on_why(c, msg)
         elif isinstance(msg, dict) and msg.get("type") == "monitor":
-            self._on_monitor(msg)
+            self._on_monitor(msg, c.view)
 
-    def _on_monitor(self, msg: dict[str, Any]) -> None:
-        """Open the one monitor at khz, or close it (khz null): display only, so a view-only client may."""
+    def _on_monitor(self, msg: dict[str, Any], view: bool = False) -> None:
+        """Open the one monitor at khz, or close it (khz null): display only, so a view-only client may.
+        restart true also restarts that bin's decoder, which a view-only client may not."""
         khz = msg.get("khz")
         if self.on_monitor is None:
             return
         if khz is None:
             self.on_monitor(None)
         elif isinstance(khz, (int, float)) and not isinstance(khz, bool) and math.isfinite(khz) and khz > 0:
-            self.on_monitor(float(khz))
+            if msg.get("restart") is True and self.on_monitor_restart is not None and not view:
+                self.on_monitor_restart(float(khz))
+            else:
+                self.on_monitor(float(khz))
 
     def _on_why(self, c: Client, msg: dict[str, Any]) -> None:
         """Why a call was or was not spotted: read only, so a view-only client may ask too."""

@@ -234,6 +234,7 @@ typedef struct {
     void   *it3;
     double  it3_i, it3_q;
     int     it3_n;
+    int64_t it3_ticks, it3_base;       /* 200 Hz ticks pushed; those before its decoder's last restart */
 
     /* 200 Hz tick counter for window cadence and diagnostics */
     int     env_n;
@@ -631,6 +632,7 @@ static inline __attribute__((always_inline)) int bin_push_2k(ScBin *b, double s2
     if (++b->it3_n < SC_DEC3) return 0;
     if (!b->it3) b->it3 = sg_itila3_new(200.0);
     sg_itila3_push(b->it3, (float)(b->it3_i * 0.1), (float)(b->it3_q * 0.1));
+    b->it3_ticks++;
     b->it3_i = 0.0;
     b->it3_q = 0.0;
     b->it3_n = 0;
@@ -1681,6 +1683,32 @@ int itila_sc_tap_take(ItilaSc *sc, char *committed, int max_c, char *live, int m
     return nc;
 }
 
+/* Restart the watched bin's decoder: all it learned is dropped, and its next sample starts a new one.
+ * 1 done, 0 the bin is decoding now (ask again), -1 nothing watched there. */
+int itila_sc_tap_restart(ItilaSc *sc)
+{
+    if (!sc) return -1;
+    pthread_mutex_lock(&sc->lock);
+    ScBin *b = NULL;
+    double best_df = 50.0;
+    for (int i = 0; sc->tap_on && i < SC_MAX_BINS; i++) {
+        ScBin *cand = &sc->bins[i];
+        if (!cand->active || !cand->it3) continue;
+        double df = fabs(cand->f_hz - sc->tap_hz);
+        if (df <= best_df) { best_df = df; b = cand; }
+    }
+    if (!b && sc->tap_on && sc->mon && sc->mon->it3) b = sc->mon;
+    int rc = !b ? -1 : b->in_decode ? 0 : 1;
+    if (rc == 1) {
+        bin_free_channel(b);
+        b->it3_i = b->it3_q = 0.0;
+        b->it3_n = 0;
+        b->it3_base = b->it3_ticks;
+    }
+    pthread_mutex_unlock(&sc->lock);
+    return rc;
+}
+
 int itila_sc_tap_is_pinned(ItilaSc *sc)
 {
     if (!sc) return 0;
@@ -1794,6 +1822,8 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                 memset(r, 0, sizeof *r);
                 if (sg_itila3_take_word(b->it3, r->word, (int)sizeof r->word, &r->t0, &r->t1, &r->bf, &r->word_snr) <= 0)
                     break;
+                r->t0  += (double)b->it3_base / 200.0;   /* one clock across a restart */
+                r->t1  += (double)b->it3_base / 200.0;
                 r->f_hz = b->f_hz;
                 r->snr  = b->snr_db;
                 r->wpm  = sg_itila3_wpm(b->it3);

@@ -234,6 +234,38 @@ class TapLib:
         return 0
 
 
+class RestartLib(TapLib):
+    """A scanner library whose watched bin is decoding at the first ask."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.restarts = 0
+
+    def itila_sc_tap_open(self, h: int, f_hz: Any) -> int:
+        return 1
+
+    def itila_sc_tap_close(self, h: int) -> None:
+        pass
+
+    def itila_sc_tap_take(self, *_a: Any) -> int:
+        return 0
+
+    def itila_sc_tap_restart(self, h: int) -> int:
+        self.restarts += 1
+        return 0 if self.restarts == 1 else 1
+
+
+def test_clear_restarts_the_watched_decoder_once_and_waits_out_a_decode() -> None:
+    hub, lib = _Itila3TapHub(), RestartLib()
+    hub.request(7025.0)
+    hub.step([(lib, 1, 2.0)], 0.0)
+    assert lib.restarts == 0  # watching alone restarts nothing
+    hub.restart(7025.0)
+    for _ in range(4):
+        hub.step([(lib, 1, 2.0)], 0.0)
+    assert lib.restarts == 2  # busy, then done, then not again
+
+
 def test_a_live_pick_no_scanner_can_open_is_dropped_not_retried() -> None:
     """A click during a band change carries the old band's frequency: asked once, then dropped."""
     hub, lib = _Itila3TapHub(), TapLib()
