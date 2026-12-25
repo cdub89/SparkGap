@@ -233,3 +233,16 @@ def test_cold_start_hand_keyed_4p5_dit_gap_keeps_callsign_intact() -> None:
     )
     words = _decode_env(env, snr500_db=14.0)
     assert "VE7FE" in words, f"cold-start 4.5-dit gap split callsign: {words}"
+
+
+@pytest.mark.parametrize("seed", [101, 103])
+def test_silent_letter_gap_is_not_read_as_an_element(seed: int) -> None:
+    """Clean 20 WPM 3:7 CW: no dit or dah is placed in a letter gap (TEST read as T5T, DST)."""
+    text = " ".join(["CQ TEST DE W1AW K4ZV N2TNN QUICK BROWN FOX JUMPS 599 PARIS"] * 4)
+    env = (
+        [0.0] * int(LEAD_SILENCE_S * RATE_HZ)
+        + _synth_env(text, 20.0, 3.0, 7.0)
+        + [0.0] * int(TAIL_SILENCE_S * RATE_HZ)
+    )
+    words = _decode_env(env, snr500_db=14.0, seed=seed)
+    assert words.count("TEST") == 4, f"decoded {words}"
