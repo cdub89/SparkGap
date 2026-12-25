@@ -30,6 +30,7 @@ MORSE: dict[str, str] = {
     "Y": "-.--", "Z": "--..", "0": "-----", "1": ".----", "2": "..---",
     "3": "...--", "4": "....-", "5": ".....", "6": "-....", "7": "--...",
     "8": "---..", "9": "----.", "=": "-...-",
+    "&": ".-...",
 }
 
 
@@ -246,3 +247,17 @@ def test_silent_letter_gap_is_not_read_as_an_element(seed: int) -> None:
     )
     words = _decode_env(env, snr500_db=14.0, seed=seed)
     assert words.count("TEST") == 4, f"decoded {words}"
+
+
+@pytest.mark.parametrize("wpm", [15.0, 20.0, 30.0])
+def test_as_prints_as_one_character_not_a_seven(wpm: float) -> None:
+    """AS (wait) sent as one character prints as &; the letters A S and a real 7 stay as sent."""
+    text = " ".join(["DE W1AW & = QST LEAD AS 73 PARIS"] * 4)
+    env = (
+        [0.0] * int(LEAD_SILENCE_S * RATE_HZ)
+        + _synth_env(text, wpm, 3.0, 7.0)
+        + [0.0] * int(TAIL_SILENCE_S * RATE_HZ)
+    )
+    words = _decode_env(env)
+    assert [words.count(w) for w in ("&", "AS", "73", "7")] == [4, 4, 4, 0], words
+    assert sum("&" in w for w in words) == 4, words

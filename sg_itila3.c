@@ -74,7 +74,7 @@ static inline void argmax_step32(const float *__restrict__ row, float add, int32
 #define WPM_MAX      48.0
 #define MAX_NODES    56           /* Morse prefix tree has 55 nodes */
 #define N_STRIDE     64           /* 32-byte AVX2-aligned node stride (8 x float8) */
-#define P_STRIDE     32           /* 32-byte aligned parent-node stride (27 internal parents < 32) */
+#define P_STRIDE     32           /* 32-byte aligned parent-node stride (28 internal parents < 32) */
 #define BEAM_K_MARGIN 6.5         /* posterior log-odds beam prune margin (nats) */
 #define BEAM_K_PROBE  2.5         /* diffused log-prior threshold (nats) for automatic re-probe */
 #define RB_MAX       256          /* max segment length + 2 (1.28 s; QUIET handles longer gaps) */
@@ -316,7 +316,7 @@ static const struct { char c; const char *code; } MORSE_TBL[] = {
     {'Z', "--.."},  {'0', "-----"}, {'1', ".----"}, {'2', "..---"}, {'3', "...--"},
     {'4', "....-"}, {'5', "....."}, {'6', "-...."}, {'7', "--..."}, {'8', "---.."},
     {'9', "----."}, {'/', "-..-."}, {'?', "..--.."}, {'.', ".-.-.-"}, {',', "--..--"},
-    {'=', "-...-"}, {0, NULL}
+    {'=', "-...-"}, {'&', ".-..."}, {0, NULL}   /* & is AS, wait */
 };
 
 static morse_tree_t g_tr;
@@ -3019,7 +3019,7 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 memcpy(Ak_ring, Ak, P_STRIDE * sizeof(float));
                 if (t == e_blk) memcpy(c->A_last + (size_t)k * N_STRIDE, Ak, N_STRIDE * sizeof(float));
 
-                /* Single 32-lane GE pass over the 27 packed internal parent nodes (1..n_parents < 32) */
+                /* Single 32-lane GE pass over the 28 packed internal parent nodes (1..n_parents < 32) */
                 int32_t bpg_tmp[P_STRIDE] __attribute__((aligned(32)));
                 for (int n = 0; n < P_STRIDE; n++) bpg_tmp[n] = 0;
                 dlo = c->ge_lo[k]; dhi = c->ge_hi[k];
