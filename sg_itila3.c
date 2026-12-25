@@ -146,7 +146,7 @@ _Static_assert((RB_MAX & (RB_MAX - 1)) == 0, "the DP rows t - d (>= 0) use a mas
 #define GAP_PI_I     0.04
 #define LAG_TICKS    300          /* 1.5 s fixed lookahead commit */
 #define HIST_TICKS   (20 * RATE)  /* 20 s causal EM horizon */
-#define MIN_WORD_BF  1.5
+#define MIN_WORD_BF  20.0         /* log Bayes factor a word needs to print: under it, 9 in 10 stand alone in noise */
 #define TOKEN_PRIOR  2.0          /* log bonus for a callsign-shaped word or a common word (itila2's) */
 #define FRAG_PENALTY 4.0          /* log cost of a 1-3 letter fragment that fits nothing, split off a call it would complete */
 #define SEG_MAX      96           /* letters weighed at once: the open word and the look-ahead */

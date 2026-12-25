@@ -261,3 +261,15 @@ def test_as_prints_as_one_character_not_a_seven(wpm: float) -> None:
     words = _decode_env(env)
     assert [words.count(w) for w in ("&", "AS", "73", "7")] == [4, 4, 4, 0], words
     assert sum("&" in w for w in words) == 4, words
+
+
+def test_noise_prints_nothing_and_weak_cw_still_reads() -> None:
+    """Words under MIN_WORD_BF stay unprinted: noise is silent, CW at 0 dB is whole."""
+    assert _decode_env([0.0] * int(60 * RATE_HZ), seed=2) == []
+    env = (
+        [0.0] * int(LEAD_SILENCE_S * RATE_HZ)
+        + _synth_env(" ".join(["CQ DE K4ZV K"] * 6), 15.0, 3.0, 7.0)
+        + [0.0] * int(TAIL_SILENCE_S * RATE_HZ)
+    )
+    words = _decode_env(env, snr500_db=0.0)
+    assert [words.count(w) for w in ("CQ", "DE", "K4ZV", "K")] == [6, 6, 6, 6], words
