@@ -101,6 +101,7 @@ _Static_assert((RB_MAX & (RB_MAX - 1)) == 0, "the DP rows t - d (>= 0) use a mas
 #define M_FREQ       3
 #define COH_FFT_N    256
 #define COH_FADE_RHO 0.15
+#define COH_FADE_MIN 0.5f         /* a fade takes a mark down to half a_ref, where key-down and key-up score level, and no further */
 #define COH_RMAX     2.6
 #define OUT_MAX      4096
 #define MAX_WLEV     256
@@ -1181,11 +1182,13 @@ static inline float coh_piece_llr_single(
         float zr = (float)(Cr[m][it] - Cr[m][is]);
         float zi = (float)(Ci[m][it] - Ci[m][is]);
         float z2 = zr * zr + zi * zi;
-        float ll_ric = fast_log_i0f(a_ref * sqrtf(z2)) - gamma_d;
+        float zm = sqrtf(z2);
+        float ll_ric = fast_log_i0f(a_ref * zm) - gamma_d;
         if (!use_fade) {
             terms[m] = ll_ric;
         } else {
-            float ll_fade = fade_wt * (z2 * inv_2d) - fade_occam;
+            float dz = fminf(zm - COH_FADE_MIN * (float)d * a_ref, 0.0f);   /* below the fade floor the score falls off */
+            float ll_fade = fade_wt * ((z2 - dz * dz) * inv_2d) - fade_occam;
             terms[m] = fast_logaddexpf(log_1mr + ll_ric, log_r + ll_fade);
         }
     }
@@ -1212,9 +1215,11 @@ static inline float coh_piece_llr_blk(
         float zr = cr_blk[1][it] - cr_blk[1][is];
         float zi = ci_blk[1][it] - ci_blk[1][is];
         float z2 = zr * zr + zi * zi;
-        float ll_ric = fast_log_i0f(a_ref * sqrtf(z2)) - gamma_d;
+        float zm = sqrtf(z2);
+        float ll_ric = fast_log_i0f(a_ref * zm) - gamma_d;
         if (!use_fade) return ll_ric;
-        float ll_fade = fade_wt * (z2 * inv_2d) - fade_occam;
+        float dz = fminf(zm - COH_FADE_MIN * (float)d * a_ref, 0.0f);
+        float ll_fade = fade_wt * ((z2 - dz * dz) * inv_2d) - fade_occam;
         return fast_logaddexpf(cp->log_1mr + ll_ric, cp->log_r + ll_fade);
     }
 
@@ -1223,11 +1228,13 @@ static inline float coh_piece_llr_blk(
         float zr = cr_blk[m][it] - cr_blk[m][is];
         float zi = ci_blk[m][it] - ci_blk[m][is];
         float z2 = zr * zr + zi * zi;
-        float ll_ric = fast_log_i0f(a_ref * sqrtf(z2)) - gamma_d;
+        float zm = sqrtf(z2);
+        float ll_ric = fast_log_i0f(a_ref * zm) - gamma_d;
         if (!use_fade) {
             terms[m] = ll_ric;
         } else {
-            float ll_fade = fade_wt * (z2 * inv_2d) - fade_occam;
+            float dz = fminf(zm - COH_FADE_MIN * (float)d * a_ref, 0.0f);   /* below the fade floor the score falls off */
+            float ll_fade = fade_wt * ((z2 - dz * dz) * inv_2d) - fade_occam;
             terms[m] = fast_logaddexpf(cp->log_1mr + ll_ric, cp->log_r + ll_fade);
         }
     }
@@ -1280,28 +1287,35 @@ static inline SG_AVX2_TARGET __m256 coh_piece_vec_avx2(
     __m256 v_aref, __m256 v_log1mr, __m256 v_logr, int use_fade, int single_m)
 {
     const __m256 v_ln3 = _mm256_set1_ps(1.09861229f);
+    const __m256 v_zmin = _mm256_mul_ps(_mm256_set1_ps(2.0f * COH_FADE_MIN), _mm256_div_ps(v_gam, v_aref));   /* COH_FADE_MIN * d * a_ref */
     __m256 zr1 = _mm256_sub_ps(cr1_t, cr1_s), zi1 = _mm256_sub_ps(ci1_t, ci1_s);
     __m256 z21 = _mm256_fmadd_ps(zr1, zr1, _mm256_mul_ps(zi1, zi1));
-    __m256 t1  = _mm256_sub_ps(fast_log_i0f_avx2(_mm256_mul_ps(v_aref, _mm256_sqrt_ps(z21))), v_gam);
+    __m256 zm1 = _mm256_sqrt_ps(z21);
+    __m256 t1  = _mm256_sub_ps(fast_log_i0f_avx2(_mm256_mul_ps(v_aref, zm1)), v_gam);
     if (use_fade) {
-        __m256 lf = _mm256_fmsub_ps(v_fwt, _mm256_mul_ps(z21, v_i2d), v_focc);
+        __m256 dz = _mm256_min_ps(_mm256_sub_ps(zm1, v_zmin), _mm256_setzero_ps());
+        __m256 lf = _mm256_fmsub_ps(v_fwt, _mm256_mul_ps(_mm256_fnmadd_ps(dz, dz, z21), v_i2d), v_focc);
         t1 = fast_logaddexpf_avx2(_mm256_add_ps(v_log1mr, t1), _mm256_add_ps(v_logr, lf));
     }
     if (single_m) return t1;
 
     __m256 zr0 = _mm256_sub_ps(cr0_t, cr0_s), zi0 = _mm256_sub_ps(ci0_t, ci0_s);
     __m256 z20 = _mm256_fmadd_ps(zr0, zr0, _mm256_mul_ps(zi0, zi0));
-    __m256 t0  = _mm256_sub_ps(fast_log_i0f_avx2(_mm256_mul_ps(v_aref, _mm256_sqrt_ps(z20))), v_gam);
+    __m256 zm0 = _mm256_sqrt_ps(z20);
+    __m256 t0  = _mm256_sub_ps(fast_log_i0f_avx2(_mm256_mul_ps(v_aref, zm0)), v_gam);
     if (use_fade) {
-        __m256 lf = _mm256_fmsub_ps(v_fwt, _mm256_mul_ps(z20, v_i2d), v_focc);
+        __m256 dz = _mm256_min_ps(_mm256_sub_ps(zm0, v_zmin), _mm256_setzero_ps());
+        __m256 lf = _mm256_fmsub_ps(v_fwt, _mm256_mul_ps(_mm256_fnmadd_ps(dz, dz, z20), v_i2d), v_focc);
         t0 = fast_logaddexpf_avx2(_mm256_add_ps(v_log1mr, t0), _mm256_add_ps(v_logr, lf));
     }
 
     __m256 zr2 = _mm256_sub_ps(cr2_t, cr2_s), zi2 = _mm256_sub_ps(ci2_t, ci2_s);
     __m256 z22 = _mm256_fmadd_ps(zr2, zr2, _mm256_mul_ps(zi2, zi2));
-    __m256 t2  = _mm256_sub_ps(fast_log_i0f_avx2(_mm256_mul_ps(v_aref, _mm256_sqrt_ps(z22))), v_gam);
+    __m256 zm2 = _mm256_sqrt_ps(z22);
+    __m256 t2  = _mm256_sub_ps(fast_log_i0f_avx2(_mm256_mul_ps(v_aref, zm2)), v_gam);
     if (use_fade) {
-        __m256 lf = _mm256_fmsub_ps(v_fwt, _mm256_mul_ps(z22, v_i2d), v_focc);
+        __m256 dz = _mm256_min_ps(_mm256_sub_ps(zm2, v_zmin), _mm256_setzero_ps());
+        __m256 lf = _mm256_fmsub_ps(v_fwt, _mm256_mul_ps(_mm256_fnmadd_ps(dz, dz, z22), v_i2d), v_focc);
         t2 = fast_logaddexpf_avx2(_mm256_add_ps(v_log1mr, t2), _mm256_add_ps(v_logr, lf));
     }
     return _mm256_sub_ps(fast_logaddexpf_avx2(fast_logaddexpf_avx2(t0, t1), t2), v_ln3);
@@ -1591,13 +1605,16 @@ static float32x4_t coh_piece_vec_neon(
 {
     float32x4_t terms[M_FREQ];
     int m0 = single_m ? 1 : 0, m1 = single_m ? 2 : M_FREQ;
+    const float32x4_t v_zmin = vmulq_f32(vdupq_n_f32(2.0f * COH_FADE_MIN), vdivq_f32(v_gam, v_aref));   /* COH_FADE_MIN * d * a_ref */
     for (int m = m0; m < m1; m++) {
         float32x4_t zr = vsubq_f32(tr[m], sr[m]);
         float32x4_t zi = vsubq_f32(ti[m], si[m]);
         float32x4_t z2 = vfmaq_f32(vmulq_f32(zi, zi), zr, zr);
-        float32x4_t tm = vsubq_f32(fast_log_i0f_neon(vmulq_f32(v_aref, vsqrtq_f32(z2))), v_gam);
+        float32x4_t zm = vsqrtq_f32(z2);
+        float32x4_t tm = vsubq_f32(fast_log_i0f_neon(vmulq_f32(v_aref, zm)), v_gam);
         if (use_fade) {
-            float32x4_t lf = vfmaq_f32(vnegq_f32(v_focc), v_fwt, vmulq_f32(z2, v_i2d));
+            float32x4_t dz = vminq_f32(vsubq_f32(zm, v_zmin), vdupq_n_f32(0.0f));
+            float32x4_t lf = vfmaq_f32(vnegq_f32(v_focc), v_fwt, vmulq_f32(vfmsq_f32(z2, dz, dz), v_i2d));
             tm = fast_logaddexpf_neon(vaddq_f32(v_log1mr, tm), vaddq_f32(v_logr, lf));
         }
         terms[m] = tm;
