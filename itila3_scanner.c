@@ -212,6 +212,16 @@ static int  front_init(struct ItilaSc *sc, int fold);
 static void front_free(struct ItilaSc *sc);
 
 /* ---- per-bin state (single coherent 200 Hz complex path, no dual envelope buffers) ---- */
+#define SC_IDLE_S   60       /* a bin closes this long after its last word that is not junk */
+#define SC_JUNK_ODDS  (-4.6f)  /* and at once when its copy is junk by 100 to 1 (sg_itila3.c morse_odds) */
+#define SC_JUNK_S     15       /* its spot then stays closed this long... */
+#define SC_JUNK_DB    6.0      /* ...unless a peak comes this much stronger */
+#define SC_JUNK_SPOTS 64
+#define SC_DUP_RING 128
+#define SC_GUARDS   4
+#define SC_GUARD_HZ 35.0
+#define SC_GUARD_S  600      /* a guard ends; the pair is judged again if it reopens */
+typedef struct { double t0, t1; float bf, tone_hz; } DupWord;
 typedef struct {
     double f_hz;
     int    active;
@@ -245,10 +255,23 @@ typedef struct {
     int     env_n;
     int64_t created_sample;            /* 12 kHz units */
     int64_t last_evidence;
+    int64_t last_text;                 /* when it opened or last printed a word that is not junk */
+    float   odds;                      /* log odds that its copy is Morse */
     int64_t last_peak;                 /* 12 kHz units: a scan last found a peak on this bin */
     double  snr_db;
     double  hot_pow;                   /* its peaks' power held, dB: SC_SKIRT_FALL_DB less each scan */
+    double  top_pow;                   /* the same, falling 1 dB a second */
     int     in_decode;                 /* set while sg_itila3_step runs off sc->lock */
+    /* two decoders on one station (dup_check) */
+    double  born_s;
+    DupWord dw[SC_DUP_RING];           /* its last words, on the scanner's clock */
+    int64_t dw_n;
+    double  tone_hz;                   /* its decoder's tone, Hz from f_hz */
+    int     tone_ok;
+    double  guard_hz[SC_GUARDS];       /* decoders closed beside it: not reopened while it keys */
+    int64_t guard_until[SC_GUARDS];    /* 12 kHz units */
+    int     guard_n;
+    int64_t own_scan;                  /* last scan with a peak on its tone */
 } ScBin;
 
 /* ---- scanner ---- */
@@ -301,6 +324,7 @@ struct ItilaSc {
     double iq_res_i[SC_DEC1];
     double iq_res_q[SC_DEC1];
     int    iq_res_n;
+    int64_t fed;                       /* input samples since the start */
     int64_t total_samples;             /* 12 kHz units for eviction timing */
 
     double *scan_i, *scan_q;
@@ -355,6 +379,9 @@ struct ItilaSc {
 
     /* Exclusion zones (RTTY tones) */
     struct { double lo_hz, hi_hz; int64_t until; } excl[SC_MAX_EXCL];
+    uint64_t dup_closed;               /* second decoders on one station closed (dup_check) */
+    struct { double f_hz, pow; int64_t until; } junk[SC_JUNK_SPOTS];   /* spots closed as junk, newest over oldest */
+    uint64_t junk_closed;
     uint64_t excl_released;
     uint64_t excl_blocked;
 
@@ -396,6 +423,22 @@ static int sc_excluded(const ItilaSc *sc, double f_hz)
             return 1;
     }
     return 0;
+}
+
+static double sc_front_s(const ItilaSc *sc);
+
+/* The bin the LIVE pane reads (itila_sc_tap_take's pick), or NULL. */
+static const ScBin *tap_bin(const ItilaSc *sc)
+{
+    const ScBin *hit = NULL;
+    double best_df = 50.0;
+    for (int i = 0; sc->tap_on && i < SC_MAX_BINS; i++) {
+        const ScBin *b = &sc->bins[i];
+        if (!b->active) continue;              /* a Clear leaves it without a decoder until the next block */
+        double df = fabs(b->f_hz - sc->tap_hz);
+        if (df <= best_df) { best_df = df; hit = b; }
+    }
+    return hit;
 }
 
 HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *seg_q)
@@ -477,15 +520,15 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             sc->cand[c].in_use = 0;
     }
 
-    /* Unconditional sweep of stale (>300 s) or excluded bins */
+    /* Unconditional sweep of bins with no good word for SC_IDLE_S and none part copied, or excluded */
     int rate_12k = sc->sample_rate / sc->dec1;
+    const ScBin *live = tap_bin(sc);       /* never closed under its listener */
     for (int b = 0; b < SC_MAX_BINS; b++) {
         sc->bins[b].hot_pow -= SC_SKIRT_FALL_DB;
+        sc->bins[b].top_pow -= (double)N / sc->sample_rate;
         if (!sc->bins[b].active || sc->bins[b].in_decode) continue;
-        int64_t age      = sc->total_samples - sc->bins[b].created_sample;
-        int64_t since_ev = sc->total_samples - sc->bins[b].last_evidence;
-        int stale = (sc->bins[b].last_evidence == 0 && age > 300 * rate_12k) ||
-                    (sc->bins[b].last_evidence > 0 && since_ev > 300 * rate_12k);
+        int stale = &sc->bins[b] != live && sc->total_samples - sc->bins[b].last_text > SC_IDLE_S * rate_12k
+                    && !sg_itila3_copying(sc->bins[b].it3) && sg_itila3_outlen(sc->bins[b].it3) <= 0;
         if (!stale && sc_excluded(sc, sc->bins[b].f_hz)) { stale = 1; sc->excl_released++; }
         if (stale) {
             bin_free_channel(&sc->bins[b]);
@@ -499,6 +542,13 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
     unsigned char seen_scan[SC_MAX_BINS];
     memset(seen_scan, 0, sizeof(seen_scan));
 
+    for (int b = 0; b < SC_MAX_BINS; b++) {
+        ScBin *k = &sc->bins[b];
+        if (!k->active || !k->guard_n) continue;
+        for (int i = 0; i < np; i++)
+            if (fabs(peaks[i].f_exact - k->f_hz - k->tone_hz) <= SC_GUARD_HZ) { k->own_scan = sc->scan_counter; break; }
+    }
+
     for (int i = 0; i < np; i++) {
         double f_hz = peaks[i].f_hz;
 
@@ -510,6 +560,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
                     sc->bins[b].snr_db = peaks[i].snr;
                     sc->bins[b].last_peak = sc->total_samples;
                     if (peaks[i].power > sc->bins[b].hot_pow) sc->bins[b].hot_pow = peaks[i].power;
+                    if (peaks[i].power > sc->bins[b].top_pow) sc->bins[b].top_pow = peaks[i].power;
                     seen_scan[b] = 1;
                 }
                 found = 1;
@@ -522,6 +573,13 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         for (int b = 0; b < SC_MAX_BINS && !skirt; b++)
             skirt = sc->bins[b].active && sc->bins[b].hot_pow - peaks[i].power >= SC_SKIRT_DB
                     && fabs(sc->bins[b].f_hz - peaks[i].f_exact) <= SC_SKIRT_HZ;
+        for (int b = 0; b < SC_MAX_BINS && !skirt; b++)
+            for (int g = 0; g < sc->bins[b].guard_n && sc->bins[b].active && !skirt; g++)
+                skirt = sc->scan_counter - sc->bins[b].own_scan <= 2 && sc->total_samples < sc->bins[b].guard_until[g]
+                        && fabs(sc->bins[b].guard_hz[g] - peaks[i].f_exact) <= SC_GUARD_HZ;
+        for (int j = 0; j < SC_JUNK_SPOTS && !skirt; j++)
+            skirt = sc->total_samples < sc->junk[j].until && peaks[i].power < sc->junk[j].pow + SC_JUNK_DB
+                    && fabs(sc->junk[j].f_hz - peaks[i].f_exact) <= SC_GUARD_HZ;
         if (skirt) continue;
 
         /* Lazy spawn candidate accumulation */
@@ -565,22 +623,21 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
 
         /* Capacity eviction (PR B fix): when full, evict the oldest/weakest non-evidenced
          * bin (>=60 s old) that is weaker than the incoming peak so stronger new signals can spawn.
-         * A bin with no peak for 10 s goes first, longest silent first: its snr_db is from its last peak. */
+         * A bin with no peak for 10 s goes first, at any age, longest silent first: its snr_db is from its last peak. */
         if (sc->n_bins >= sc->max_bins) {
             int evicted = -1;
             double worst_snr = peaks[i].snr;
             int64_t oldest_age = 0, longest_quiet = 0;
             for (int b = 0; b < SC_MAX_BINS; b++) {
-                if (!sc->bins[b].active || sc->bins[b].in_decode) continue;
+                if (!sc->bins[b].active || sc->bins[b].in_decode || &sc->bins[b] == live) continue;
                 if (sc->bins[b].last_evidence != 0) continue;
-                int64_t age = sc->total_samples - sc->bins[b].created_sample;
-                if (age < 60 * rate_12k) continue;
                 int64_t quiet = sc->total_samples - sc->bins[b].last_peak;
                 if (quiet >= 10 * rate_12k) {
                     if (quiet > longest_quiet) { longest_quiet = quiet; evicted = b; }
                     continue;
                 }
-                if (longest_quiet > 0) continue;
+                int64_t age = sc->total_samples - sc->bins[b].created_sample;
+                if (longest_quiet > 0 || age < 60 * rate_12k) continue;
                 if (sc->bins[b].snr_db < worst_snr ||
                     (sc->bins[b].snr_db == worst_snr && age > oldest_age)) {
                     worst_snr = sc->bins[b].snr_db;
@@ -607,12 +664,15 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
         memset(bin, 0, sizeof(ScBin));
         bin->f_hz           = sc->cand[cand_idx].f_sum / sc->cand[cand_idx].n_avg;
         bin->created_sample = sc->total_samples;
+        bin->last_text      = sc->total_samples;
+        bin->born_s         = sc_front_s(sc);
         bin->active         = 1;
         bin->c_phase        = 1.0;
         bin->s_phase        = 0.0;
         bin->snr_db         = peaks[i].snr;
         bin->last_peak      = sc->total_samples;
         bin->hot_pow        = peaks[i].power;
+        bin->top_pow        = peaks[i].power;
         bin->need_preroll   = 1;
         bin->start_in       = sc->in_fed - sc->pre_len;
         sc->preroll_pending = 1;
@@ -1387,6 +1447,8 @@ static unsigned long long locked_u64(ItilaSc *sc, const uint64_t *v)
     return r;
 }
 
+unsigned long long itila3_sc_dup_closed(ItilaSc *sc) { return locked_u64(sc, &sc->dup_closed); }
+unsigned long long itila3_sc_junk_closed(ItilaSc *sc) { return locked_u64(sc, &sc->junk_closed); }
 unsigned long long itila_sc_excl_released(ItilaSc *sc) { return locked_u64(sc, &sc->excl_released); }
 unsigned long long itila_sc_excl_blocked(ItilaSc *sc)  { return locked_u64(sc, &sc->excl_blocked); }
 unsigned long long itila_sc_env_drops(ItilaSc *sc)     { return locked_u64(sc, &sc->env_drops); }
@@ -1399,7 +1461,8 @@ int itila_sc_bins_peak(ItilaSc *sc)
 void itila_sc_feed_iq(ItilaSc *sc, const double *i_arr, const double *q_arr, int n)
 {
     pthread_mutex_lock(&sc->lock);
-    sc->total_samples += n / sc->dec1;
+    sc->fed += n;
+    sc->total_samples = sc->fed / sc->dec1;   /* a block need not be whole 12 kHz samples */
 
     int i_pos = 0;
     while (i_pos < n) {
@@ -1688,6 +1751,7 @@ int itila_sc_tap_take(ItilaSc *sc, char *committed, int max_c, char *live, int m
         sg_itila3_step(ch);
         pthread_mutex_lock(&sc->lock);
         b->in_decode = 0;
+        b->tone_ok = sg_itila3_tone(ch, &b->tone_hz);
     }
     int nc = 0;
     if (b->it3 && !b->in_decode) {
@@ -1718,6 +1782,11 @@ int itila_sc_tap_restart(ItilaSc *sc)
         b->it3_i = b->it3_q = 0.0;
         b->it3_n = 0;
         b->it3_base = b->it3_ticks;
+        b->tone_ok = 0;
+        b->tone_hz = 0.0;
+        b->odds = 0.0f;
+        b->dw_n = 0;
+        b->last_text = sc->total_samples;
     }
     pthread_mutex_unlock(&sc->lock);
     return rc;
@@ -1741,6 +1810,113 @@ int itila_sc_tap_is_pinned(ItilaSc *sc)
     }
     pthread_mutex_unlock(&sc->lock);
     return pinned;
+}
+
+/* ---- two decoders on one station ----
+ * Their words start and end at the same instants, whatever each printed; two stations' do not. */
+#define DUP_HZ       200.0     /* bins this near are compared */
+#define DUP_WIN_S    60.0      /* over their words of this long */
+#define DUP_MIN_S    20.0      /* both open at least this long */
+#define DUP_WORDS    6         /* words each, at least */
+#define DUP_EDGE_S   0.05      /* a word's start or end agrees within this */
+#define DUP_SHARE    0.80      /* of the words of the one with fewer */
+#define DUP_TONE_HZ  20.0      /* the same tone... */
+#define DUP_EDGE_HZ  65.0      /* ...or at the +-75 Hz edge of its search, toward a tone past it */
+#define DUP_OWN_HZ   35.0      /* a tone of its own: near its middle, this far from the other's */
+#define DUP_OWN_WORDS 20       /* then this many words, so that chance cannot line them up */
+#define DUP_SETTLE_S 3.0       /* the last words may not be out of both yet */
+#define DUP_TIE      1.10      /* bf sums this near: the bin nearer its tone stays */
+
+static double sc_front_s(const ItilaSc *sc)
+{
+    return sc->fft_front ? (double)sc->blk_start / sc->sample_rate
+                         : (double)sc->total_samples * sc->dec1 / sc->sample_rate;
+}
+
+static int dup_words(const ScBin *b, double since, double end, int *idx, double *bf)
+{
+    int n = 0;
+    *bf = 0.0;
+    for (int64_t k = b->dw_n > SC_DUP_RING ? b->dw_n - SC_DUP_RING : 0; k < b->dw_n; k++) {
+        const DupWord *w = &b->dw[k % SC_DUP_RING];
+        if (w->t0 < since || w->t1 > end) continue;
+        idx[n++] = (int)(k % SC_DUP_RING);
+        *bf += w->bf;
+    }
+    return n;
+}
+
+static double dup_share(const ScBin *a, const int *ia, int na, const ScBin *b)
+{
+    int hit = 0, nb = b->dw_n < SC_DUP_RING ? (int)b->dw_n : SC_DUP_RING;
+    for (int i = 0; i < na; i++) {
+        const DupWord *w = &a->dw[ia[i]];
+        for (int j = 0; j < nb; j++)
+            if (fabs(w->t0 - b->dw[j].t0) <= DUP_EDGE_S || fabs(w->t1 - b->dw[j].t1) <= DUP_EDGE_S) { hit++; break; }
+    }
+    return na ? (double)hit / na : 0.0;
+}
+
+/* Bin ai just printed: close it, or a neighbour, if both are on one station. Holds sc->lock. */
+static void dup_check(ItilaSc *sc, int ai)
+{
+    ScBin *a = &sc->bins[ai];
+    double end = sc_front_s(sc) - DUP_SETTLE_S;
+    for (int bi = 0; bi < SC_MAX_BINS; bi++) {
+        ScBin *b = &sc->bins[bi];
+        if (bi == ai || !b->active || b->in_decode || a->in_decode || fabs(b->f_hz - a->f_hz) > DUP_HZ) continue;
+        double since = a->born_s > b->born_s ? a->born_s : b->born_s;
+        if (end - since < DUP_MIN_S) continue;
+        if (since < end - DUP_WIN_S) since = end - DUP_WIN_S;
+        int ia[SC_DUP_RING], ib[SC_DUP_RING];
+        double bfa, bfb;
+        int na = dup_words(a, since, end, ia, &bfa), nb = dup_words(b, since, end, ib, &bfb);
+        if (na < DUP_WORDS || nb < DUP_WORDS) continue;
+        double sa = dup_share(a, ia, na, b), sb = dup_share(b, ib, nb, a);
+        if ((na <= nb ? sa : sb) < DUP_SHARE) continue;
+        int keep_a = bfa >= bfb;
+        if (bfa <= DUP_TIE * bfb && bfb <= DUP_TIE * bfa)
+            keep_a = a->tone_ok && b->tone_ok ? fabs(a->tone_hz) <= fabs(b->tone_hz) : a->born_s <= b->born_s;
+        ScBin *k = keep_a ? a : b, *d = keep_a ? b : a;
+        /* by each word's tone: the closed one listens on the other's, or its own words must line up too */
+        const int *id = keep_a ? ib : ia;
+        int nd = keep_a ? nb : na, on_k = 0, own = 0;
+        double to_k = k->f_hz + k->tone_hz - d->f_hz;
+        for (int i = 0; i < nd; i++) {
+            double tone = d->dw[id[i]].tone_hz;
+            on_k += fabs(tone - to_k) <= DUP_TONE_HZ || (fabs(to_k) > 75.0 && fabs(tone) >= DUP_EDGE_HZ && tone * to_k > 0.0);
+            own  += fabs(tone) <= DUP_OWN_HZ && fabs(tone - to_k) > DUP_OWN_HZ;
+        }
+        if ((keep_a ? sb : sa) < DUP_SHARE && on_k < DUP_SHARE * nd) continue;
+        if (2 * own >= nd && nd < DUP_OWN_WORDS) continue;
+        if (d == tap_bin(sc)) continue;       /* the LIVE pane is on it */
+        int g = 0;
+        while (g < k->guard_n && fabs(k->guard_hz[g] - d->f_hz) > SC_GUARD_HZ) g++;
+        if (g == SC_GUARDS) g = SC_GUARDS - 1;
+        k->guard_hz[g] = d->f_hz;
+        k->guard_until[g] = sc->total_samples + (int64_t)SC_GUARD_S * (sc->sample_rate / sc->dec1);
+        if (g == k->guard_n) k->guard_n++;
+        bin_free_channel(d);
+        d->active = 0;
+        sc->n_bins--;
+        sc->dup_closed++;
+        if (d == a) return;
+    }
+}
+
+/* Bin bi just printed: close it if its copy is junk, and its spot for a while. Holds sc->lock. */
+static void junk_check(ItilaSc *sc, int bi)
+{
+    ScBin *b = &sc->bins[bi];
+    if (!(b->odds < SC_JUNK_ODDS) || b->in_decode || b == tap_bin(sc)) return;
+    if (sg_itila3_outlen(b->it3) > 0) return;       /* words still queued: judged when they are out */
+    int j = (int)(sc->junk_closed++ % SC_JUNK_SPOTS);
+    sc->junk[j].f_hz  = b->f_hz + (b->tone_ok ? b->tone_hz : 0.0);
+    sc->junk[j].pow   = b->top_pow;
+    sc->junk[j].until = sc->total_samples + (int64_t)SC_JUNK_S * (sc->sample_rate / sc->dec1);
+    bin_free_channel(b);
+    b->active = 0;
+    sc->n_bins--;
 }
 
 /* ---- C decode loop: OpenMP parallel sg_itila3_step + Itila3Word emission ---- */
@@ -1825,6 +2001,13 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
     /* Phase 3 streaming FIFO: emit committed words immediately as sg_itila3 produces them
      * (no 30 s window drain hold). Round-robin drain_cursor prevents burst starvation when
      * max_results fills, and env_n always wraps across all active bins so env_drops stays 0. */
+    for (int i = 0; i < n_ready; i++) {
+        ScBin *b = &sc->bins[ready_bins[i]];
+        if (b->active && b->it3) b->tone_ok = sg_itila3_tone(b->it3, &b->tone_hz);
+    }
+    unsigned char printed[SC_MAX_BINS];
+    memset(printed, 0, sizeof printed);
+    double front = sc_front_s(sc);
     int start = sc->drain_cursor % SC_MAX_BINS;
     for (int off = 0; off < SC_MAX_BINS && n_results < max_results; off++) {
         int bi = (start + off) % SC_MAX_BINS;
@@ -1834,10 +2017,18 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
             while (n_results < max_results) {
                 Itila3Word *r = &results[n_results];
                 memset(r, 0, sizeof *r);
+                float odds, run;
+                sg_itila3_word_odds(b->it3, &odds, &run);
                 if (sg_itila3_take_word(b->it3, r->word, (int)sizeof r->word, &r->t0, &r->t1, &r->bf, &r->word_snr) <= 0)
                     break;
+                b->odds = run;
+                if (odds > 0.0f) b->last_text = sc->total_samples;
                 r->t0  += (double)b->it3_base / 200.0;   /* one clock across a restart */
                 r->t1  += (double)b->it3_base / 200.0;
+                double org = front - (double)b->it3_ticks / 200.0;   /* every bin is fed to the same instant */
+                b->dw[b->dw_n % SC_DUP_RING] = (DupWord){ org + r->t0, org + r->t1, r->bf, (float)b->tone_hz };
+                b->dw_n++;
+                printed[bi] = 1;
                 r->f_hz = b->f_hz;
                 r->snr  = b->snr_db;
                 r->wpm  = sg_itila3_wpm(b->it3);
@@ -1850,6 +2041,10 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
         }
     }
     if (n_results < max_results) sc->drain_cursor = 0;
+    for (int bi = 0; bi < SC_MAX_BINS; bi++)
+        if (printed[bi] && sc->bins[bi].active) dup_check(sc, bi);
+    for (int bi = 0; bi < SC_MAX_BINS; bi++)
+        if (printed[bi] && sc->bins[bi].active) junk_check(sc, bi);
     for (int bi = 0; bi < SC_MAX_BINS; bi++) {
         ScBin *b = &sc->bins[bi];
         if (b->active && b->env_n >= window_samples) {

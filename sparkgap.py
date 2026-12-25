@@ -4407,6 +4407,12 @@ def _get_itila_scanner(sample_rate, center_hz, max_bins, min_snr,
         if hasattr(lib, 'itila3_sc_states'):   # itila3: its bins by why they sleep or wake
             lib.itila3_sc_states.restype  = None
             lib.itila3_sc_states.argtypes = [_ct.c_void_p, _ct.POINTER(_ct.c_int)]
+        if hasattr(lib, 'itila3_sc_dup_closed'):
+            lib.itila3_sc_dup_closed.restype  = _ct.c_ulonglong
+            lib.itila3_sc_dup_closed.argtypes = [_ct.c_void_p]
+        if hasattr(lib, 'itila3_sc_junk_closed'):
+            lib.itila3_sc_junk_closed.restype  = _ct.c_ulonglong
+            lib.itila3_sc_junk_closed.argtypes = [_ct.c_void_p]
         lib.itila_sc_env_n.restype  = _ct.c_int
         lib.itila_sc_env_n.argtypes = [_ct.c_void_p, _ct.c_double]
         lib.itila_sc_mark_evidence.restype  = None
@@ -10937,6 +10943,8 @@ class SparkGap:
                 # "decoders" above counts the per-signal decoder instances; the
                 # ITILA path decodes scanner bins instead, so report those too.
                 itila_bins = 0
+                seconds = 0        # itila3: second decoders on one station closed since the start
+                junk = 0           # itila3: decoders closed for junk copy since the start
                 states = [0] * 6   # itila3: asleep, key, weak, word, grace, holding DP tables
                 for mgr in self.managers:
                     w = getattr(mgr, '_itila_scanner', None)
@@ -10947,6 +10955,10 @@ class SparkGap:
                             got = (_ct.c_int * 6)()
                             sc._lib.itila3_sc_states(sc._h, got)
                             states = [a + b for a, b in zip(states, got)]
+                        if hasattr(sc._lib, 'itila3_sc_dup_closed'):
+                            seconds += sc._lib.itila3_sc_dup_closed(sc._h)
+                        if hasattr(sc._lib, 'itila3_sc_junk_closed'):
+                            junk += sc._lib.itila3_sc_junk_closed(sc._h)
                 if itila_bins:
                     rss_mb = 0
                     try:
@@ -10955,7 +10967,7 @@ class SparkGap:
                     except (OSError, ValueError):
                         pass
                     log.info("ITILA bins: %d active, memory %d MB%s", itila_bins, rss_mb,
-                             ", asleep %d, key %d, weak %d, word %d, grace %d, dp %d" % tuple(states) if any(states) else "")
+                             ", asleep %d, key %d, weak %d, word %d, grace %d, dp %d, seconds closed %d, junk closed %d" % (*states, seconds, junk) if any(states) else "")
                 if not use_c and self.receiver:
                     log.info("IQ trimmed before scanner: %.1fs total", self._iq_trimmed / live_rate)
                 # Ring + env-cap drop telemetry (added 2026-04-26 to verify

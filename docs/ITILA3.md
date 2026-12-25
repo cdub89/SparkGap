@@ -31,6 +31,12 @@ configuration or SparkGap Web.
     `Itila3Word` record per word: its audio start and end, log Bayes factor
     and SNR. The record is itila3's own, the size of `ScDecodeResult`, so
     `hpsdr_fast.c` copies it unread.
+  - When a bin closes: 60 s after its last word that looks like Morse, but not
+    in the middle of one; at once when its copy is junk by 100 to 1 (how
+    steady the tone is through its marks, and its dits against its dahs), its
+    spot then shut for 15 s unless a peak comes 6 dB stronger; and when a bin
+    within 200 Hz prints the same words at the same times and copies them
+    better. None of these closes the bin in the LIVE pane.
   - No ML weights and no callsign dictionary inside the decoder.
 - **Gaps and word breaks (cdub89/SparkGap#85):**
   - Each channel fits its letter, word and idle gaps as a log-normal mixture,

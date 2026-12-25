@@ -292,13 +292,15 @@ typedef struct {
     char cur_word[64];
     int  cur_wlen;
     double cur_mllr, cur_mpow, cur_wpm_sum;
-    int cur_mn;
+    int cur_mn, cur_ndit, cur_ndah;
+    double q_coh, q_dit, q_dah;   /* Morse or junk: the decoder's evidence, fading (note_quality) */
+    int64_t q_t;
     int64_t cur_s0, cur_s1;
 
     /* Committed output buffer (drained a word at a time by sg_itila3_take_word) */
     char out[OUT_MAX];
     int olen;
-    struct { double t0, t1; float bf, snr; } wmeta[MAX_WLEV];   /* each queued word's facts, in order */
+    struct { double t0, t1; float bf, snr, odds, run; } wmeta[MAX_WLEV];   /* each queued word's facts, in order */
     int nlev;
     /* Real-time UI tap buffer (drained independently by sg_itila3_tap_take without touching out) */
     char tap_out[OUT_MAX];
@@ -2134,16 +2136,65 @@ static int fist_check_over(fist_state_t *f, double char_pow_mean, int64_t gap_be
     return switched;
 }
 
+/* Morse or junk (static, clicks, carriers), from two things: how steady the tone is through its marks (mark evidence
+ * a tick over what the word's SNR predicts: keyed CW about 0.95, static about 0.4) and its dits against its dahs.
+ * Junk is a mix of four kinds: unsteady and dit-heavy .50, unsteady .25, steady and dit-heavy .15, steady and
+ * dah-heavy .10. */
+#define Q_FADE_S     60.0     /* the decoder's evidence fades over this */
+#define Q_CW_FIT     (-0.51)  /* log of the fit at which steady and unsteady are as likely: 0.60 */
+#define Q_FIT_SLOPE  3.04
+#define Q_WORD_TICKS 50.0     /* keyed ticks that weigh as one piece of evidence */
+
+static double log_add(double a, double b) { return fmax(a, b) + log1p(exp(-fabs(a - b))); }
+
+/* log odds of Morse from tone evidence and counts of dits and dahs; three elements count as one, not independent */
+static double morse_odds(double coh, double ndit, double ndah)
+{
+    double s = ndit / 3.0, d = ndah / 3.0;
+    double cw  = log(0.5) + log_add(d * log(0.35) + s * log(0.65), d * log(0.58) + s * log(0.42));
+    double dit = cw - (d * log(0.12) + s * log(0.88)), dah = cw - (d * log(0.90) + s * log(0.10));
+    return -log_add(log_add(log(0.50) - coh - dit, log(0.25) - coh), log_add(log(0.15) - dit, log(0.10) - dah));
+}
+
+/* The word in hand's SNR (dB, 500 Hz) */
+static double word_snr500(const Itila3Chan *c)
+{
+    int64_t mid = (c->cur_s0 + c->cur_s1) >> 1;
+    double sig_p = (double)c->s_ring[mid & SRING_MASK];
+    double noise_p50 = fmax(2.0 * sig_p * sig_p, 1e-18);
+    double sig_pow = fmax(c->cur_mpow / (double)fmax(1, c->cur_mn) - noise_p50, 1e-18);
+    return 10.0 * log10(sig_pow / (10.0 * noise_p50));
+}
+
+static double word_coh(const Itila3Chan *c, double snr500)
+{
+    double a   = sqrt(5.0 * pow(10.0, snr500 / 10.0));
+    double aw  = fmax(0.75, COH_RMAX * tanh(a / COH_RMAX));
+    double mn  = fmax(1, c->cur_mn);
+    double fit = c->cur_mllr / mn / (0.5 * aw * aw);
+    return clipd(mn / Q_WORD_TICKS, 0.5, 4.0) * Q_FIT_SLOPE * (clipd(log(fmax(fit, 0.1)), -1.7, 0.4) - Q_CW_FIT);
+}
+
+/* The word in hand is printed: its own odds, and the decoder's with it. */
+static void note_quality(Itila3Chan *c, double snr500, float *word, float *run)
+{
+    double coh = word_coh(c, snr500);
+    double g = exp(-fmax(0.0, (double)(c->cur_s1 - c->q_t) / (double)RATE) / Q_FADE_S);
+    c->q_coh = g * c->q_coh + coh;
+    c->q_dit = g * c->q_dit + c->cur_ndit;
+    c->q_dah = g * c->q_dah + c->cur_ndah;
+    c->q_t   = c->cur_s1;
+    *word = (float)morse_odds(coh, c->cur_ndit, c->cur_ndah);
+    *run  = (float)morse_odds(c->q_coh, c->q_dit, c->q_dah);
+}
+
 static void flush_word(Itila3Chan *c) {
     if (c->cur_wlen <= 0) return;
     double bf = c->cur_mllr - (double)c->cur_wlen * CHAR_COST;
     if (bf >= MIN_WORD_BF) {
-        int64_t mid = (c->cur_s0 + c->cur_s1) >> 1;
-        double sig_p = (double)c->s_ring[mid & SRING_MASK];
-        double noise_p50 = fmax(2.0 * sig_p * sig_p, 1e-18);
-        double sig_pow = fmax(c->cur_mpow / (double)fmax(1, c->cur_mn) - noise_p50, 1e-18);
-        /* Exact 500 Hz SNR (dB) = 10*log10(P_sig / (10 * noise_p50)) */
-        double snr500 = 10.0 * log10(sig_pow / (10.0 * noise_p50));
+        double snr500 = word_snr500(c);
+        float odds, run;
+        note_quality(c, snr500, &odds, &run);
         double wpm = c->cur_wpm_sum / (double)c->cur_wlen;
         double mrate = (c->cur_mn > 0) ? (c->cur_mllr / (double)c->cur_mn) : 0.0;
         /* Smooth Bayesian posterior weight: combines word Bayes factor, per-tick mark LLR,
@@ -2180,6 +2231,8 @@ static void flush_word(Itila3Chan *c) {
             c->wmeta[c->nlev].t1 = (double)c->cur_s1 / (double)RATE;
             c->wmeta[c->nlev].bf = (float)bf;
             c->wmeta[c->nlev].snr = (float)snr500;
+            c->wmeta[c->nlev].odds = odds;
+            c->wmeta[c->nlev].run = run;
             c->nlev++;
         }
         /* Mirror committed word into independent real-time UI tap buffer (keep newest tail if full) */
@@ -2209,7 +2262,8 @@ static void flush_word(Itila3Chan *c) {
                     "{\"t_s\":%.2f,\"lag\":%.2f,\"f_track\":%.2f,\"sig_p\":%.5g,\"amp\":%.5g,"
                     "\"wpm\":%.1f,\"snr500\":%.1f,\"bf\":%.2f,"
                     "\"fist\":[%.3f,%.2f,%.2f,%.2f],\"word\":\"%s\"}\n",
-                    (double)c->cur_s1 / (double)RATE, (double)(c->t_cur - c->cur_s1) / (double)RATE, c->f_track, sig_p, c->amp_est,
+                    (double)c->cur_s1 / (double)RATE, (double)(c->t_cur - c->cur_s1) / (double)RATE, c->f_track,
+                    (double)c->s_ring[((c->cur_s0 + c->cur_s1) >> 1) & SRING_MASK], c->amp_est,
                     wpm, snr500, bf, c->fist.dw, c->fist.rd, c->gapm.rgl_post, c->gapm.rgw_post, wbuf);
             pthread_mutex_unlock(&g_dump_mu);
         }
@@ -2218,7 +2272,7 @@ static void flush_word(Itila3Chan *c) {
     c->cur_mllr = 0.0;
     c->cur_mpow = 0.0;
     c->cur_wpm_sum = 0.0;
-    c->cur_mn = 0;
+    c->cur_mn = c->cur_ndit = c->cur_ndah = 0;
 }
 
 /* itila2's token prior: a word shaped like a callsign ([A-Z0-9]{1,2}[0-9][A-Z0-9]{1,4}) or a common word. */
@@ -3340,6 +3394,8 @@ HOT_CLONES void sg_itila3_step(void *p) {
                 c->cur_mllr += ch->mark_llr;
                 c->cur_mpow += mpow;
                 c->cur_mn += ch->mark_n;
+                c->cur_ndit += ch->n_dits;
+                c->cur_ndah += ch->n_dahs;
                 c->cur_wpm_sum += g_speeds[ch->speed_k];
             }
 
@@ -3421,6 +3477,21 @@ int sg_itila3_take_word(void *p, char *word, int max, double *t0, double *t1, fl
     return n;
 }
 
+void sg_itila3_word_odds(void *p, float *word, float *run)
+{
+    Itila3Chan *c = (Itila3Chan *)p;
+    *word = c && c->nlev > 0 ? c->wmeta[0].odds : 0.0f;
+    *run  = c && c->nlev > 0 ? c->wmeta[0].run : 0.0f;
+}
+
+int sg_itila3_copying(void *p)
+{
+    Itila3Chan *c = (Itila3Chan *)p;
+    if (!c || c->cur_wlen <= 0 || c->cur_wlen >= (int)sizeof(c->cur_word) - 1) return 0;   /* full: it has no end */
+    if (c->cur_mllr - (double)c->cur_wlen * CHAR_COST < MIN_WORD_BF) return 0;
+    return morse_odds(word_coh(c, word_snr500(c)), c->cur_ndit, c->cur_ndah) > 0.0;
+}
+
 int sg_itila3_tap_take(void *p, char *committed, int max_c, char *live, int max_l, int *wpm_out) {
     Itila3Chan *c = (Itila3Chan *)p;
     if (committed && max_c > 0) committed[0] = '\0';
@@ -3471,4 +3542,12 @@ int sg_itila3_state(void *p, int *dp_alloc) {
 int sg_itila3_wpm(void *p) {
     Itila3Chan *c = (Itila3Chan *)p;
     return (c && c->wpm_ema > 0.0) ? (int)llround(c->wpm_ema) : 0;
+}
+
+int sg_itila3_tone(void *p, double *hz)
+{
+    Itila3Chan *c = (Itila3Chan *)p;
+    if (!c || !c->f_locked) return 0;
+    *hz = c->f_track;
+    return 1;
 }
