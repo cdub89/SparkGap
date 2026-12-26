@@ -1983,7 +1983,7 @@ static double dup_share(const ScBin *a, const int *ia, int na, const ScBin *b)
     return na ? (double)hit / na : 0.0;
 }
 
-/* Bin ai just printed: close it, or a neighbour, if both are on one station. Holds sc->lock. */
+/* Bin ai just finished a word: close it, or a neighbour, if both are on one station. Holds sc->lock. */
 static void dup_check(ItilaSc *sc, int ai)
 {
     ScBin *a = &sc->bins[ai];
@@ -2030,7 +2030,7 @@ static void dup_check(ItilaSc *sc, int ai)
     }
 }
 
-/* Bin bi just printed: close it if its copy is junk, and its spot for a while. Holds sc->lock. */
+/* Bin bi just finished a word: close it if its copy is junk, and its spot for a while. Holds sc->lock. */
 static void junk_check(ItilaSc *sc, int bi)
 {
     ScBin *b = &sc->bins[bi];
@@ -2153,6 +2153,7 @@ int itila_sc_decode_ready(ItilaSc *sc, int window_samples,
                 b->dw[b->dw_n % SC_DUP_RING] = (DupWord){ org + r->t0, org + r->t1, r->bf, (float)b->tone_hz };
                 b->dw_n++;
                 printed[bi] = 1;
+                if (!(odds > 0.0f)) continue;    /* junk: it counts above, but does not print */
                 r->f_hz = b->f_hz;
                 r->snr  = b->snr_db;
                 r->wpm  = sg_itila3_wpm(b->it3);

@@ -37,6 +37,8 @@ def _run(
     feed: int = BLK,
     clear_s: float = 0.0,
     count: str = "itila3_sc_dup_closed",
+    printed: list[str] | None = None,
+    pane: list[str] | None = None,
 ) -> tuple[list[list[float]], int]:
     """Decode signals (keying, tone a sample): bins open at each second, and count at the end."""
     if not LIB.exists():
@@ -52,6 +54,9 @@ def _run(
     lib.itila_sc_list_bins.argtypes = [ct.c_void_p, d, ct.c_int]
     lib.itila_sc_tap_open.argtypes = [ct.c_void_p, ct.c_double]
     lib.itila_sc_tap_restart.argtypes = [ct.c_void_p]
+    c, ci = ct.c_char_p, ct.c_int
+    lib.itila_sc_tap_take.argtypes = [ct.c_void_p, c, ci, c, ci, ct.POINTER(ci)]
+    copy, live, wpm = ct.create_string_buffer(4_096), ct.create_string_buffer(256), ci()
     closings = lib[count]
     closings.restype = ct.c_ulonglong
     closings.argtypes = [ct.c_void_p]
@@ -72,7 +77,12 @@ def _run(
             for at in range(0, BLK, feed):
                 a, b = i[at:at + feed], q[at:at + feed]
                 lib.itila_sc_feed_iq(sc, a.ctypes.data_as(d), b.ctypes.data_as(d), len(a))
-            lib.itila_sc_decode_ready(sc, 6_000, res, 64)
+            n = lib.itila_sc_decode_ready(sc, 6_000, res, 64)
+            if printed is not None:
+                printed += [sparkgap._it3_word(res, k * sparkgap.RESULT_SIZE)[-1] for k in range(n)]
+            if pane is not None:
+                lib.itila_sc_tap_take(sc, copy, 4_096, live, 256, ct.byref(wpm))
+                pane += copy.value.decode().split()
             if live_hz is not None and pos == int(MOVE_S + 5) * SR:
                 lib.itila_sc_tap_open(sc, CENTER_HZ + live_hz)
             if clear_s and pos == int(clear_s) * SR:
@@ -197,6 +207,25 @@ def test_junk_in_the_live_pane_stays_open() -> None:
     open_at, closed = _run([(key, np.full(len(key), TONE_HZ))], live_hz=TONE_HZ, count=JUNK)
     assert closed == 0
     assert all(len(b) == 1 for b in open_at[5:])
+
+
+@pytest.mark.parametrize(
+    ("junk", "rough_hz"), [("5H5S5 HH5I5 55H5S", 0.0), ("5 H5 S5 HH I5 5S", 25.0)]
+)
+def test_junk_does_not_print_and_the_words_before_it_do(junk: str, rough_hz: float) -> None:
+    """Long all-dit words, and short ones with no steady tone: neither the log nor the LIVE pane."""
+    secs, sent = 60.0, 30
+    key = _key("CQ TEST K7AB K7AB", secs)
+    key[sent * SR:] = _key(junk, secs)[sent * SR:]
+    tone = np.full(len(key), TONE_HZ)
+    rough = np.random.default_rng(3).standard_normal(int(secs * 100)) * rough_hz
+    tone[sent * SR:] += np.repeat(rough, SR // 100)[sent * SR:]
+    printed: list[str] = []
+    pane: list[str] = []
+    _run([(key, tone)], live_hz=TONE_HZ, printed=printed, pane=pane)
+    for words in (printed, pane):
+        assert "K7AB" in words
+        assert not [w for w in words if set(w) <= set("5HSI")]
 
 
 @pytest.mark.parametrize("dit_s", [0.024, 0.048, 0.12])  # 50, 25 and 10 WPM

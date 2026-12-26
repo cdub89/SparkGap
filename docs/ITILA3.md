@@ -28,7 +28,7 @@ configuration or SparkGap Web.
     `r_wgap`).
   - Streams committed words directly out of `itila_sc_decode_ready()` as soon
     as they pass the speed-adaptive lookahead lag (no 30 s drain hold), one
-    `Itila3Word` record per word: its audio start and end, log Bayes factor
+    `Itila3Word` record per printed word: its audio start and end, log Bayes factor
     and SNR. The record is itila3's own, the size of `ScDecodeResult`, so
     `hpsdr_fast.c` copies it unread.
   - When a bin opens: the scanner listens to a new peak first, up to 2 s. It
@@ -44,6 +44,9 @@ configuration or SparkGap Web.
     spot then shut for 15 s unless a peak comes 6 dB stronger; and when a bin
     within 200 Hz prints the same words at the same times and copies them
     better. None of these closes the bin in the LIVE pane.
+  - A word more likely junk than Morse by that same test does not print, in the
+    log or the LIVE pane, and never reaches the spot rule. It still counts
+    toward closing its bin.
   - No ML weights and no callsign dictionary inside the decoder.
 - **Gaps and word breaks (cdub89/SparkGap#85):**
   - Each channel fits its letter, word and idle gaps as a log-normal mixture,

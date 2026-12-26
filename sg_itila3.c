@@ -2175,7 +2175,7 @@ static double word_coh(const Itila3Chan *c, double snr500)
     return clipd(mn / Q_WORD_TICKS, 0.5, 4.0) * Q_FIT_SLOPE * (clipd(log(fmax(fit, 0.1)), -1.7, 0.4) - Q_CW_FIT);
 }
 
-/* The word in hand is printed: its own odds, and the decoder's with it. */
+/* The word in hand is done: its own odds, and the decoder's with it. */
 static void note_quality(Itila3Chan *c, double snr500, float *word, float *run)
 {
     double coh = word_coh(c, snr500);
@@ -2236,7 +2236,7 @@ static void flush_word(Itila3Chan *c) {
             c->nlev++;
         }
         /* Mirror committed word into independent real-time UI tap buffer (keep newest tail if full) */
-        if (c->tap_olen + c->cur_wlen + 2 >= OUT_MAX) {
+        if (odds > 0.0f && c->tap_olen + c->cur_wlen + 2 >= OUT_MAX) {
             int drop = OUT_MAX / 2;
             while (drop < c->tap_olen && c->tap_out[drop] != ' ') drop++;
             if (drop < c->tap_olen) drop++;
@@ -2246,7 +2246,7 @@ static void flush_word(Itila3Chan *c) {
             c->tap_olen = keep;
             c->tap_out[c->tap_olen] = '\0';
         }
-        if (c->tap_olen + c->cur_wlen + 2 < OUT_MAX) {
+        if (odds > 0.0f && c->tap_olen + c->cur_wlen + 2 < OUT_MAX) {   /* junk does not print here either */
             memcpy(c->tap_out + c->tap_olen, c->cur_word, (size_t)c->cur_wlen);
             c->tap_olen += c->cur_wlen;
             c->tap_out[c->tap_olen++] = ' ';
