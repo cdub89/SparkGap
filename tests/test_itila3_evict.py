@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 import sparkgap
+from tests.test_itila3_dups import _key
 
 LIB = Path(__file__).resolve().parent.parent / "libitila3_scanner.so"
 SR = 48_000
@@ -39,7 +40,8 @@ def test_a_full_band_drops_a_silent_bin_for_a_new_signal() -> None:
     d = ct.POINTER(ct.c_double)
     rng = np.random.default_rng(5)
     res = (ct.c_char * (sparkgap.RESULT_SIZE * 64))()
-    # two strong carriers for 70 s (old enough to evict), then silence; a weaker one from 82 s
+    # two strong signals for 70 s (old enough to evict), then silence; a weaker one from 82 s
+    key = _key("CQ TEST K7AB", 90.0)
     tones = ((2_000.0, 0.02, 0.0, 70.0), (5_000.0, 0.02, 0.0, 70.0), (8_000.0, 0.01, 82.0, 90.0))
     blk = 4800
     try:
@@ -47,7 +49,8 @@ def test_a_full_band_drops_a_silent_bin_for_a_new_signal() -> None:
             t = (pos + np.arange(blk)) / SR
             z = math.sqrt(1e-5 / 2) * (rng.standard_normal(blk) + 1j * rng.standard_normal(blk))
             for off, amp, on, off_at in tones:
-                z = z + amp * ((t >= on) & (t < off_at)) * np.exp(2j * math.pi * off * t)
+                sent = key[pos:pos + blk] * amp * ((t >= on) & (t < off_at))
+                z = z + sent * np.exp(2j * math.pi * off * t)
             i, q = np.ascontiguousarray(z.real), np.ascontiguousarray(z.imag)
             lib.itila_sc_feed_iq(sc, i.ctypes.data_as(d), q.ctypes.data_as(d), blk)
             lib.itila_sc_decode_ready(sc, 6000, res, 64)

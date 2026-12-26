@@ -5,7 +5,7 @@
  * callback debt.
  *
  * Pipeline per feed:
- *   IQ -> Blackman CFAR FFT scan (lazy 3-hit spawn, 75 Hz cluster, strongest-peak SNR,
+ *   IQ -> Blackman CFAR FFT scan (a new peak is listened to before it spawns, 75 Hz cluster, strongest-peak SNR,
  *         working capacity eviction, RTTY exclusion zones)
  *      -> shared overlap-save FFT stage 1 (to 12 kHz complex, 1 s pre-roll)
  *      -> single-path stage 2 FIR + wide Kaiser channel filter (12 kHz -> 2 kHz complex)
@@ -34,10 +34,17 @@
 #define SC_DEC3       10      /* 2 kHz -> 200 Hz (coherent 10:1 block average) */
 #define SC_ENV_CAP    15000   /* 75 s at 200 Hz (window cadence counter ceiling) */
 
-/* Lazy bin spawn: require SC_CAND_HITS_REQUIRED scans before allocating a bin. */
+/* A peak is a candidate first: the scans after it are listened to for keyed Morse (cand_listen), and a bin opens
+ * once that is likely; still in doubt at SC_LISTEN_S, it does not. */
 #define SC_MAX_CANDIDATES      512
-#define SC_CAND_HITS_REQUIRED  3
-#define SC_CAND_EXPIRY_SCANS   10
+#define SC_CAND_HITS_REQUIRED  3      /* peaks; a spot turned away with fewer is not shut: a blip */
+#define SC_LISTEN_S            2.0
+#define SC_LISTEN_MIN_S        1.0    /* none is turned away sooner: a slow dah is a carrier until it ends */
+#define SC_CAND_WAIT_S         0.6    /* once let in, for a peak, from its last: a word gap at 15 WPM */
+#define SC_OPEN_ODDS           3.0    /* log odds of Morse: opens at 20 to 1, */
+#define SC_AWAY_ODDS         (-4.6)   /* is turned away at 1 to 100 */
+#define SC_KEY_DB              6.5    /* key down: this far over the noise beside it, */
+#define SC_KEY_DROP_DB         8.0    /* and not this far under its own level */
 #define SC_CAND_CLUSTER_HZ     75.0
 #define SC_CAND_AVG_HZ         25.0
 /* The tail of a strong bin's dit smears into peaks beside it (W1AW 12-24: bins 80-113 Hz off, junk): no spawn hit
@@ -216,7 +223,7 @@ static void front_free(struct ItilaSc *sc);
 #define SC_JUNK_ODDS  (-4.6f)  /* and at once when its copy is junk by 100 to 1 (sg_itila3.c morse_odds) */
 #define SC_JUNK_S     15       /* its spot then stays closed this long... */
 #define SC_JUNK_DB    6.0      /* ...unless a peak comes this much stronger */
-#define SC_JUNK_SPOTS 64
+#define SC_JUNK_SPOTS 256
 #define SC_DUP_RING 128
 #define SC_GUARDS   4
 #define SC_GUARD_HZ 35.0
@@ -273,6 +280,27 @@ typedef struct {
     int     guard_n;
     int64_t own_scan;                  /* last scan with a peak on its tone */
 } ScBin;
+
+/* ---- a candidate for a bin ---- */
+typedef struct {
+    double  f_hz;
+    double  f_first, f_sum;
+    int     n_avg;
+    int     hits;
+    int64_t last_seen_scan;
+    int     in_use;
+    int     let_in;                    /* a bin opens at its next peak */
+    /* what the scans since its first peak show (cand_listen) */
+    int     k, age;                    /* its FFT bin; scans */
+    int     on, runs;                  /* key down now; times it went down */
+    int     n[4];                      /* scans down->down, down->up, up->down, up->up */
+    int     m;                         /* pairs of scans in cre, cim */
+    double  top_pow, snr_on;           /* strongest peak, dB; level while down, dB over noise */
+    double  pre, pim, cre, cim;        /* last key-down scan's bin; sum of the phase steps, unit length */
+    double  run_snr, run_f, last_f;    /* this run's best scan and its frequency, and the last run's, Hz from bin k */
+    int     has_last;
+    double  ll_freq;
+} ScCand;
 
 /* ---- scanner ---- */
 struct ItilaSc {
@@ -380,21 +408,16 @@ struct ItilaSc {
     /* Exclusion zones (RTTY tones) */
     struct { double lo_hz, hi_hz; int64_t until; } excl[SC_MAX_EXCL];
     uint64_t dup_closed;               /* second decoders on one station closed (dup_check) */
-    struct { double f_hz, pow; int64_t until; } junk[SC_JUNK_SPOTS];   /* spots closed as junk, newest over oldest */
+    struct { double f_hz, pow; int64_t until; } junk[SC_JUNK_SPOTS];   /* spots shut, newest over oldest */
+    uint64_t junk_n;
     uint64_t junk_closed;
+    uint64_t turned_away;              /* spots shut before a bin opened */
     uint64_t excl_released;
     uint64_t excl_blocked;
 
-    /* Lazy spawn candidate ring */
+    /* Candidates being listened to */
     int64_t  scan_counter;
-    struct {
-        double  f_hz;
-        double  f_first, f_sum;
-        int     n_avg;
-        int     hits;
-        int64_t last_seen_scan;
-        int     in_use;
-    } cand[SC_MAX_CANDIDATES];
+    ScCand   cand[SC_MAX_CANDIDATES];
 };
 
 static void bin_free_channel(ScBin *b)
@@ -439,6 +462,111 @@ static const ScBin *tap_bin(const ItilaSc *sc)
         if (df <= best_df) { best_df = df; hit = b; }
     }
     return hit;
+}
+
+static void shut_spot(ItilaSc *sc, double f_hz, double pow)
+{
+    int j = (int)(sc->junk_n++ % SC_JUNK_SPOTS);
+    sc->junk[j].f_hz  = f_hz;
+    sc->junk[j].pow   = pow;
+    sc->junk[j].until = sc->total_samples + (int64_t)SC_JUNK_S * (sc->sample_rate / sc->dec1);
+}
+
+static double log_add(double a, double b) { return fmax(a, b) + log1p(exp(-fabs(a - b))); }
+
+static double log_i0(double x)
+{
+    if (x > 12.0) return x - 0.5 * log(2.0 * M_PI * x) + 1.0 / (8.0 * x);
+    double t = x * x / 4.0, term = 1.0, sum = 1.0;
+    for (int k = 1; k < 40; k++) { term *= t / ((double)k * k); sum += term; }
+    return log(sum);
+}
+
+/* log likelihood of the key's scans when it goes up with chance up a scan, and down with chance down */
+static double key_ll(const int *n, double up, double down)
+{
+    return n[0] * log(1.0 - up) + n[1] * log(up) + n[2] * log(down) + n[3] * log(1.0 - down);
+}
+
+/* FFT bin k over the median of six beside it, dB */
+static double over_beside(const double *psd, int k, int N)
+{
+    static const int beside[6] = { -8, -6, -4, 4, 6, 8 };
+    double v[6];
+    for (int j = 0; j < 6; j++) {
+        double x = psd[(k + beside[j] + N) % N];
+        int q = j;
+        for (; q > 0 && v[q-1] > x; q--) v[q] = v[q-1];
+        v[q] = x;
+    }
+    return psd[k] - 0.5 * (v[2] + v[3]);
+}
+
+static void cand_start(ItilaSc *sc, ScCand *c, const ScPeak *p, const double *re, const double *im, const double *psd)
+{
+    int N = sc->energy_win;
+    double bin_hz = (double)sc->sample_rate / N;
+    int k = (int)lround((p->f_exact - sc->center_hz) / bin_hz);
+    memset(c, 0, sizeof *c);
+    c->f_hz    = p->f_hz;
+    c->f_first = p->f_exact;
+    c->in_use  = 1;
+    c->k       = (k + N) % N;
+    c->on      = c->runs = 1;
+    c->top_pow = p->power;
+    c->snr_on  = c->run_snr = over_beside(psd, c->k, N);   /* as cand_listen measures it */
+    c->run_f   = p->f_exact - sc->center_hz - k * bin_hz;
+    c->pre     = re[c->k];
+    c->pim     = im[c->k];
+}
+
+/* One more scan of a candidate: the odds of keyed Morse against a lone burst, static crashes and a steady carrier,
+ * from when the key is down, how its phase steps from scan to scan, and whether it comes back on one frequency. */
+static void cand_listen(ItilaSc *sc, ScCand *c, const double *re, const double *im, const double *psd)
+{
+    int N = sc->energy_win, k = c->k;
+    double snr = over_beside(psd, k, N);
+    int on = snr >= SC_KEY_DB && snr >= c->snr_on - SC_KEY_DROP_DB;
+    c->age++;
+    c->n[c->on ? !on : 2 + !on]++;
+    if (on) {
+        c->snr_on = 0.85 * c->snr_on + 0.15 * snr;
+        if (c->on) {
+            double cr = re[k] * c->pre + im[k] * c->pim, ci = im[k] * c->pre - re[k] * c->pim, g = hypot(cr, ci);
+            if (g > 0.0) { c->cre += cr / g; c->cim += ci / g; c->m++; }
+        } else {
+            c->runs++;
+            c->run_snr = -1e9;
+        }
+        c->pre = re[k];
+        c->pim = im[k];
+        if (snr > c->run_snr) {
+            double a = psd[(k - 1 + N) % N], d = psd[(k + 1) % N], z = a - 2.0 * psd[k] + d;
+            c->run_snr = snr;
+            c->run_f   = z != 0.0 ? 0.5 * (a - d) / z * sc->sample_rate / N : 0.0;   /* far off on a strong signal's skirt: it counts against it */
+        }
+    } else if (c->on) {
+        double df = c->run_f - c->last_f;
+        if (c->has_last) c->ll_freq += log(0.05 + 4.737 * exp(-df * df / 288.0));   /* 12 Hz, or anywhere in 150 */
+        c->last_f   = c->run_f;
+        c->has_last = 1;
+    }
+    c->on = on;
+
+    double secs = (double)c->age * N / sc->sample_rate;
+    if (c->runs < 2 && secs < SC_LISTEN_MIN_S) return;   /* too soon either way */
+    double tone  = log_i0(1.6 * hypot(c->cre, c->cim)) - 0.5596 * c->m + c->ll_freq;   /* one tone, not noise */
+    double morse = log(0.5) + log_add(key_ll(c->n, 0.15, 0.12), key_ll(c->n, 0.35, 0.28)) + tone;   /* slow, fast */
+    double junk  = log_add(log_add(log(0.45) + key_ll(c->n, 0.50, 0.02),             /* a burst, then nothing */
+                                   log(0.40) + key_ll(c->n, 0.35, 0.20)),            /* static crashes */
+                           log(0.15) + key_ll(c->n, 0.015, 0.50) + tone);            /* a carrier */
+    double odds = log(1.0 / 3.0) + morse - junk;
+    if (odds >= SC_OPEN_ODDS && c->runs >= 2) {
+        c->let_in = 1;
+    } else if (secs >= SC_LISTEN_S || (secs >= SC_LISTEN_MIN_S && odds <= SC_AWAY_ODDS)) {
+        c->in_use = 0;
+        if (c->hits >= SC_CAND_HITS_REQUIRED) { shut_spot(sc, c->f_sum / c->n_avg, c->top_pow); sc->turned_away++; }
+    }
 }
 
 HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *seg_q)
@@ -512,12 +640,13 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
     }
     qsort(peaks, (size_t)np, sizeof(ScPeak), cmp_peak_desc);
 
-    /* Expire stale lazy-spawn candidates */
+    /* Listen to each candidate; one let in and not heard again is dropped */
     sc->scan_counter++;
-    int64_t expiry_cutoff = sc->scan_counter - SC_CAND_EXPIRY_SCANS;
+    int64_t expiry_cutoff = sc->scan_counter - (int64_t)(SC_CAND_WAIT_S * sc->sample_rate / N);
     for (int c = 0; c < SC_MAX_CANDIDATES; c++) {
-        if (sc->cand[c].in_use && sc->cand[c].last_seen_scan < expiry_cutoff)
-            sc->cand[c].in_use = 0;
+        if (!sc->cand[c].in_use) continue;
+        if (!sc->cand[c].let_in) cand_listen(sc, &sc->cand[c], re, im, psd);
+        if (sc->cand[c].let_in && sc->cand[c].last_seen_scan < expiry_cutoff) sc->cand[c].in_use = 0;
     }
 
     /* Unconditional sweep of bins with no good word for SC_IDLE_S and none part copied, or excluded */
@@ -582,7 +711,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
                     && fabs(sc->junk[j].f_hz - peaks[i].f_exact) <= SC_GUARD_HZ;
         if (skirt) continue;
 
-        /* Lazy spawn candidate accumulation */
+        /* The candidate this peak belongs to, or a new one */
         int cand_idx = -1;
         for (int c = 0; c < SC_MAX_CANDIDATES; c++) {
             if (sc->cand[c].in_use && fabs(sc->cand[c].f_hz - f_hz) < SC_CAND_CLUSTER_HZ) {
@@ -601,12 +730,7 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
                 }
             }
             if (cand_idx < 0) cand_idx = oldest_idx;
-            sc->cand[cand_idx].f_hz    = f_hz;
-            sc->cand[cand_idx].hits    = 0;
-            sc->cand[cand_idx].f_first = peaks[i].f_exact;
-            sc->cand[cand_idx].f_sum   = 0.0;
-            sc->cand[cand_idx].n_avg   = 0;
-            sc->cand[cand_idx].in_use  = 1;
+            cand_start(sc, &sc->cand[cand_idx], &peaks[i], re, im, psd);
         }
         sc->cand[cand_idx].hits++;
         if (fabs(peaks[i].f_exact - sc->cand[cand_idx].f_first) <= SC_CAND_AVG_HZ) {
@@ -614,7 +738,8 @@ HOT_CLONES static void run_scan(ItilaSc *sc, const double *seg_i, const double *
             sc->cand[cand_idx].n_avg++;
         }
         sc->cand[cand_idx].last_seen_scan = sc->scan_counter;
-        if (sc->cand[cand_idx].hits < SC_CAND_HITS_REQUIRED) {
+        if (peaks[i].power > sc->cand[cand_idx].top_pow) sc->cand[cand_idx].top_pow = peaks[i].power;
+        if (!sc->cand[cand_idx].let_in) {
             sc->spawn_gated++;
             continue;
         }
@@ -1449,6 +1574,7 @@ static unsigned long long locked_u64(ItilaSc *sc, const uint64_t *v)
 
 unsigned long long itila3_sc_dup_closed(ItilaSc *sc) { return locked_u64(sc, &sc->dup_closed); }
 unsigned long long itila3_sc_junk_closed(ItilaSc *sc) { return locked_u64(sc, &sc->junk_closed); }
+unsigned long long itila3_sc_turned_away(ItilaSc *sc) { return locked_u64(sc, &sc->turned_away); }
 unsigned long long itila_sc_excl_released(ItilaSc *sc) { return locked_u64(sc, &sc->excl_released); }
 unsigned long long itila_sc_excl_blocked(ItilaSc *sc)  { return locked_u64(sc, &sc->excl_blocked); }
 unsigned long long itila_sc_env_drops(ItilaSc *sc)     { return locked_u64(sc, &sc->env_drops); }
@@ -1910,10 +2036,8 @@ static void junk_check(ItilaSc *sc, int bi)
     ScBin *b = &sc->bins[bi];
     if (!(b->odds < SC_JUNK_ODDS) || b->in_decode || b == tap_bin(sc)) return;
     if (sg_itila3_outlen(b->it3) > 0) return;       /* words still queued: judged when they are out */
-    int j = (int)(sc->junk_closed++ % SC_JUNK_SPOTS);
-    sc->junk[j].f_hz  = b->f_hz + (b->tone_ok ? b->tone_hz : 0.0);
-    sc->junk[j].pow   = b->top_pow;
-    sc->junk[j].until = sc->total_samples + (int64_t)SC_JUNK_S * (sc->sample_rate / sc->dec1);
+    shut_spot(sc, b->f_hz + (b->tone_ok ? b->tone_hz : 0.0), b->top_pow);
+    sc->junk_closed++;
     bin_free_channel(b);
     b->active = 0;
     sc->n_bins--;

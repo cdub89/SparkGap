@@ -184,10 +184,10 @@ def test_a_bin_that_copies_junk_closes_and_waits(text: str) -> None:
 
 
 def test_a_garbled_second_copy_closes_as_junk() -> None:
-    open_at, closed = _run([_moving(90.0, 85.0)], count=JUNK)
+    open_at, closed = _run([_moving(90.0, 88.0)], count=JUNK)
     assert closed == 1
     assert [len(b) for b in open_at[-15:]] == [1] * 15
-    assert abs(open_at[-1][0] - (TONE_HZ + 85.0)) < 20.0  # the one on the tone
+    assert abs(open_at[-1][0] - (TONE_HZ + 88.0)) < 20.0  # the one on the tone
 
 
 def test_junk_in_the_live_pane_stays_open() -> None:

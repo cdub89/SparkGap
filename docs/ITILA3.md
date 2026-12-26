@@ -31,6 +31,13 @@ configuration or SparkGap Web.
     `Itila3Word` record per word: its audio start and end, log Bayes factor
     and SNR. The record is itila3's own, the size of `ScDecodeResult`, so
     `hpsdr_fast.c` copies it unread.
+  - When a bin opens: the scanner listens to a new peak first, up to 2 s. It
+    opens a bin at once when keyed Morse is 20 to 1 likely (one steady tone,
+    going on and off like keying). Still in doubt at 2 s, it opens none.
+    A spot turned away (a burst, static crashes, a steady carrier, or doubt) is
+    shut for 15 s as below, unless it was a blip of one or two peaks. The
+    bin is fed the last 1 s: a call opens in about half a second, and a slow
+    one loses at most its first letters.
   - When a bin closes: 60 s after its last word that looks like Morse, but not
     in the middle of one; at once when its copy is junk by 100 to 1 (how
     steady the tone is through its marks, and its dits against its dahs), its
