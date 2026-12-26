@@ -927,18 +927,19 @@ class FeedServer:
         elif isinstance(msg, dict) and msg.get("type") == "why":
             self._on_why(c, msg)
         elif isinstance(msg, dict) and msg.get("type") == "monitor":
-            self._on_monitor(msg, c.view)
+            self._on_monitor(msg)
 
-    def _on_monitor(self, msg: dict[str, Any], view: bool = False) -> None:
-        """Open the one monitor at khz, or close it (khz null): display only, so a view-only client may.
-        restart true also restarts that bin's decoder, which a view-only client may not."""
+    def _on_monitor(self, msg: dict[str, Any]) -> None:
+        """Open the one monitor at khz, or close it (khz null). restart true (Clear) also restarts that bin's
+        decoder. A view-only client may do both: every browser comes through the server as one, and no
+        setting changes."""
         khz = msg.get("khz")
         if self.on_monitor is None:
             return
         if khz is None:
             self.on_monitor(None)
         elif isinstance(khz, (int, float)) and not isinstance(khz, bool) and math.isfinite(khz) and khz > 0:
-            if msg.get("restart") is True and self.on_monitor_restart is not None and not view:
+            if msg.get("restart") is True and self.on_monitor_restart is not None:
                 self.on_monitor_restart(float(khz))
             else:
                 self.on_monitor(float(khz))

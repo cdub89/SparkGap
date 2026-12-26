@@ -923,7 +923,8 @@ def test_a_pick_opens_the_monitor_and_its_text_reaches_every_client(feed: FeedSe
                                      "wpm": 22.0, "utc": pytest.approx(time.time(), abs=5)}
 
 
-def test_clear_restarts_the_watched_decoder_but_not_from_a_view_only_client(feed: FeedServer) -> None:
+def test_clear_restarts_the_watched_decoder_from_a_view_only_client_too(feed: FeedServer) -> None:
+    """Every browser comes through the server view only (cdub89/SparkGap#91 E8)."""
     asked: list[float | None] = []
     restarted: list[float] = []
     feed.on_monitor, feed.on_monitor_restart = asked.append, restarted.append
@@ -932,10 +933,10 @@ def test_clear_restarts_the_watched_decoder_but_not_from_a_view_only_client(feed
     user.json("snapshot")
     msg = json.dumps({"type": "monitor", "khz": 7047.5, "restart": True}).encode()
     viewer.send(OP_TEXT, msg)
-    wait_for(lambda: asked == [7047.5])
-    user.send(OP_TEXT, msg)
     wait_for(lambda: restarted == [7047.5])
-    assert asked == [7047.5]
+    user.send(OP_TEXT, msg)
+    wait_for(lambda: restarted == [7047.5, 7047.5])
+    assert asked == []
 
 
 def test_the_monitor_closes_when_the_last_client_leaves(feed: FeedServer) -> None:

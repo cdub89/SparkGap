@@ -1,6 +1,7 @@
 """SparkGap._live_change: a band change from the GUI feed without a restart (Flex, one band)."""
 
 import asyncio
+import logging
 from typing import Any
 
 import numpy as np
@@ -264,6 +265,17 @@ def test_clear_restarts_the_watched_decoder_once_and_waits_out_a_decode() -> Non
     for _ in range(4):
         hub.step([(lib, 1, 2.0)], 0.0)
     assert lib.restarts == 2  # busy, then done, then not again
+
+
+def test_clear_with_no_decoder_open_there_says_so_once(caplog: pytest.LogCaptureFixture) -> None:
+    hub, lib = _Itila3TapHub(), RestartLib()
+    lib.itila_sc_tap_restart = lambda h: -1  # type: ignore[method-assign]
+    caplog.set_level(logging.INFO, logger="sparkgap")
+    hub.restart(7025.0)
+    for _ in range(3):
+        hub.step([(lib, 1, 2.0)], 0.0)
+    assert [r.getMessage() for r in caplog.records] == [
+        "ITILA decoder not restarted 7025.00 kHz (Clear): none open there"]
 
 
 def test_a_live_pick_no_scanner_can_open_is_dropped_not_retried() -> None:

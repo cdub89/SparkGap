@@ -11578,6 +11578,8 @@ class _Itila3TapHub:
                 self._last_live = ""
             if rc > 0:
                 log.info("ITILA decoder restarted %.2f kHz (Clear)", self._open_khz)
+            elif rc < 0:
+                log.info("ITILA decoder not restarted %.2f kHz (Clear): none open there", self._open_khz)
         cbuf = _ct.create_string_buffer(1024)
         lbuf = _ct.create_string_buffer(128)
         wpm_c = _ct.c_int(0)

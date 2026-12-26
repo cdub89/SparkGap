@@ -75,8 +75,9 @@ configuration or SparkGap Web.
     chronological timestamped rows (splitting on a 5 s pause or 90
     characters) and replays the exact same rows on connect snapshots, giving
     SparkGap Web one seamless `DECODED` panel with no history-vs-live seam, a
-    real **Clear** button (mid-row watermark so incoming words continue
-    immediately while old clutter stays cleared), and a plain-HTTP **Copy**
+    real **Clear** button (old text stays cleared, and that signal's decoder
+    starts over with nothing learned, so new words follow in a few
+    seconds), and a plain-HTTP **Copy**
     button.
   - Clicking an active waterfall signal in SparkGap Web attaches
     `_Itila3TapHub` for the dimmed in-progress partial word at zero extra
