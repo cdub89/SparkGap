@@ -71,7 +71,11 @@ RADIO_RE = re.compile(
 VALIDATION = ("off", "permissive", "normal", "aggressive")
 CALL_SOURCES = (None, "scp", "rbn", "rbn+skcc")  # None: no known call list
 KNOWN_RE = re.compile(r"'(\w+)': '\./lib\w+\.so'")  # an _ITILA_LIBS entry in sparkgap.py
-DECODERS = ("itila2", "itila3")  # selectable CW decoder chains in SparkGap Web (itila3 is experimental opt-in)
+DECODERS = ("itila2", "itila3", "deepcw", "chorus")  # selectable CW decoder chains in SparkGap Web (all but itila2 experimental opt-in)
+DEEPCW_DECODERS = ("deepcw", "chorus")  # on itila2's scanner built with DeepCW (docs/DEEPCW.md)
+DEEPCW_SYMBOL = "itila_sc_set_dcw4"  # only that build of libitila2_scanner.so has it; the file name is the same
+DEEPCW_WEIGHTS = "dcw4/deepcw-v4-narrow.bin"
+CALLEV_LIB = "libsg_callev.so"  # chorus's extractor check (deepcw_callev), built by make native with glib
 DISCOVER_S = radios.DISCOVER_S
 # rbn_upload: dry logs what it would post, live posts; aggregator: an Aggregator reads the telnet port
 # and no feeder runs, its feed CQ spots only (CQ only on) or calls heard too, tagged DE (CQ only off)
@@ -462,9 +466,23 @@ def _edit_lines(text: str, cfg: dict[str, Any], changes: dict[str, Any]) -> str 
 def decoders(code: Path, cfg: dict[str, Any]) -> list[str]:
     """The CW decoders a receiver can be set to: those whose scanner is in its code, and the one its
     config names."""
-    offered = [d for d in DECODERS if d == "itila2" or ((code / f"lib{d}_scanner.so").exists() and d in known(code))]
+    offered = [d for d in DECODERS if d == "itila2" or (d in known(code) and (
+        deepcw_built(code) if d in DEEPCW_DECODERS else (code / f"lib{d}_scanner.so").exists())
+        and (d != "chorus" or (code / CALLEV_LIB).exists()))]
     cur = cfg.get("cw_decoder", "itila2")
     return offered if cur in offered else [*offered, str(cur)]
+
+
+def _deepcw_in(text: str) -> bool:
+    return DEEPCW_SYMBOL in text
+
+
+def deepcw_built(code: Path) -> bool:
+    """DeepCW is in the code's itila2 scanner, with its weights beside it. The file is read, never loaded."""
+    try:
+        return (code / DEEPCW_WEIGHTS).exists() and cached(code / "libitila2_scanner.so", _deepcw_in)
+    except OSError:
+        return False
 
 
 def _decoders_in(text: str) -> set[str]:
@@ -978,6 +996,8 @@ class Seat:
                 if value not in self.decoders(i):
                     raise SeatError(f"decoder must be one of: {', '.join(self.decoders(i))}")
                 changes["cw_decoder"] = value
+                if value == "chorus":  # always with its extractor check; no other decoder reads the key
+                    changes["deepcw_callev"] = "v2"
             elif key in MODE_DEFAULTS:
                 if not isinstance(value, bool):
                     raise SeatError(f"{key} must be true or false")

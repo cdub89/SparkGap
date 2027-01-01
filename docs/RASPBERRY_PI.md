@@ -67,8 +67,8 @@ cd ~/sparkgap/code && make native ARCH=native
 `setup` makes the run folder `~/sparkgap` with its own copy of the code (see
 [SERVER_SETUP.md](SERVER_SETUP.md)). The libraries in the repository are
 built for x86-64: `make native ARCH=native` rebuilds them for the Pi in under
-a minute. `make all` also tries `libcw_dispatcher.so`, which needs an
-x86-only library and fails here; the itila2 chain doesn't use it.
+a minute, DeepCW included. `make all` also tries `libcw_dispatcher.so`, which
+needs an x86-only library and fails here; the itila2 chain doesn't use it.
 
 The RBN auth library is fetched for the Pi's own machine type (aarch64) when
 the feeder starts.
