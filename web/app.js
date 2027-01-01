@@ -13,7 +13,9 @@ const SERVER_PROTOCOL = "sparkgap.server.v1";
 const SERVER_LOG_KEPT = 200;  // server log lines kept for its console
 const VALIDATION = ["off", "permissive", "normal", "aggressive"];
 const CALL_SOURCES = [[null, "None"], ["scp", "SCP"], ["rbn", "RBN"], ["rbn+skcc", "RBN + SKCC"]];
-const CW_DECODERS = [["itila2", "itila2"], ["itila3", "itila3 (Experimental)"]];
+const CW_DECODERS = [["itila2", "itila2"], ["itila3", "itila3 (Experimental)"],
+  ["deepcw", "DeepCW (Experimental)"], ["chorus", "Chorus (Experimental)"]];
+const ITILA2_SCANNER = ["itila2", "deepcw", "chorus"];  // decoders on itila2's scanner: AFC acts with them
 // Decoder Options: [config key, label, hint]: on/off filters that only the Gated Rule reads, as the
 // Aggregator's. The Gated Rule's tuning, Strongest copy and Decoder SNR are config keys (cdub89/SparkGap#51 R10).
 const DECODER_OPTIONS = [
@@ -28,7 +30,7 @@ const SHARED_NOTE = "Loops are shared by every pan on that antenna, and RF gain 
 const UDP_TO = "127.0.0.1:2237";  // the UDP sender's default: an Aggregator on this machine
 const MODE_KEYS = [["enable_ft8", "FT8"], ["enable_ft4", "FT4"], ["enable_rtty", "RTTY"]];  // the digital modes, on or off
 const OPTION_HINTS = {
-  decoder: "itila2 is the default production decoder; itila3 runs the isolated streaming coherent Bayesian chain (libitila3_scanner.so).",
+  decoder: "itila2 is the default production decoder; itila3 runs the isolated streaming coherent Bayesian chain (libitila3_scanner.so); DeepCW is a neural network on the signals itila2's scanner finds; Chorus runs itila2 and DeepCW on every signal and combines their spots, for more CPU.",
   afc: "Each signal's decoder follows its tone as it drifts.",
   itila_window_sec: "How much audio each decoded window holds; shorter shows text sooner and costs more CPU.",
   spot_rule_bad_calls: "Never spots a call listed in BadCalls.txt.",
@@ -39,7 +41,7 @@ const OPTION_HINTS = {
 
 const HINTS = {
   bandwidth: "How much of the band each receiver takes in (sample_rate), one setting for all the radio's receivers. 96 kHz takes half the data from the radio; RTTY needs 192 kHz. Applying restarts the running receivers.",
-  decoder: "CW decoder chain (cw_decoder). itila2 is the default; itila3 runs the experimental streaming coherent Bayesian decoder in libitila3_scanner.so with direct live signal tap. Applying restarts the skimmer.",
+  decoder: "CW decoder chain (cw_decoder). itila2 is the default; itila3 runs the experimental streaming coherent Bayesian decoder in libitila3_scanner.so with direct live signal tap. deepcw (DeepCW alone) and chorus (itila2 and DeepCW, their decisions combined) are offered where the code is built with DeepCW, chorus with its extractor check too (make native; docs/DEEPCW.md). Applying restarts the skimmer.",
   window: "How much signal each decoded window holds (itila_window_sec). Shorter windows show text sooner but fit each signal's timing on less of it and cost more CPU. Experimental: 30 and 60 s are measured, 20 and 10 s untried. Applying restarts the skimmer.",
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
   afc: "Each signal's decoder follows its keyed tone, which helps weak and slightly off-tune signals (itila2_afc). Applying restarts the skimmer.",
@@ -1836,7 +1838,7 @@ function decoderOptions(at, st, pend) {
     hinted(HINTS.call_source, row("Known call list", choose("call_source", CALL_SOURCES, st.call_source ?? null))),
     ...(gatesOnly ? [] : [
       hinted(HINTS.window, row("Window (Experimental)", choose("itila_window_sec", windows, win))) + short("itila_window_sec"),
-      hinted(HINTS.afc, row("AFC", choose("afc", [[false, "off"], [true, "on"]], !!st.afc, st.decoder && st.decoder !== "itila2" ? "acts only with the itila2 decoder" : ""))) + short("afc"),
+      hinted(HINTS.afc, row("AFC", choose("afc", [[false, "off"], [true, "on"]], !!st.afc, ITILA2_SCANNER.includes(dec) ? "" : "acts only with itila2, DeepCW and Chorus"))) + short("afc"),
     ]),
     ...filters.map(([key, label, hint]) => `<div class="frow" title="${esc(hint)}"><span class="flabel">${esc(label)}</span><span class="fctl">${
       choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key)),

@@ -130,8 +130,9 @@ A receiver's settings:
   narrow filter. **Best** (the default) shows whichever it is surer of;
   you can show both, or only one. This is for this browser, all receivers.
 - **Decoder options** (click to open): the spot rule, call validation, the
-  known call list, the decode window, AFC and, under the Gated Rule, its
-  filters. The line beside it sums them up. Changes restart the receiver.
+  known call list, the CW decoder, the decode window, AFC and, under the Gated
+  Rule, its filters. The line beside it sums them up. Changes restart the
+  receiver.
   **Reset to defaults** goes back to the shipped settings.
 - **Window (Experimental)**: how much signal each decoded window holds.
   Shorter windows show text sooner but give the decoder less signal to work
@@ -155,9 +156,16 @@ Settings, in plain terms:
   ([SPOT_RULES.md](SPOT_RULES.md)). Validation steps the reads a call needs:
   permissive one fewer, aggressive one more; normal (the default) suits most
   stations.
+- **CW decoder**: itila2 is the default; the others are experimental.
+  **DeepCW** reads the signals itila2's scanner finds with a neural network
+  instead; **Chorus** runs both on every signal and combines their spots, for
+  more CPU ([DEEPCW.md](DEEPCW.md)). Picking Chorus turns on its extractor
+  check (`deepcw_callev: "v2"`). Each is offered where the receiver's code has
+  its libraries: the shipped ones have DeepCW, and Chorus appears after `make
+  native` with `libglib2.0-dev`.
 - **AFC**: each signal's decoder follows the signal's own tone, which helps
   weak signals and ones slightly off tune. Changing it restarts the receiver.
-  It acts only with the itila2 decoder and is greyed out with any other.
+  It acts with itila2, DeepCW and Chorus.
 - **Known call list**: a call not on this list needs one more read. SCP is
   the contest call list; RBN adds calls other RBN skimmers heard in the past
   week; RBN + SKCC (the default) adds the SKCC roster, good for hand-keyed CW.

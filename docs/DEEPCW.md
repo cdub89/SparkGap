@@ -4,7 +4,10 @@ Experimental, off by default. `cw_decoder: "deepcw"` decodes every scanner bin w
 instead of itila2; `cw_decoder: "chorus"` decodes every bin with both and combines their decisions (below);
 `deepcw_compare: true` keeps itila2 as the decoder and logs DeepCW's text for the same bin beside it. The scanner,
 the spot rule and everything after them are unchanged: DeepCW hands the rule words and a level per word, as itila2
-does.
+does. SparkGap Web offers `deepcw` where `libitila2_scanner.so` has DeepCW, as the
+shipped one does, and `chorus` where `libsg_callev.so` is there too, which takes
+`make native` with glib (Building, below). Picking `chorus` there
+turns on its extractor check (`deepcw_callev: "v2"`).
 
 ## Why
 
@@ -227,21 +230,20 @@ after the piece rule went in was also sent by WF8Z-1 without the judge. Needs `d
 ## Building
 
 ```
+sudo apt install libglib2.0-dev pkg-config
 make native
-make dcw4        # needs glib's development files: sudo apt install libglib2.0-dev pkg-config
 ```
 
-`make dcw4` rebuilds `libitila2_scanner.so` with DeepCW channels; `make native` puts the plain one back. x86-64
+`make native` builds DeepCW into `libitila2_scanner.so`, and the extractor check
+(`deepcw_callev`) as `libsg_callev.so`, where glib's development files (2.72 or
+later) are there. Without them it builds the plain scanner and says DeepCW was
+left out. `make dcw4` and `make callev` build one library each. x86-64
 runs the network on AVX-512 where the CPU has it (AVX512F/DQ/VL: recent AMD Ryzen and EPYC, Intel's server and
 workstation chips; the same bits as AVX2; how much faster depends on the CPU: 1.56 to 0.86 ms a window by
 IonoSpotter's measure, 5.16 to 4.55 ms (11%) on an i7-1165G7 laptop chip), else AVX2 + FMA,
 else SSE2; other CPUs run the plain C path. `make dcw4-isa-test && ./dcw4_isa_test dcw4/deepcw-v4-narrow.bin`
 says which a machine runs and checks AVX-512 against AVX2. glib 2.72 or later (`make dcw4` stops and says so on
 an older one).
-
-```
-make callev      # the extractor check (deepcw_callev): libsg_callev.so, also needs glib's development files
-```
 
 The scanner picks its fastest code path per CPU (`target_clones`), which needs gcc 12 or newer; older gcc (Ubuntu
 22.04's gcc 11) builds the plain loops instead: the same results, without the AVX2/FMA speed-up.
@@ -253,7 +255,7 @@ The scanner picks its fastest code path per CPU (`target_clones`), which needs g
 | `cw_decoder` | `itila2` | `deepcw`: DeepCW decodes every bin; `chorus`: both decode every bin, their decisions combined |
 | `deepcw_compare` | false | with `itila2`: DeepCW's text logged beside itila2's as `DCW4 raw` lines (file mode and the Python decode path); a diagnostic for where itila2 loses a signal |
 | `deepcw_weights` | `dcw4/deepcw-v4-narrow.bin` | the network's weights, checked against their SHA-256 when loaded |
-| `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `make callev` and MASTER.SCP |
+| `deepcw_callev` | off | with `chorus`: `"v2"` (or another IonoSpotter extractor preset: `fast`, `balanced`, `strict`) holds a call only DeepCW spots until itila2 or the extractor has it too (above); needs `libsg_callev.so` (Building, above) and MASTER.SCP |
 | `deepcw_alone_beacon` | off | with `deepcw_callev`: a beacon at its home is a DeepCW-alone call's second voice (above) |
 | `deepcw_stream` | off | with `chorus` and `deepcw_callev`: DeepCW's words taken every second and logged as they close; the windowed chorus unchanged (above) |
 | `chorus_rival_reads` | off | with `chorus`: a DeepCW rival read less often than itila2's call is no rival (above) |
