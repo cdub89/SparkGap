@@ -193,3 +193,4 @@ def test_windows_come_from_the_link_while_it_runs(server: Server, seat: Seat) ->
         "receivers": [{"band": "40m", "rx": 0}, {"band": "20m", "rx": 1}]
     }
     assert windows("dallas2") == [3, 3]  # an older receiver's link: the log's
+    server.procs.clear()  # no connection behind them: the server goes on and would ping them
