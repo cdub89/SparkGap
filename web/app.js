@@ -2944,6 +2944,8 @@ async function applySettings(link, name) {
 async function applyNode(link, radio) {
   const seat = link.seat || {}, k = pendKey(link.server, nodeKey(radio)), base = nodeBase(seat, radio);
   const settings = { ...Object.fromEntries(nodeDiffers(seat, radio).map(key => [key, base[key]])), ...(app.pending[k] || {}) };
+  // the receivers differ on Chorus and the decoder picked has none: off, as the page shows it
+  if (settings.chorus && !(base.chorus_with || []).includes({ ...base, ...settings }.decoder)) settings.chorus = false;
   const copies = (seat.instances || []).filter(i => i.radio === radio);
   const record = settings.record;
   delete settings.record;
