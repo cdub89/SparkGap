@@ -77,7 +77,7 @@ def test_far_or_old_longer_call_does_not_count() -> None:
 
 
 def test_skimmer_counts_read_the_cache(tmp_path: Path) -> None:
-    for day, rows in (("20261110", "K1AYZ\t14\nK1AY\t2\n"), ("20261111", "K1AY\t6\nW3PYF\t65\n")):
+    for day, rows in (("20261110", "K1AYZ\t14\t1\nK1AY\t2\t0\n"), ("20261111", "K1AY\t6\t0\nW3PYF\t65\t1\n")):
         (tmp_path / f"{day}_WF8Z_v{rbn_known.CACHE_VERSION}.calls").write_text(rows)
     got = rbn_known.skimmer_counts(tmp_path, "WF8Z", 7, today=date(2026, 11, 12))
     assert got == Counter({"K1AYZ": 14, "K1AY": 6, "W3PYF": 65})
@@ -89,7 +89,7 @@ def test_config(tmp_path: Path) -> None:
     assert sparkgap._clip_strength({"spot_rule_clip_busts": False}, "rbn", trk) is None    # on unless false (12-2026)
     assert sparkgap._clip_strength({}, "scp", trk) is None                                 # needs the rbn call list
     assert sparkgap._clip_strength({"spot_rule_clip_busts": True}, "scp", trk) is None
-    (tmp_path / f"{datetime.now(timezone.utc).strftime('%Y%m%d')}_WF8Z_v{rbn_known.CACHE_VERSION}.calls").write_text("X\t1\n")
+    (tmp_path / f"{datetime.now(timezone.utc).strftime('%Y%m%d')}_WF8Z_v{rbn_known.CACHE_VERSION}.calls").write_text("X\t1\t0\n")
     f = sparkgap._clip_strength({"spot_rule_clip_busts": True, "rbn_known_dir": str(tmp_path),
                                  "callsign": "WF8Z"}, "rbn", trk)
     assert f is not None and f("NOCALL") == 0
