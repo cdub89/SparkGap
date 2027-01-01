@@ -39,6 +39,7 @@ def test_the_link_names_the_copy_and_stops_it(monkeypatch: pytest.MonkeyPatch) -
     assert link.sent == {"state": "live", "receivers": rx, "feed_port": 7324, "telnet_port": 7301,
                          "spots": 0}
     assert link.on_command("restart", {}) == (False, "unknown command restart")
+    assert link.on_command("pause", {"on": True}) == (False, "unknown command pause")  # an older server's
     assert skimmer.running
     assert link.on_command("stop", {}) == (True, "stopping")
     assert not skimmer.running
