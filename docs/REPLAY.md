@@ -20,6 +20,9 @@ and the text. Log times are audio time from the start in the file name, written 
 zone. `itila_file_c_decode: true` decodes through the C loop a live multi-band node runs instead of the
 Python one (#237); use it when the replay has to predict such a node.
 
+Keep `log_level` at `full` (the default): `normal` leaves the decoded text out,
+and such a log can't be replayed or scored for missed calls.
+
 ## 3. Replay the text through the spot rule
 
 ```

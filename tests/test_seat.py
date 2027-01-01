@@ -201,6 +201,16 @@ def test_the_decode_window_reads_its_default_and_takes_listed_lengths(seat: Seat
     assert seat.config(i)["itila_window_sec"] == 7.5
 
 
+def test_the_log_level_is_a_setting(seat: Seat) -> None:
+    i = seat.instance("dallas1")
+    assert seat.settings(i)["log_level"] == "full" and "log_level" not in seat.config(i)
+    seat.change("dallas1", {"log_level": "normal"})
+    assert seat.config(i)["log_level"] == "normal" == seat.settings(i)["log_level"]
+    with pytest.raises(SeatError, match="log_level must be one of: full, normal"):
+        seat.change("dallas1", {"log_level": "quiet"})
+    assert seat.default_settings()["log_level"] == "full"
+
+
 def test_the_bandwidth_takes_96_or_192_khz(seat: Seat) -> None:
     i = seat.instance("dallas1")
     for rate in (96_000, 192_000, 48_000):  # 48 kHz: not offered, but a config may hold it

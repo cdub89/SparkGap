@@ -22,7 +22,7 @@ elsewhere (then open it from disk).
 - `--config` reads your spotter ID (`callsign` plus `skimmer_suffix`) from your SparkGap config; or `--spotter WF8Z-1`.
 - `--days` (default 7): UTC days, yesterday back. RBN publishes a day shortly after 00:00 UTC.
 - `--log`: your SparkGap log holding the last day's decoded text (`ITILA raw` and `DCW4 raw` lines), its times UTC,
-  plain or gzipped. `--log-prev`: the log before it, for the first minutes of the day when your log rotates after
+  plain or gzipped (`log_level` `full`, the default, has them). `--log-prev`: the log before it, for the first minutes of the day when your log rotates after
   midnight (WF8Z-1 rotates at 00:05Z). A spot whose log has nothing at or before its minute shows no text rather
   than the wrong text.
 - `--cache`: where the archives go (default `~/.cache/sparkgap/rbn_archive`, which keeps only the days in use; a
