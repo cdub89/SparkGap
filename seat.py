@@ -74,11 +74,17 @@ RADIO_RE = re.compile(
 VALIDATION = ("off", "permissive", "normal", "aggressive")
 CALL_SOURCES = (None, "scp", "rbn", "rbn+skcc")  # None: no known call list
 KNOWN_RE = re.compile(r"'(\w+)': '\./lib\w+\.so'")  # an _ITILA_LIBS entry in sparkgap.py
-DECODERS = ("itila2", "itila3", "deepcw", "chorus")  # selectable CW decoder chains in SparkGap Web (all but itila2 experimental opt-in)
-DEEPCW_DECODERS = ("deepcw", "chorus")  # on itila2's scanner built with DeepCW (docs/DEEPCW.md)
+DECODERS = ("itila2", "itila3")  # selectable CW decoder chains in SparkGap Web (itila3 is experimental opt-in)
 DEEPCW_SYMBOL = "itila_sc_set_dcw4"  # only that build of libitila2_scanner.so has it; the file name is the same
 DEEPCW_WEIGHTS = "dcw4/deepcw-v4-narrow.bin"
 CALLEV_LIB = "libsg_callev.so"  # chorus's extractor check (deepcw_callev), built by make native with glib
+# Chorus enabled: what each decoder's own version writes, always with the extractor check (docs/DEEPCW.md)
+CHORUS: dict[str, dict[str, Any]] = {
+    "itila2": {"cw_decoder": "chorus", "deepcw_callev": "v2"},
+    "itila3": {"cw_decoder": "chorus3", "deepcw_callev": "v2", "chorus_near_rival": True,
+               "chorus_silent_listen": True, "chorus_dcw_majority": True},
+}
+CHORUS_OF = {str(c["cw_decoder"]): d for d, c in CHORUS.items()}  # chorus -> itila2
 DISCOVER_S = radios.DISCOVER_S
 # rbn_upload: dry logs what it would post, live posts; aggregator: an Aggregator reads the telnet port
 # and no feeder runs, its feed CQ spots only (CQ only on) or calls heard too, tagged DE (CQ only off)
@@ -250,6 +256,12 @@ def recording(cfg: dict[str, Any]) -> bool:
     return bool(cfg.get("record_wav")) or bool(iq_dir and (Path(iq_dir) / "RECORD").exists())
 
 
+def web_decoder(cfg: dict[str, Any]) -> str:
+    """The CW decoder as SparkGap Web shows it: cw_decoder chorus is itila2 with Chorus enabled."""
+    dec = str(cfg.get("cw_decoder", "itila2"))
+    return CHORUS_OF.get(dec, dec)
+
+
 def decoder_settings(cfg: dict[str, Any]) -> dict[str, Any]:
     """A config's decoder, spot rule and recording settings, as SparkGap Web shows them."""
     cfg = with_defaults(cfg)  # the Gated Rule's defaults, as sparkgap reads them
@@ -259,7 +271,8 @@ def decoder_settings(cfg: dict[str, Any]) -> dict[str, Any]:
         "validation": cfg.get("spot_validation") or "off",
         "call_source": cfg.get("spot_validation_calls") or None,
         "afc": bool(cfg.get("itila2_afc", False)),
-        "decoder": cfg.get("cw_decoder", "itila2"),
+        "decoder": web_decoder(cfg),
+        "chorus": cfg.get("cw_decoder") in CHORUS_OF,
         **{k: bool(cfg.get(k, False)) for k in OPTION_FLAGS},
         **{k: bool(cfg.get(k, d)) for k, d in MODE_DEFAULTS.items()},
         **{k: cfg.get(k, OPTION_DEFAULTS.get(k)) for k in OPTION_CHOICES},
@@ -482,11 +495,17 @@ def _edit_lines(text: str, cfg: dict[str, Any], changes: dict[str, Any]) -> str 
 def decoders(code: Path, cfg: dict[str, Any]) -> list[str]:
     """The CW decoders a receiver can be set to: those whose scanner is in its code, and the one its
     config names."""
-    offered = [d for d in DECODERS if d == "itila2" or (d in known(code) and (
-        deepcw_built(code) if d in DEEPCW_DECODERS else (code / f"lib{d}_scanner.so").exists())
-        and (d != "chorus" or (code / CALLEV_LIB).exists()))]
-    cur = cfg.get("cw_decoder", "itila2")
-    return offered if cur in offered else [*offered, str(cur)]
+    offered = [d for d in DECODERS if d == "itila2" or ((code / f"lib{d}_scanner.so").exists() and d in known(code))]
+    cur = web_decoder(cfg)
+    return offered if cur in offered else [*offered, cur]
+
+
+def chorus_with(code: Path, cfg: dict[str, Any]) -> list[str]:
+    """The CW decoders Chorus can be enabled with: the code takes their version and has DeepCW and the
+    extractor check; and the one its config has it enabled with."""
+    built = deepcw_built(code) and (code / CALLEV_LIB).exists()
+    on = CHORUS_OF.get(str(cfg.get("cw_decoder")))
+    return [d for d in decoders(code, cfg) if d == on or (built and d in CHORUS and CHORUS[d]["cw_decoder"] in known(code))]
 
 
 def _deepcw_in(text: str) -> bool:
@@ -547,7 +566,8 @@ def ft8_ready(code: Path, cfg: dict[str, Any]) -> bool:
 
 def receiver_extras(code: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     """What SparkGap Web offers a receiver from its code and config: CW decoders, FT8, minute modes."""
-    return {"decoders": decoders(code, cfg), "ft8_ready": ft8_ready(code, cfg), "minute_ok": minute_ok(cfg)}
+    return {"decoders": decoders(code, cfg), "chorus_with": chorus_with(code, cfg),
+            "ft8_ready": ft8_ready(code, cfg), "minute_ok": minute_ok(cfg)}
 
 
 class Seat:
@@ -915,6 +935,19 @@ class Seat:
     def decoders(self, i: Instance) -> list[str]:
         return decoders(i.code, self.config(i))
 
+    def _cw_decoder(self, i: Instance, settings: dict[str, Any]) -> dict[str, Any]:
+        """The config keys of a decoder with Chorus enabled or not. Chorus stays as it is across a change of
+        decoder; enabled with one that has no version of it, it goes off."""
+        now = self.settings(i)
+        dec = settings.get("decoder", now["decoder"])
+        if settings.get("chorus", now["chorus"]):
+            if dec in now["chorus_with"]:
+                return CHORUS[dec]
+            if "chorus" in settings:
+                raise SeatError(f"chorus is not available with {dec}"
+                                + ("" if dec != "itila2" else ": it needs DeepCW (make native with libglib2.0-dev)"))
+        return {"cw_decoder": dec}
+
     def minute_ok(self, i: Instance) -> bool:
         return minute_ok(self.config(i))
 
@@ -1011,9 +1044,11 @@ class Seat:
             elif key == "decoder":
                 if value not in self.decoders(i):
                     raise SeatError(f"decoder must be one of: {', '.join(self.decoders(i))}")
-                changes["cw_decoder"] = value
-                if value == "chorus":  # always with its extractor check; no other decoder reads the key
-                    changes["deepcw_callev"] = "v2"
+                changes.update(self._cw_decoder(i, settings))
+            elif key == "chorus":
+                if not isinstance(value, bool):
+                    raise SeatError("chorus must be true or false")
+                changes.update(self._cw_decoder(i, settings))
             elif key in MODE_DEFAULTS:
                 if not isinstance(value, bool):
                     raise SeatError(f"{key} must be true or false")

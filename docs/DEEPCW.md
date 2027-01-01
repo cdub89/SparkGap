@@ -4,10 +4,10 @@ Experimental, off by default. `cw_decoder: "deepcw"` decodes every scanner bin w
 instead of itila2; `cw_decoder: "chorus"` decodes every bin with both and combines their decisions (below);
 `deepcw_compare: true` keeps itila2 as the decoder and logs DeepCW's text for the same bin beside it. The scanner,
 the spot rule and everything after them are unchanged: DeepCW hands the rule words and a level per word, as itila2
-does. SparkGap Web offers `deepcw` where `libitila2_scanner.so` has DeepCW, as the
-shipped one does, and `chorus` where `libsg_callev.so` is there too, which takes
-`make native` with glib (Building, below). Picking `chorus` there
-turns on its extractor check (`deepcw_callev: "v2"`).
+does. SparkGap Web has the chorus as **Chorus**, enabled or
+disabled, where the code has DeepCW and `libsg_callev.so` (Building, below); it
+turns on its extractor check (`deepcw_callev: "v2"`). `deepcw` alone is set in
+the config.
 
 ## Why
 

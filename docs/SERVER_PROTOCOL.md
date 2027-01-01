@@ -161,7 +161,9 @@ connected`).
   running. Only these, each checked: `band` (a band the instance's SparkGap
   knows), `validation` (`off`, `permissive`, `normal`, `aggressive`), `call_source`
   (`scp`, `rbn`, `rbn+skcc`, or null for none, written as `false`), `afc`
-  (true or false, written as `itila2_afc`), `record` (true or false;
+  (true or false, written as `itila2_afc`), `decoder` (one of `decoders`),
+  `chorus` (true or false; refused with a decoder not in `chorus_with`; both are
+  written as `cw_decoder`), `record` (true or false;
   recording on needs 5 GB free in `rec/`; on a running copy it changes in place:
   the all-band recorder of an HPSDR radio, or of an RTP node with more than one
   band at 192 kHz, by its `record_iq_dir` RECORD file (on at once, off at the
