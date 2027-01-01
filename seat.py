@@ -937,16 +937,11 @@ class Seat:
 
     def _cw_decoder(self, i: Instance, settings: dict[str, Any]) -> dict[str, Any]:
         """The config keys of a decoder with Chorus enabled or not. Chorus stays as it is across a change of
-        decoder; enabled with one that has no version of it, it goes off."""
+        decoder; with one that has no version of it here, it is off."""
         now = self.settings(i)
         dec = settings.get("decoder", now["decoder"])
-        if settings.get("chorus", now["chorus"]):
-            if dec in now["chorus_with"]:
-                return CHORUS[dec]
-            if "chorus" in settings:
-                raise SeatError(f"chorus is not available with {dec}"
-                                + ("" if dec != "itila2" else ": it needs DeepCW (make native with libglib2.0-dev)"))
-        return {"cw_decoder": dec}
+        on = settings.get("chorus", now["chorus"]) and dec in now["chorus_with"]
+        return CHORUS[dec] if on else {"cw_decoder": dec}
 
     def minute_ok(self, i: Instance) -> bool:
         return minute_ok(self.config(i))
@@ -1081,6 +1076,8 @@ class Seat:
                 raise SeatError(f"{key} cannot be changed here")
         if not changes and not rx and iq_dir is None:  # an HPSDR recording may change only its RECORD file
             raise SeatError("nothing to change")
+        if "chorus" in settings:  # as written: off with a decoder that has none
+            settings = {**settings, "chorus": changes["cw_decoder"] in CHORUS_OF}
         done = f"{name}: " + ", ".join(
             f"bandwidth {v // 1000} kHz" if k == "sample_rate" else f"{k} {v}" for k, v in settings.items())
         rest = {k: v for k, v in settings.items() if k not in rx}

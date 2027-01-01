@@ -179,8 +179,8 @@ def test_chorus_needs_the_deepcw_build(seat: Seat, gone: str) -> None:
     else:
         (i.code / gone).unlink()
     assert seat.settings(i)["chorus_with"] == []
-    with pytest.raises(SeatError, match="needs DeepCW"):
-        seat.change("dallas1", {"chorus": True})
+    assert seat.change("dallas1", {"chorus": True}) == "dallas1: chorus False"
+    assert seat.config(i)["cw_decoder"] == "itila2"
 
 
 def test_chorus_runs_the_version_of_the_decoder_picked(seat: Seat) -> None:
@@ -207,16 +207,20 @@ def test_chorus_runs_the_version_of_the_decoder_picked(seat: Seat) -> None:
     assert now() == ("itila2", False, "itila2")
 
 
-def test_chorus_is_refused_with_a_decoder_that_has_no_version_of_it(seat: Seat) -> None:
+def test_chorus_is_off_with_a_decoder_that_has_no_version_of_it(seat: Seat) -> None:
     i = seat.instance("dallas1")
     _deepcw_code(i, "itila3 chorus")  # no chorus3 in this code
-    with pytest.raises(SeatError, match="chorus is not available with itila3"):
-        seat.change("dallas1", {"decoder": "itila3", "chorus": True})
-    seat.change("dallas1", {"chorus": True})
-    seat.change("dallas1", {"decoder": "itila3"})  # the decoder alone: Chorus goes off
-    assert seat.config(i)["cw_decoder"] == "itila3" and not seat.settings(i)["chorus"]
-    with pytest.raises(SeatError, match="chorus must be true or false"):
-        seat.change("dallas1", {"chorus": "yes"})
+    for asked in ({"decoder": "itila3", "chorus": True}, {"chorus": True, "decoder": "itila3"}, {"chorus": True}):
+        seat.change("dallas1", asked)  # the last one on a receiver already on itila3
+        assert seat.config(i)["cw_decoder"] == "itila3" and not seat.settings(i)["chorus"]
+    seat.change("dallas1", {"decoder": "itila2", "chorus": True})
+    seat.change("dallas1", {"decoder": "itila3"})
+    assert seat.config(i)["cw_decoder"] == "itila3"
+    for bad, why in (({"chorus": "yes"}, "chorus must be true or false"), ({"decoder": "itila3", "chorus": "yes"}, "chorus must be"),
+                     ({"chorus": True, "decoder": "bogus"}, "decoder must be one of")):
+        with pytest.raises(SeatError, match=why):
+            seat.change("dallas1", bad)
+    assert seat.config(i)["cw_decoder"] == "itila3"
 
 
 def test_the_deepcw_check_agrees_with_the_library_itself() -> None:
