@@ -796,6 +796,26 @@ def test_details_come_back_to_who_asked_and_go_to_logs(server: Server, seat: Sea
     assert len(files) == 1 and files[0].read_text() == r["message"]
 
 
+def test_details_read_the_logs_off_the_event_loop(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long log's piece would hold up every page and receiver; a failure is still answered."""
+    ws, on = _ws(server), []
+
+    def snapshot() -> dict:
+        try:
+            asyncio.get_running_loop()
+            on.append("loop")
+        except RuntimeError:
+            on.append("thread")
+        raise OSError("no logs")
+
+    ws.json("seat")
+    monkeypatch.setattr(server, "_snapshot", snapshot)
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 9, "cmd": "details"}).encode())
+    r = _result(ws, 9)
+    assert not r["ok"] and "could not be gathered" in r["error"] and set(on) == {"thread"}
+    assert not server.details_busy
+
+
 def test_a_second_details_request_waits_its_turn(server: Server) -> None:  # noqa: F811
     """Codex on #73: one report at a time; a request while one is gathered is told so."""
     server.details_busy = True

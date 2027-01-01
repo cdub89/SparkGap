@@ -838,14 +838,10 @@ class Server:
 
         if self.details_busy:
             return refused("details are being gathered: ask again in a moment")
-        try:
-            snap = self._snapshot()
-        except Exception as e:  # the requester always gets an answer
-            log.warning("Server: details by %s failed: %s", who, e)
-            return refused("details could not be gathered: see the server log")
         self.details_busy = True
 
         def build() -> str:
+            snap = self._snapshot()  # it reads logs: not on the event loop either
             configs = {i.name: self.seat.config(i) for i in self.seat.instances()}
             m = details.machine(SEAT_CODE, configs.values(), Seat.build(SEAT_CODE), self.port, self.bind)
             text = details.report(snap, configs, m, self.seat.logs)
