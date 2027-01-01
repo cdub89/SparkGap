@@ -657,7 +657,11 @@ class Seat:
         number can be reused, and a stop must never signal some other process."""
         try:
             pid = int(pidfile.read_text().strip())
-            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            for _ in range(5):  # empty for an instant while a start execs: look again
+                if line := Path(f"/proc/{pid}/cmdline").read_bytes():
+                    break
+                time.sleep(0.001)
+            argv = line.split(b"\0")
         except (OSError, ValueError):
             return None
         return pid if any(Path(a.decode(errors="replace")).name == program for a in argv) else None
