@@ -162,6 +162,7 @@ and `gate_timing_cost` (100) on, and `spot_rule_memory` ([docs/SPOT_RULES.md](do
 | `enable_fst4w`, `jt9_path`, `fst4w_depth` | Decode the same 2 minutes as FST4W-120 with WSJT-X's `jt9` (above) |
 | `fst4w_long_dials_khz` | WSPR dials (kHz) whose FST4W is also decoded at the long periods, 300, 900 and 1800 s (each on its UTC multiples, from 30 min of audio kept per band, ~86 MB); default the 160m dial, 1836.6; `[]` none |
 | `ft8_windows`, `ft8_band_cut` | `aligned` FT8 windows around each slot (keep the PC clock synced) or `sliding`; `fft` or `resample` band cut |
+| `log_level` | `full` (default); `normal` logs no decoded text or FT8 lines |
 
 Work in progress is in the [open pull requests](https://github.com/hotairfred/SparkGap/pulls).
 
@@ -416,6 +417,9 @@ production C receiver path when the recording is replayed with `hpsdr_proxy.py` 
 host (`--negate-q` for skimmer1 captures). Public test recordings are in the repository's
 releases (CY0S working split on 40m, a hand-sent 30m PA QSO Party segment, W1AW clips with
 true text on the contributor fork).
+
+`tools/eval/` reads the log's decoded text, so a run to score or replay needs
+`log_level` `full` (the default), not `normal`.
 
 Other tools: `rbn_tee.py` logs the worldwide RBN telnet feed; `SIGUSR1` to a running instance
 dumps each band's IQ buffer to `/tmp`.

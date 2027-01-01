@@ -34,6 +34,7 @@ const OPTION_HINTS = {
   spot_rule_bad_calls: "Never spots a call listed in BadCalls.txt.",
   spot_rule_scp: "Never spots a call not in the Super Check Partial list.",
   spot_rule_notched_freqs: "Never spots on a frequency listed in NotchedFreqs.txt.",
+  log_level: "normal leaves decoded text and FT8/FT4 decodes out of the log: it can't be used to score missed calls or replay a run.",
 };
 
 const HINTS = {
@@ -45,6 +46,7 @@ const HINTS = {
   validation: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
   network: "Whether other computers can open SparkGap Web on this server, each with the join code once. Off: only this machine. The connection is not encrypted without a certificate: use it on a home network or a VPN.",
   telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
+  log_level: "What the receiver writes to its log (log_level). normal keeps spots, holds, health, warnings and errors, in a much smaller file. Applying restarts the skimmer.",
   details: "This machine's setup and health in one report: copy it into a support request. It is also written to the server log and to logs/diagnostics_<time>.txt. No join code, passwords, paths or operator name.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
   modes: "Decodes FT8, FT4 or RTTY beside CW (enable_ft8, enable_ft4, enable_rtty). FT8 and FT4 need decode_ft8 (make ft8); RTTY needs 192 kHz. Applying restarts the skimmer.",
@@ -1838,7 +1840,8 @@ function decoderOptions(at, st, pend) {
     ]),
     ...filters.map(([key, label, hint]) => `<div class="frow" title="${esc(hint)}"><span class="flabel">${esc(label)}</span><span class="fctl">${
       choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key)),
-    `<div class="frow"><span class="flabel muted">Digital modes</span><span></span></div>`, ...modeRows];
+    `<div class="frow"><span class="flabel muted">Digital modes</span><span></span></div>`, ...modeRows,
+    ...("log_level" in st ? [hinted(HINTS.log_level, row("Log level", choose("log_level", [["full", "full"], ["normal", "normal"]], st.log_level === "normal" ? "normal" : "full"))) + short("log_level")] : [])];
   const modes = MODE_KEYS.filter(([key]) => st[key]).map(([, l]) => l);
   const summary = `${dec !== "itila2" ? `${dec} · ` : ""}${gates ? "Gated Rule" : "No spot rule"}${modes.length ? ` · ${modes.join(", ")}` : ""}${gatesOnly ? "" : ` · ${win} s windows`} · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
   return { decRows, win, valid, ons, choose, summary };
@@ -2107,10 +2110,11 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const facts = node ? statusTilesHtml({ ...shown, ...sum, ft8_spots: undefined, spots_hour: undefined, bins_peak: undefined }) : rr ? statusTilesHtml({ ...shown, spots: rr.spots, ft8_spots: rr.ft8_spots, calls: rr.calls, windows: rr.windows, bins: binsOf(rr), spots_hour: undefined, bins_peak: undefined },
     { label: all, ...sum }) : statusTilesHtml(shown);
   const state = busy ? `${busy}...` : run ? `running${where ? ` · ${where}` : ""}` : "stopped";
+  const reading = i.log_read !== null && i.log_read !== undefined ? ` · reading its log, ${i.log_read}%` : "";  // its counts are not whole yet
   const err = !run && i.last_error ? `<div class="small err">${esc(i.last_error)}</div>` : "";
   // laid out by the Node pane; its status boxes open with Details, as they are the skimmer's, not the node's
-  if (node) return { err, rows, entries: entries.replace("<!--facts-->", facts), state: state.split(" · ")[0], dot: busy ? "busy" : i.state };
-  const head = rr ? `${state.split(" · ")[0]} · ${rr.band}${rr.centre_khz ? ` ${Number(rr.centre_khz).toFixed(1)} kHz` : ""}${run && rr.spots !== null ? ` · ${spotsText(rr)}` : ""}` : state;
+  if (node) return { err, rows, entries: entries.replace("<!--facts-->", facts), state: state.split(" · ")[0] + reading, dot: busy ? "busy" : i.state };
+  const head = (rr ? `${state.split(" · ")[0]} · ${rr.band}${rr.centre_khz ? ` ${Number(rr.centre_khz).toFixed(1)} kHz` : ""}${run && rr.spots !== null ? ` · ${spotsText(rr)}` : ""}` : state) + reading;
   return `<div class="phead"><span class="ptitle">${esc(rr ? rr.name : i.name)}</span>${dot(busy ? "busy" : i.state)}<span class="muted">${esc(head)}</span></div>`
     + facts + err + `<div class="form">${rows.join("")}</div><div class="fentries">${entries}</div>`
     + (node || !i.radio || (radioOf(sv, i).type !== "flex" && !rr) ? "" : `<div class="fremove"><button class="btn small${pend.remove ? " pend" : ""}" ${at} data-value="${esc(JSON.stringify(rr ? rr.name : true))}" data-key="remove"${busy ? " disabled" : ""}>`
@@ -2123,7 +2127,7 @@ const RADIO_TYPES = [["flex", "FlexRadio"], ["hpsdr", "HPSDR (Web-888)"]];  // r
 // The same steps as sparkgap.sh setup, run by the server (discover, node, rename, remove_radio).
 const TYPE_NAMES = { flex: "FlexRadio", hpsdr: "HPSDR" };
 const LINK_WORDS = { up: "connected", down: "not connected", wait: "reconnecting", first: "connecting" };
-const OPTION_KEYS = ["decoder", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k), ...MODE_KEYS.map(([k]) => k)];
+const OPTION_KEYS = ["decoder", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k), ...MODE_KEYS.map(([k]) => k), "log_level"];
 
 function radioFileOf(sv, name) { return ((sv.link.seat || {}).radio_files || []).find(x => x.name === name); }
 
@@ -2758,7 +2762,7 @@ function copyPlan(sv, i) {
   if (!Object.keys(pend).length) return null;
   const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
   const live = run && others.every(x => x === "band" || x === "record") && others.length <= 1;  // a band or recording changes in place
-  const label = { sample_rate: "bandwidth", run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
+  const label = { sample_rate: "bandwidth", run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window", log_level: "log level",
     validation: "call validation", call_source: "known call list", decoder: "CW decoder", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])),
     ...Object.fromEntries(MODE_KEYS) };
   const what = pend.remove ? `remove ${typeof pend.remove === "string" ? pend.remove : i.name}`
@@ -2771,7 +2775,7 @@ function nodePlan(sv, radio, copies) {  // a Flex radio's decoder options, for e
   const seat = sv.link.seat || {}, k = pendKey(sv, nodeKey(radio)), pend = app.pending[k] || {}, picked = Object.keys(pend), differ = nodeDiffers(seat, radio);
   if (!picked.length && !differ.length) return null;
   const running = copies.filter(c => c.state === "running").map(c => c.name);
-  const label = { sample_rate: "bandwidth", record: "recording", decoder: "CW decoder", validation: "call validation", call_source: "known call list", itila_window_sec: "window", afc: "AFC",
+  const label = { sample_rate: "bandwidth", record: "recording", decoder: "CW decoder", validation: "call validation", call_source: "known call list", itila_window_sec: "window", afc: "AFC", log_level: "log level",
     ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])), ...Object.fromEntries(MODE_KEYS) };
   const what = picked.length ? picked.map(key => `${label[key] || key} ${pend[key] === true ? "on" : pend[key] === false ? "off" : key === "sample_rate" ? `${pend[key] / 1000} kHz` : pend[key] ?? "none"}`).join(", ")
     : `${copies.map(c => c.name).join(", ")} differ`;

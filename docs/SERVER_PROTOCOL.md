@@ -76,6 +76,8 @@ one address lock it out for 10 minutes (close 4429).
   `discovering`), else null.
 - `feed_port`: the port this run of the copy got, null while stopped.
 - `last_error`: the last error in a stopped copy's log.
+- `log_read`: null, or while the server still reads a long log (a piece every
+  2 s, after the server starts) the percent read: the counts are not whole yet.
 - `stations`: the Flex station of each radio the instances use. `state` is the
   process, `running` or `stopped`. The rest is what the station reports (on
   each heartbeat and as a recovery starts), absent until its first report:
@@ -173,7 +175,8 @@ connected`).
   receiver's bandwidth; refused for an RTP receiver, whose source sets it;
   48000 is taken but not offered; a running copy that does not start with it
   gets its earlier settings back and is started again, and the result is an
-  error that says so). Anything else is refused and nothing
+  error that says so), and `log_level` (`full` or `normal`).
+  Anything else is refused and nothing
   is written: the Gated Rule's tuning, `spot_rule_strongest_db` and
   `itila2_snr_decoder` are config keys.
 - A running copy given the band alone is changed live: the server writes the
@@ -237,7 +240,8 @@ running when the server is away and links again when it is back
   "message": "..."}` (or `"error"` when `ok` is false).
 
 A skimmer (a live `sparkgap.py`) sends `state`, `feed_port`, `telnet_port`,
-`spots`, `cpu`, `rss_mb` and `receivers` (each `band`, `centre_khz`, `rx`) and
+`spots`, `cpu`, `rss_mb` and `receivers` (each `band`, `centre_khz`, `rx`, `bins`,
+`windows`) and
 takes `stop` and `note` (text for its log: who asked for what is about to
 happen). An instance whose skimmer is linked shows `linked: true`, `state:
 running` and the link's `feed_port` and `receivers`. A station's link status is

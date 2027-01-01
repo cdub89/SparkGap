@@ -225,6 +225,15 @@ def test_a_setting_off_the_list_is_refused(server: Server) -> None:
     assert not r["ok"] and "cannot be changed" in r["error"]
 
 
+def test_the_log_level_is_set_through_the_server(server: Server) -> None:
+    ws = _ws(server)
+    _ask(ws, 1, "set", "dallas1", log_level="normal")
+    assert _result(ws, 1)["ok"]
+    assert server.seat.config(server.seat.instance("dallas1"))["log_level"] == "normal"
+    _ask(ws, 2, "set", "dallas1", log_level="quiet")
+    assert "log_level must be one of" in _result(ws, 2)["error"]
+
+
 def test_a_copys_feed_is_passed_through_with_its_own_code(server: Server, seat: Seat) -> None:  # noqa: F811
     feed = FeedServer({"bind": "127.0.0.1", "port": 0, "join_code": "ABCDEF"}, {"bands": []})
     feed.start()

@@ -89,6 +89,7 @@ SERVER_PATH = "/server"
 FEED_PREFIX = "/feed/"
 HELP_PATH = "/help"
 STATE_EVERY_S = 2.0
+LOGS_IDLE_S = 60.0  # between reads of the receivers' logs while nobody watches
 RADIO_LOG_EVERY_S = 2.0  # a radio's log is read at most this often, however many panes ask
 PING_EVERY_S = 20.0
 MAX_CLIENTS = 16
@@ -418,13 +419,17 @@ class Server:
 
     async def _state_loop(self) -> None:
         last_ping = time.monotonic()
+        behind, read_at = True, 0.0  # a long log is read on while nobody watches, so the next one gets whole counts
         while True:
             try:
                 if self.clients:
                     self.state = await asyncio.to_thread(self._snapshot)
                     self._broadcast(self.state)
                 else:
-                    self.state = {}  # nobody watching: no reads, nothing stale for the next one
+                    self.state = {}  # nobody watching: nothing stale for the next one
+                    if behind or time.monotonic() - read_at > LOGS_IDLE_S:
+                        read_at = time.monotonic()
+                        behind = await asyncio.to_thread(self.seat.read_logs)
             except Exception:
                 log.exception("Server: state")
             self._note_web()
@@ -1337,6 +1342,9 @@ class Server:
             st["pid"] = st["pid"] or p.pid
             for k in ("feed_port", "receivers", "cpu", "rss_mb"):
                 st[k] = p.status.get(k)
+            counted = {(r.get("rx"), r.get("band")): r["windows"] for r in st["receivers"] or [] if r.get("windows") is not None}
+            for r in st["receiver_list"] or []:  # its own count; an older receiver sends none: the log's
+                r["windows"] = counted.get((r["receiver"] - 1, r["band"]), r["windows"])
         return st
 
     def _feed_target(self, name: str) -> tuple[str, int, str | None] | None:
