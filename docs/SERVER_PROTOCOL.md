@@ -138,6 +138,9 @@ connected`).
   network address `network_off`, with the `url` that still opens, and closes it
   a second later. `seat` gives it as `web`:
   `network` and `urls` (the page's addresses).
+- `system_log` (no `name`, `settings`: `level`): System Log, `default` or `debug`,
+  at once and kept in `server.json`; `seat` gives it as `system_log`. With
+  `debug` the stations' and feeders' other messages reach the `log` too.
 - `seat` also has `steps`, what a start under way is doing (`name`, `text` and
   `s`, the seconds it has been at it), `work`, the operation under way (`id`,
   `name` and every step so far), or null, and `last`, how the last operation ended
@@ -235,6 +238,9 @@ running when the server is away and links again when it is back
 - `{"type": "log", "level": "WARNING", "msg": "..."}`: from the process for each
   log line at WARNING or worse, cut at 400 characters and dropped while the
   server is away. The server logs it as `<Role> <name>: <msg>`.
+- `{"type": "system_log", "level": "debug"}`: from the server to a station or a
+  feeder, as it links and when System Log changes. With `debug` the process
+  sends its INFO lines too; `default` is WARNING or worse.
 - `{"type": "command", "id": "...", "cmd": "stop", "args": {}}`: from the
   server; the process answers `{"type": "result", "id": "...", "ok": true,
   "message": "..."}` (or `"error"` when `ok` is false).

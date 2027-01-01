@@ -110,7 +110,8 @@ WEB_FILE = "server.web"  # logs/: the address of SparkGap Web, written at start 
 SIOCGIFADDR = 0x8915  # Linux: an interface's IPv4 address
 COMMANDS = ("start", "stop", "restart", "set", "add", "remove")
 RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads",  # not tied to one instance
-                  "disconnect", "connect", "udp", "network")
+                  "disconnect", "connect", "udp", "network", "system_log")
+SYSTEM_LOG = ("default", "debug")  # debug: the stations' and feeders' own messages too
 CANCEL_COMMANDS = ("start", "add", "connect")  # a change to settings goes through: stopped halfway, it is half made
 PAUSE_MAX_S = 900.0  # a Pause left on plays again: a stop gap for one transmission, not a stop
 BY_RE = re.compile(r"[^A-Za-z0-9 ._-]")  # what a client may call itself in the log
@@ -164,10 +165,15 @@ def bind_of(cfg: dict[str, Any], env: Mapping[str, str]) -> str:
 
 
 def save_bind(root: Path, bind: str) -> None:
-    """Network access, kept: bind in server.json, the rest of it as it was."""
+    """Network access, kept."""
+    save_setting(root, "bind", bind)
+
+
+def save_setting(root: Path, key: str, value: str) -> None:
+    """One setting in server.json, the rest of it as it was."""
     path = root / "server.json"
     cfg = json.loads(path.read_text())
-    cfg["bind"] = bind
+    cfg[key] = value
     tmp = path.with_suffix(".json.tmp")
     with contextlib.suppress(FileNotFoundError):
         tmp.unlink()
@@ -220,7 +226,7 @@ def busy_word(cmd: str, settings: dict[str, Any]) -> str:
             "node": "saving the node", "discover": "discovering", "rename": "renaming",
             "remove_radio": "removing the radio", "downloads": "fetching", "disconnect": "disconnecting",
             "connect": "connecting", "udp": "changing the udp sender",
-            "network": "changing network access"}.get(cmd, cmd + "ing")
+            "network": "changing network access", "system_log": "changing the system log"}.get(cmd, cmd + "ing")
 
 
 class LogRing(logging.Handler):
@@ -279,6 +285,7 @@ class Server:
         self.bind = bind_of(cfg, os.environ)
         self.network_bind = ALL_ADDRESSES if is_loopback(self.bind) else self.bind  # Network access on again
         self.port = int(cfg.get("port", DEFAULT_PORT))
+        self.system_log = "debug" if cfg.get("system_log") == "debug" else "default"
         self.web_noted = ""  # the address last written to logs/server.web
         self.code = normalize_code(str(cfg["join_code"]))
         self.tls: ssl.SSLContext | None = None
@@ -475,6 +482,7 @@ class Server:
                           for n, (text, at) in list(self.seat.steps.items())],
                 "work": {**work, "steps": list(self.seat.trail)} if (work := self.work) else None,
                 "last": self.last,
+                "system_log": self.system_log,
                 "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
 
     # ---- connections ----
@@ -647,6 +655,8 @@ class Server:
         if old is not None:  # the same process again after a lost link, or a second copy of it
             old.writer.close()
         self.procs[(p.role, p.name)] = p
+        if self.system_log == "debug" and p.role != "skimmer":
+            self._send_system_log(p)
         log.info("Server: %s %s linked (pid %s)", p.role, p.name, p.pid)
         if p.role == "skimmer":  # the server decides, also for a copy that missed a Play while unlinked
             self._send_pause(p, self.paused_at is not None)
@@ -666,7 +676,8 @@ class Server:
                             log.info("Server: radio %s %s", p.name, RADIO_STATES.get(
                                 str(p.status.get("state")), str(p.status.get("state"))))
                     elif msg.get("type") == "log":
-                        level = logging.ERROR if msg.get("level") in ("ERROR", "CRITICAL") else logging.WARNING
+                        level = {"INFO": logging.INFO, "ERROR": logging.ERROR, "CRITICAL": logging.ERROR}.get(
+                            str(msg.get("level")), logging.WARNING)
                         log.log(level, "%s %s: %s", p.role.capitalize(), p.name, str(msg.get("msg")))
                     elif msg.get("type") == "result":
                         f = p.pending.pop(str(msg.get("id")), None)
@@ -943,6 +954,8 @@ class Server:
             return self._disconnect(radio) if cmd == "disconnect" else self._connect(radio)
         if cmd == "network":  # Network access, on or off at once
             return self._set_network(settings.get("on"))
+        if cmd == "system_log":
+            return self._set_system_log(settings.get("level"))
         if cmd == "rename":  # an HPSDR radio's name, while it is stopped
             return self.seat.rename_radio(str(settings.get("radio") or ""), str(settings.get("name") or ""))
         if cmd == "node":  # sparkgap.sh setup's spotter ID, grid and operator, from the web
@@ -993,6 +1006,24 @@ class Server:
             if ("feeder", self.seat.feeder_name(i)) in self.procs:
                 return self._with(said, self._feeder_down(name, all_receivers=True), self._feeder_up(name))
         return said
+
+    def _set_system_log(self, level: Any) -> str:
+        """System Log, kept and at once: nothing restarts."""
+        if level not in SYSTEM_LOG:
+            raise ValueError(f"system_log: level must be one of: {', '.join(SYSTEM_LOG)}")
+        save_setting(self.seat.root, "system_log", level)
+        self.system_log = level
+        if self.loop:
+            self.loop.call_soon_threadsafe(self._tell_system_log)
+        return f"system log {level}"
+
+    def _tell_system_log(self) -> None:
+        for p in self.procs.values():
+            if p.role != "skimmer":  # a receiver's messages are its run log
+                self._send_system_log(p)
+
+    def _send_system_log(self, p: Proc) -> None:
+        p.writer.write(encode_frame(OP_TEXT, json.dumps({"type": "system_log", "level": self.system_log}).encode()))
 
     def _set_network(self, on: Any) -> str:
         if not isinstance(on, bool):
