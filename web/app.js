@@ -2962,8 +2962,6 @@ async function applySettings(link, name) {
 async function applyNode(link, radio) {
   const seat = link.seat || {}, k = pendKey(link.server, nodeKey(radio)), base = nodeBase(seat, radio);
   const settings = { ...Object.fromEntries(nodeDiffers(seat, radio).map(key => [key, base[key]])), ...(app.pending[k] || {}) };
-  // the receivers differ on Chorus and the decoder picked has none: off, as the page shows it
-  if (settings.chorus && !(base.chorus_with || []).includes({ ...base, ...settings }.decoder)) settings.chorus = false;
   const copies = (seat.instances || []).filter(i => i.radio === radio);
   const record = settings.record;
   delete settings.record;
@@ -2976,7 +2974,8 @@ async function applyNode(link, radio) {
     if (ok) changed.push(c);
   }
   if (rate && !ok) for (const c of changed) {  // c: as it was before the first change
-    const was = Object.fromEntries(Object.keys(settings).filter(key => key in c.settings && c.settings[key] !== settings[key]).map(key => [key, c.settings[key]]));
+    const keys = "decoder" in settings ? [...Object.keys(settings), "chorus"] : Object.keys(settings);  // a decoder can turn Chorus off
+    const was = Object.fromEntries(keys.filter(key => key in c.settings && c.settings[key] !== settings[key]).map(key => [key, c.settings[key]]));
     if (Object.keys(was).length && await seatRequest(link, "set", c.name, was) && app.work) app.work.errors.push(`${c.name} went back too: a radio's receivers share one bandwidth.`);
   }
   // then recording, in place on every running receiver: after the restarts, which come up not recording

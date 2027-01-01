@@ -160,7 +160,7 @@ connected`).
   knows), `validation` (`off`, `permissive`, `normal`, `aggressive`), `call_source`
   (`scp`, `rbn`, `rbn+skcc`, or null for none, written as `false`), `afc`
   (true or false, written as `itila2_afc`), `decoder` (one of `decoders`),
-  `chorus` (true or false; refused with a decoder not in `chorus_with`; both are
+  `chorus` (true or false; off with a decoder not in `chorus_with`; both are
   written as `cw_decoder`), `record` (true or false;
   recording on needs 5 GB free in `rec/`; on a running copy it changes in place:
   the all-band recorder of an HPSDR radio, or of an RTP node with more than one

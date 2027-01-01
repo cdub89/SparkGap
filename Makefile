@@ -175,8 +175,8 @@ ft8_lib/decode_ft8:
 
 clean:
 	rm -f $(OBJECTS) csdr-cwskimmer csdr-rttyskimmer \
-	      libcw_dispatcher.so \
+	      libcw_dispatcher.so libsg_callev.so \
 	      cw_dispatcher_test cw_dispatcher_pfb_test dcw4_isa_test $(DCW4_OBJS)
 
 # Committed .so files can look newer than their sources; always rebuild.
-.PHONY: all native csdr clean dispatcher-test $(NATIVE_LIBS)
+.PHONY: all native csdr clean dispatcher-test $(NATIVE_LIBS) libsg_callev.so
