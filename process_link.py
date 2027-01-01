@@ -64,7 +64,8 @@ def read_frame(f: BinaryIO) -> tuple[int, bytes]:
 
 
 class _Forward(logging.Handler):
-    """The process's warnings and errors, to the server's log (dropped while it is away)."""
+    """The process's warnings and errors, and with System Log on Debug its other messages, to the
+    server's log (dropped while it is away)."""
 
     def __init__(self, link: ProcessLink) -> None:
         super().__init__(logging.WARNING)
@@ -99,9 +100,9 @@ class ProcessLink:
         self._forward: _Forward | None = None
 
     def start(self) -> ProcessLink:
-        threading.Thread(target=self._run, name=f"link-{self.role}", daemon=True).start()
         self._forward = _Forward(self)
         logging.getLogger().addHandler(self._forward)
+        threading.Thread(target=self._run, name=f"link-{self.role}", daemon=True).start()
         return self
 
     def close(self) -> None:
@@ -168,6 +169,7 @@ class ProcessLink:
             if self._status:
                 self._send({**self._status, "type": "status"})
             self.connected.set()
+            self._debug(False)  # until the server says so
             log.info("Link: %s %s registered with the server on port %d", self.role, self.name,
                      self.port)
             while not self._stop.is_set():
@@ -180,7 +182,14 @@ class ProcessLink:
                 elif op == OP_TEXT:
                     self._command(json.loads(data))
 
+    def _debug(self, on: bool) -> None:
+        if self._forward is not None:
+            self._forward.setLevel(logging.INFO if on else logging.WARNING)
+
     def _command(self, msg: dict[str, Any]) -> None:
+        if msg.get("type") == "system_log":
+            self._debug(msg.get("level") == "debug")
+            return
         if msg.get("type") != "command":
             return
         cmd, args = str(msg.get("cmd")), msg.get("args") or {}

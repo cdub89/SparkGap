@@ -176,11 +176,12 @@ Settings, in plain terms:
   (frequencies in `NotchedFreqs.txt`), each with the file's path beside the
   config, and **MASTER.SCP Filter** (no spot for a call that is in neither
   MASTER.SCP nor the known call list, beacons excepted). All are off unless set.
-- **Log level**: full (the default) writes everything decoded to the receiver's
-  log. Normal leaves out decoded text and FT8/FT4 decodes, for a much smaller
-  log; it keeps spots, holds, health, warnings and errors. A normal log can't be
-  used to score missed calls or replay a run, and a stopped receiver then shows
-  no window count.
+- **Run Log**, on the Server card, for every receiver there. Detailed (the
+  default) writes everything decoded to each receiver's log file: choose it when
+  tracing decoder issues. Spots Only leaves out decoded text and FT8/FT4 decodes,
+  for a much smaller file, and keeps spots, holds, health, warnings and errors.
+  A Spots Only log can't be used to score missed calls or replay a run, and a
+  stopped receiver then shows no window count.
 
 The Gated Rule's tuning, Strongest copy and Decoder SNR are config keys, not
 shown here: the shipped defaults suit most stations.
