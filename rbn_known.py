@@ -1,18 +1,23 @@
 """Known calls from the RBN daily archives, for spot_validation_calls: "rbn".
 
 A call is known when, on any of the last `days` days, MIN_SKIMMERS or more other skimmers spotted it
-in CW. The archives (https://data.reversebeacon.net/rbn_history/YYYYMMDD.zip) are public files and
+in CW, and CLUSTER_MIN or more of them heard it together that day: within CLUSTER_KHZ and CLUSTER_S of
+each other, as skimmers hear one station. A bust many skimmers share (T5T of TEST) is scattered over the
+band and is not known from that day, even when MASTER.SCP lists it.
+The archives (https://data.reversebeacon.net/rbn_history/YYYYMMDD.zip) are public files and
 need no login. Our own spotter's spots never count, so a call we bust cannot vouch for itself,
 and an operator's nodes (W1NT-2, W1NT-6) count as one skimmer.
-Each day is reduced to call counts once and cached; a day not yet published is tried at the next
-start. Downloads are spaced FETCH_PAUSE_S apart, so a first start with a long window takes a while
-(365 days: about an hour); run it alone first: python rbn_known.py --callsign WX7V --days 365
+Each day is reduced once to each call's count and whether it was heard together, and cached; a day
+not yet published is tried at the next start. Downloads are spaced FETCH_PAUSE_S apart, so a first
+start with a long window takes a while (365 days: about an hour); run it alone first: python rbn_known.py --callsign WX7V --days 365
 """
 
 import argparse
+import bisect
 import contextlib
 import csv
 import io
+import itertools
 import logging
 import re
 import time
@@ -28,12 +33,17 @@ import downloads
 ARCHIVE_URL = "https://data.reversebeacon.net/rbn_history/{day}.zip"
 DAYS = 7                      # default days of archives a call can be known from (rbn_known_days)
 MIN_SKIMMERS = 10             # distinct other skimmers on one day
+CLUSTER_MIN = 3               # this many of them heard it together that day:
+CLUSTER_KHZ = 1.0             # ... all within this of each other
+CLUSTER_S = 600               # ... and within this many seconds
 BUST_RATIO = 5                # drop_busts: a look-alike with this many times the skimmers that day
 KEEP_DAYS = 30                # cached days older than this (and than the window) are deleted
 FETCH_TIMEOUT_S = 30.0
 FETCH_PAUSE_S = 10.0          # between downloads: polite to RBN
 USER_AGENT = "SparkGap rbn_known"
-CACHE_VERSION = 2             # in cached day names; 2: nodes of one operator count once
+CACHE_VERSION = 3             # in cached day names; 2: nodes of one operator count once; 3: heard together
+
+Day = tuple[Counter[str], set[str]]   # one day's skimmers per call, and the calls heard together
 
 log = logging.getLogger("sparkgap")
 
@@ -48,36 +58,75 @@ def spotter(call: str) -> str:
     return base_call(re.sub(r"-(\d+|#)$", "", call.strip()))
 
 
-def day_counts(spots: Iterable[tuple[str, str]], own_call: str) -> Counter[str]:
-    """Distinct skimmer operators per spotted base call in one day's CW (skimmer, dx) spots, our own
-    left out. Each name is worked out once: a contest day has 8 million rows (a Pi took 215 s)."""
+class _Heard:
+    """One base call's day so far: its skimmer operators, and its spots until CLUSTER_MIN heard it together."""
+    __slots__ = ("ops", "spots")
+
+    def __init__(self) -> None:
+        self.ops: set[str] = set()
+        self.spots: list[tuple[float, int, str]] | None = []   # (time, Hz, operator) by time; None: heard together
+
+
+def _together(spots: list[tuple[float, int, str]], t: float, hz: int, op: str) -> bool:
+    """Whether this spot makes CLUSTER_MIN operators all within CLUSTER_KHZ and CLUSTER_S of each other; if
+    not, it joins spots. The archives are in time order, but nothing here depends on it."""
+    span = round(CLUSTER_KHZ * 1000)
+    near = []
+    for s in itertools.islice(spots, bisect.bisect_left(spots, (t - CLUSTER_S,)), None):
+        if s[0] > t + CLUSTER_S:
+            break
+        if s[2] != op and abs(s[1] - hz) <= span:
+            near.append(s)
+    if len({s[2] for s in near}) >= CLUSTER_MIN - 1:
+        for group in itertools.combinations(near, CLUSTER_MIN - 1):
+            times, freqs, ops = zip(*group, strict=True)
+            if (len(set(ops)) == len(ops) and max(freqs) - min(freqs) <= span
+                    and max(times) - min(times) <= CLUSTER_S):
+                return True
+    bisect.insort(spots, (t, hz, op))
+    return False
+
+
+def day_counts(spots: Iterable[tuple[str, str, str, str]], own_call: str) -> Day:
+    """Distinct skimmer operators per spotted base call in one day's CW (skimmer, dx, kHz, time) spots, our own
+    left out, and the calls CLUSTER_MIN of them heard together. Each name is worked out once, and a call's spots
+    are kept only until it is heard together: a contest day has 8 million rows (a Pi took 215 s)."""
     own = spotter(own_call) if own_call else None
     ops: dict[str, str] = {}
-    skimmers: dict[str, set[str]] = {}
-    for call, dx in spots:
+    heard: dict[str, _Heard] = {}                    # by the call as spotted; portable forms share their base's
+    based: dict[str, _Heard] = {}
+    for call, dx, khz, when in spots:
         op = ops.get(call)
         if op is None:
             op = ops[call] = spotter(call)
-        if op != own:
-            skimmers.setdefault(dx, set()).add(op)
-    based: dict[str, set[str]] = {}
-    for dx, by in skimmers.items():
-        based.setdefault(base_call(dx), set()).update(by)
-    return Counter({c: len(by) for c, by in based.items()})
+        if op == own:
+            continue
+        h = heard.get(dx)
+        if h is None:
+            h = heard[dx] = based.setdefault(base_call(dx), _Heard())
+        h.ops.add(op)
+        if h.spots is not None:
+            try:
+                t, hz = datetime.fromisoformat(when + "+00:00").timestamp(), round(float(khz) * 1000)
+            except (ValueError, OverflowError):      # counted, but placed nowhere
+                continue
+            if _together(h.spots, t, hz, op):
+                h.spots = None
+    return Counter({c: len(h.ops) for c, h in based.items()}), {c for c, h in based.items() if h.spots is None}
 
 
-def read_archive(data: bytes) -> Iterable[tuple[str, str]]:
-    """The CW (skimmer, dx) spots of one RBN daily archive zip (one CSV inside)."""
+def read_archive(data: bytes) -> Iterable[tuple[str, str, str, str]]:
+    """The CW (skimmer, dx, kHz, time) spots of one RBN daily archive zip (one CSV inside)."""
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         name = next(n for n in z.namelist() if n.endswith(".csv"))
         with z.open(name) as f:
             rows = csv.reader(io.TextIOWrapper(f, encoding="utf-8", errors="replace"))
             header = next(rows, [])
-            call, dx, mode = (header.index(k) for k in ("callsign", "dx", "tx_mode"))
-            last = max(call, dx, mode)
+            call, dx, mode, khz, when = (header.index(k) for k in ("callsign", "dx", "tx_mode", "freq", "date"))
+            last = max(call, dx, mode, khz, when)
             for r in rows:                           # the last line is a row count, not a spot
                 if len(r) > last and r[mode] == "CW" and r[call] and r[dx]:
-                    yield r[call], r[dx]
+                    yield r[call], r[dx], r[khz], r[when]
 
 
 BEACON_MODES = frozenset({"BEACON", "NCDXF B"})   # the archive's mode column for a beacon spot
@@ -148,14 +197,15 @@ def busts(counts: Counter[str], min_skimmers: int = MIN_SKIMMERS) -> set[str]:
     return out
 
 
-def known_calls(days: Iterable[Counter[str]], min_skimmers: int = MIN_SKIMMERS, drop_busts: bool = False,
+def known_calls(days: Iterable[Day], min_skimmers: int = MIN_SKIMMERS, drop_busts: bool = False,
                 keep: Callable[[str], bool] | None = None) -> set[str]:
-    """Calls with min_skimmers or more distinct skimmers on at least one of the days. drop_busts: a day
-    where the call is one of busts() does not count, unless keep(call) (a call list vouches for it)."""
+    """Calls with min_skimmers or more distinct skimmers, CLUSTER_MIN of them together, on at least one of the
+    days. drop_busts: a day where the call is one of busts() does not count, unless keep(call) (a call list vouches for it)."""
     known = set()
-    for counts in days:
+    for counts, together in days:
         drop = busts(counts, min_skimmers) if drop_busts else set()
-        known |= {c for c, n in counts.items() if n >= min_skimmers and (c not in drop or (keep and keep(c)))}
+        known |= {c for c, n in counts.items() if n >= min_skimmers and c in together
+                  and (c not in drop or (keep and keep(c)))}
     return known
 
 
@@ -167,8 +217,8 @@ def skimmer_counts(cache_dir: Path, own_call: str, days: int = DAYS, today: date
     best: Counter[str] = Counter()
     for back in range(1, days + 1):
         path = cache_dir / f"{today - timedelta(days=back):%Y%m%d}_{tag}_v{CACHE_VERSION}.calls"
-        counts = _load(path) if path.exists() else None
-        for c, n in (counts or {}).items():
+        cached = _load(path) if path.exists() else None
+        for c, n in (cached[0] if cached else {}).items():
             best[c] = max(best[c], n)
     return best
 
@@ -177,16 +227,20 @@ def _fetch(day: date) -> bytes:
     return downloads.fetch(ARCHIVE_URL.format(day=f"{day:%Y%m%d}"), USER_AGENT, FETCH_TIMEOUT_S)
 
 
-def _load(path: Path) -> Counter[str] | None:
-    """One cached day, or None when the file is damaged (it is then fetched again)."""
+def _load(path: Path) -> Day | None:
+    """One cached day (call, skimmers, 1 when heard together), or None when the file is damaged (it is then
+    fetched again)."""
     counts: Counter[str] = Counter()
+    together: set[str] = set()
     try:
         for line in path.read_text().splitlines():
-            call, n = line.split("\t")
+            call, n, near = line.split("\t")
             counts[call] = int(n)
+            if int(near):
+                together.add(call)
     except (OSError, ValueError):
         return None
-    return counts
+    return counts, together
 
 
 def _write(path: Path, text: str) -> None:
@@ -204,7 +258,7 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
     today = today or datetime.now(timezone.utc).date()
     cache_dir.mkdir(parents=True, exist_ok=True)
     tag = spotter(own_call) if own_call else "ALL"
-    counted: list[Counter[str]] = []
+    counted: list[Day] = []
     have: list[date] = []
     offline = False
     fetched = 0
@@ -212,8 +266,8 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
     for back in range(1, days + 1):
         day = today - timedelta(days=back)
         path = cache_dir / f"{day:%Y%m%d}_{tag}_v{CACHE_VERSION}.calls"
-        counts = _load(path) if path.exists() else None
-        if beacons and counts is not None and not path.with_suffix(".bcn").exists() and not offline:
+        got = _load(path) if path.exists() else None
+        if beacons and got is not None and not path.with_suffix(".bcn").exists() and not offline:
             # a day cached before the beacons were kept (12-2026): its archive once more, for them alone
             if fetched:
                 sleep(FETCH_PAUSE_S)
@@ -221,7 +275,7 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
             with contextlib.suppress(Exception):
                 bcn = day_beacons(fetch(day), own_call)
                 _write(path.with_suffix(".bcn"), "".join(f"{f:.1f},{c.split('@')[0]}\n" for c, f in sorted(bcn.items())))
-        if counts is None:
+        if got is None:
             if offline:
                 continue
             if fetched:
@@ -229,7 +283,7 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
             fetched += 1
             try:
                 data = fetch(day)
-                counts = day_counts(read_archive(data), own_call)
+                got = day_counts(read_archive(data), own_call)
                 with contextlib.suppress(Exception):     # the beacons are extra: a bad read never costs the calls
                     if not beacons:
                         raise LookupError
@@ -252,8 +306,8 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
                 error = f"{day}: {e!r}"
                 log.warning("rbn_known: unreadable archive for %s (%r)", day, e)
                 continue
-            _write(path, "".join(f"{c}\t{n}\n" for c, n in sorted(counts.items())))
-        counted.append(counts)
+            _write(path, "".join(f"{c}\t{n}\t{int(c in got[1])}\n" for c, n in sorted(got[0].items())))
+        counted.append(got)
         have.append(day)
     seen: set[str] = set()
     for day in have:
@@ -274,7 +328,7 @@ def refresh(cache_dir: Path, own_call: str, days: int = DAYS, today: date | None
     dropped = len(known_calls(counted)) - len(known) if drop_busts else 0
     listed = cache_dir / ("rbn_known_nobusts.txt" if drop_busts else "rbn_known.txt")
     _write(listed,
-        f"# RBN known calls: {MIN_SKIMMERS}+ skimmers on one day, {span}, "
+        f"# RBN known calls: {MIN_SKIMMERS}+ skimmers on one day, {CLUSTER_MIN}+ of them together, {span}, "
         f"own spotter {tag} left out" + (f", {dropped} shared busts dropped" if drop_busts else "") + "\n"
         + "".join(f"{c}\n" for c in sorted(known)))
     log.info("rbn_known: %d known calls from %d days (%s)%s", len(known), len(have), span,
