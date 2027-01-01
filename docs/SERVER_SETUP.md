@@ -121,7 +121,8 @@ not.
 - **Each process's own log**, in `logs/`: `<receiver>_<band>_<UTC>.log`,
   `station_<radio>_<UTC>.log`, `rbn2_<radio>_<UTC>.log`. Each start begins a
   new one. A receiver's is mostly decoded text; **Log level** `normal`
-  (`log_level`, under Decoder options) leaves that out.
+  (`log_level`, on the Server card beside its Log, for every receiver there)
+  leaves that out.
 
 ## server.json
 
