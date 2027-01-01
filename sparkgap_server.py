@@ -111,7 +111,6 @@ COMMANDS = ("start", "stop", "restart", "set", "add", "remove")
 RADIO_COMMANDS = ("discover", "node", "rename", "remove_radio", "downloads",  # not tied to one instance
                   "disconnect", "connect", "udp", "network")
 CANCEL_COMMANDS = ("start", "add", "connect")  # a change to settings goes through: stopped halfway, it is half made
-PAUSE_MAX_S = 900.0  # a Pause left on plays again: a stop gap for one transmission, not a stop
 BY_RE = re.compile(r"[^A-Za-z0-9 ._-]")  # what a client may call itself in the log
 
 
@@ -271,7 +270,6 @@ class Proc:
 class Server:
     def __init__(self, root: Path, cfg: dict[str, Any]) -> None:
         self.seat = Seat(root)
-        self.paused_at: float | None = None  # monotonic time of the Pause; None while playing
         self.log_ring = LogRing()
         logging.getLogger("sparkgap.server").addHandler(self.log_ring)
         logging.getLogger("sparkgap.server").setLevel(logging.INFO)  # what the console shows
@@ -429,9 +427,6 @@ class Server:
                     self.state = {}  # nobody watching: no reads, nothing stale for the next one
             except Exception:
                 log.exception("Server: state")
-            if self.paused_at is not None and time.monotonic() - self.paused_at > PAUSE_MAX_S:
-                log.info("Server: paused %d min, new bins open again", PAUSE_MAX_S // 60)
-                self._pause(False)
             self._note_web()
             try:
                 await self._reap()
@@ -465,7 +460,6 @@ class Server:
         procs = [p.view() for p in list(self.procs.values())]
         return {"type": "seat", "utc": time.time(), **snap, "processes": procs,
                 "web": {"network": not is_loopback(self.bind), "urls": self.web_urls()},
-                "paused": self.paused_at is not None,
                 "steps": [{"name": n, "text": text, "s": int(time.monotonic() - at)}
                           for n, (text, at) in list(self.seat.steps.items())],
                 "work": {**work, "steps": list(self.seat.trail)} if (work := self.work) else None,
@@ -643,8 +637,6 @@ class Server:
             old.writer.close()
         self.procs[(p.role, p.name)] = p
         log.info("Server: %s %s linked (pid %s)", p.role, p.name, p.pid)
-        if p.role == "skimmer":  # the server decides, also for a copy that missed a Play while unlinked
-            self._send_pause(p, self.paused_at is not None)
         try:
             while True:
                 fin, op, data = await read_frame(reader)
@@ -780,13 +772,6 @@ class Server:
                 return result(False, "unknown radio")
             self._radio_log(c, rid, radio)
             return None
-        if cmd == "pause":  # the operator is about to transmit: now, not queued
-            on = settings.get("on") if isinstance(settings, dict) else None
-            if not isinstance(on, bool):
-                return refuse("pause: on must be true or false")
-            text = self._pause(on)
-            log.info("Server: %s by %s", text, requester(msg.get("by"), c.peer))
-            return result(True, text)
         if cmd == "cancel":  # a start under way or waiting: now, not queued
             key = name if name in self.busy else self.seat.process_name(str(name))
             if key not in self.busy:
@@ -1054,22 +1039,6 @@ class Server:
         if failed:
             raise SeatError(self._with(*done, *failed))
         return self._with(*done) or f"{radio}: already connected"
-
-    def _pause(self, on: bool) -> str:
-        """New bins paused (on) or resumed on every running receiver, at once (not queued behind a
-        start); receivers that link later are told.  A server restart plays."""
-        self.paused_at = time.monotonic() if on else None
-        names = []
-        for (role, n), p in list(self.procs.items()):
-            if role == "skimmer":
-                self._send_pause(p, on)
-                names.append(n)
-        return f"new bins {'paused' if on else 'resumed'} on {len(names)} receiver{'' if len(names) == 1 else 's'}"
-
-    @staticmethod
-    def _send_pause(p: Proc, on: bool) -> None:
-        msg = {"type": "command", "id": secrets.token_hex(8), "cmd": "pause", "args": {"on": on}}
-        p.writer.write(encode_frame(OP_TEXT, json.dumps(msg).encode()))
 
     # ---- the RBN feeder, through its link to the hub ----
 
