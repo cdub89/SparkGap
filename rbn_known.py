@@ -9,7 +9,7 @@ need no login. Our own spotter's spots never count, so a call we bust cannot vou
 and an operator's nodes (W1NT-2, W1NT-6) count as one skimmer.
 Each day is reduced once to each call's count and whether it was heard together, and cached; a day
 not yet published is tried at the next start. Downloads are spaced FETCH_PAUSE_S apart, so a first
-start with a long window takes a while (365 days: about an hour); run it alone first: python rbn_known.py --callsign WX7V --days 365
+start with a long window takes a while (365 days: about half an hour); run it alone first: python rbn_known.py --callsign WX7V --days 365
 """
 
 import argparse
@@ -39,7 +39,7 @@ CLUSTER_S = 600               # ... and within this many seconds
 BUST_RATIO = 5                # drop_busts: a look-alike with this many times the skimmers that day
 KEEP_DAYS = 30                # cached days older than this (and than the window) are deleted
 FETCH_TIMEOUT_S = 30.0
-FETCH_PAUSE_S = 10.0          # between downloads: polite to RBN
+FETCH_PAUSE_S = 3.0           # between downloads: polite to RBN; a week of them fits a start's 120 s (seat.START_WAIT_S)
 USER_AGENT = "SparkGap rbn_known"
 CACHE_VERSION = 3             # in cached day names; 2: nodes of one operator count once; 3: heard together
 
