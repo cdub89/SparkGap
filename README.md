@@ -150,7 +150,7 @@ and `gate_timing_cost` (100) on, and `spot_rule_memory` ([docs/SPOT_RULES.md](do
 |---|---|
 | `spot_validation`, `spot_validation_calls` | Score each call before spotting it, using calls RBN skimmers heard (`rbn`) and the SKCC roster (`rbn+skcc`); `normal` is the tested level (`docs/ITILA2.md`) |
 | `spot_rule_beacons` | RBN's beacon list: a listed beacon is spotted as a beacon on one copy; with the Gated Rule, a `/B` beacon far from its own frequency (RBN's list and the beacons RBN's archives placed) is held as an image or spur |
-| `rbn_known_drop_busts` | A call that reaches 10 RBN skimmers in a day only as a bust many of them share (a far busier look-alike that day) doesn't count as known; calls in MASTER.SCP always do |
+| `rbn_known_drop_busts` | A call that reaches 10 RBN skimmers in a day only as a bust many of them share (a far busier look-alike that day) doesn't count as known; calls in MASTER.SCP are exempt |
 | `itila2_tone_lock_hz` | Each bin locks on the tone that keys most of its time (the runner) and blanks a short over sent more than this many hertz from it (a caller off zero beat); 8 is the tested value |
 | `spot_rule_clip_busts` | On by default with `rbn` or `rbn+skcc` validation: a call that is a longer call cut off at its end or start (K1AY of K1AYZ), decoded nearby and far better known to RBN, doesn't spot |
 | `cw_whole_segment` | On by default: decode the whole CW segment of each band, skipping the digital frequencies inside it (above) |

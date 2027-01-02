@@ -1,6 +1,7 @@
 """RBN known calls (rbn_known.py): counts per day, own spotter left out, cache, missing days."""
 
 import io
+import itertools
 import json
 import threading
 import urllib.error
@@ -9,7 +10,18 @@ from datetime import date
 from email.message import Message
 from pathlib import Path
 
-from rbn_known import _write, base_call, busts, day_counts, known_calls, read_archive, refresh, spotter
+from rbn_known import (
+    CACHE_VERSION,
+    _write,
+    base_call,
+    busts,
+    day_counts,
+    known_calls,
+    read_archive,
+    refresh,
+    skimmer_counts,
+    spotter,
+)
 
 HEADER = "callsign,de_pfx,de_cont,freq,band,dx,dx_pfx,dx_cont,mode,db,date,speed,tx_mode\n"
 
@@ -18,8 +30,8 @@ def _nap(seconds: float) -> None:
     del seconds
 
 
-def _row(spotter: str, dx: str, mode: str = "CW") -> str:
-    return f"{spotter},K,NA,7030.0,40m,{dx},K,NA,CQ,20,2026-10-13 00:00:00,20,{mode}\n"
+def _row(spotter: str, dx: str, mode: str = "CW", khz: float = 7030.0, at: str = "00:00:00") -> str:
+    return f"{spotter},K,NA,{khz},40m,{dx},K,NA,CQ,20,2026-10-13 {at},20,{mode}\n"
 
 
 def _zip(rows: list[str]) -> bytes:
@@ -38,7 +50,7 @@ def test_base_call_is_the_operator_call() -> None:
 def test_day_counts_distinct_skimmers_without_our_own() -> None:
     spots = read_archive(_zip([_row("W2NNN", "K1ABC"), _row("W2NNN", "K1ABC"), _row("VE3EID", "K1ABC/P"),
                                _row("WX7V/5", "K1ABC"), _row("WX7V/5", "WA8VZ"), _row("W2NNN", "K1RT", "RTTY")]))
-    assert day_counts(spots, "WX7V") == {"K1ABC": 2}
+    assert day_counts(spots, "WX7V")[0] == {"K1ABC": 2}
 
 
 def test_spotter_is_the_operator_behind_a_node() -> None:
@@ -49,18 +61,19 @@ def test_spotter_is_the_operator_behind_a_node() -> None:
 def test_day_counts_own_nodes_left_out_and_one_operators_nodes_once() -> None:
     spots = read_archive(_zip([_row("WF8Z-2", "OK2PDE"), _row("KM3T-2", "K1ABC"), _row("KM3T-5", "K1ABC"),
                                _row("W1NT-6", "K1ABC")]))
-    assert day_counts(spots, "WF8Z") == {"K1ABC": 2}
+    assert day_counts(spots, "WF8Z")[0] == {"K1ABC": 2}
 
 
 def test_read_archive_yields_the_cw_spots_only() -> None:
     data = _zip([_row("W2NNN", "K1ABC/P"), _row("W2NNN", "K1RT", "RTTY"), _row("", "K1ABC"), _row("W2NNN", ""),
                  "(4 rows)\n"])
-    assert list(read_archive(data)) == [("W2NNN", "K1ABC/P")]
+    assert list(read_archive(data)) == [("W2NNN", "K1ABC/P", "7030.0", "2026-10-13 00:00:00")]
 
 
 def test_known_calls_need_enough_skimmers_on_one_day() -> None:
     from collections import Counter
-    assert known_calls([Counter({"K1ABC": 10, "W1AW": 9}), Counter({"W1AW": 9})]) == {"K1ABC"}
+    days = [(Counter({"K1ABC": 10, "W1AW": 9, "T5T": 12}), {"K1ABC", "W1AW"}), (Counter({"W1AW": 9, "T5T": 9}), {"W1AW", "T5T"})]
+    assert known_calls(days) == {"K1ABC"}                 # T5T: 12 on one day, together on another
 
 
 def test_refresh_caches_days_and_skips_unpublished(tmp_path: Path) -> None:
@@ -85,7 +98,7 @@ def test_refresh_refetches_a_damaged_day_and_stops_when_offline(tmp_path: Path) 
     good = _zip([_row(f"SK{i}", "K1ABC") for i in range(10)])
     refresh(tmp_path, "WX7V", today=date(2026, 10, 14), fetch=lambda day: good,
             sleep=_nap)
-    (tmp_path / "20261010_WX7V_v2.calls").write_text("K1ABC\t1")      # cut off mid-line
+    (tmp_path / f"20261010_WX7V_v{CACHE_VERSION}.calls").write_text("K1ABC\t10")      # cut off mid-line
     fetched: list[date] = []
 
     def offline(day: date) -> bytes:
@@ -146,6 +159,65 @@ def test_two_writers_sharing_the_cache_never_collide(tmp_path: Path) -> None:
     assert [p.name for p in tmp_path.iterdir()] == ["rbn_known.txt"]
 
 
+def _together(rows: list[str], own: str = "WF8Z") -> set[str]:
+    return day_counts(read_archive(_zip(rows)), own)[1]
+
+
+def test_a_bust_never_heard_by_three_together_is_not_known(tmp_path: Path) -> None:
+    """T5T of TEST, CQWW (cdub89/SparkGap#93): 12 skimmers on 26 frequencies, never more than 2 together."""
+    t5t = [_row(f"SK{i % 12}", "T5T", khz=7001.0 + 2 * (i // 2), at=f"{i // 2:02d}:00:00") for i in range(52)]
+    runner = [_row(f"SK{i}", "K1ABC", khz=7030.0 + 0.1 * (i % 3), at=f"10:0{i % 9}:00") for i in range(12)]
+    day = _zip(t5t + runner)
+    counts, together = day_counts(read_archive(day), "WF8Z")
+    assert counts == {"T5T": 12, "K1ABC": 12} and together == {"K1ABC"}
+    assert known_calls([(counts, together)], drop_busts=True, keep=lambda c: True) == {"K1ABC"}   # nor by MASTER.SCP
+    got = refresh(tmp_path, "WF8Z", days=1, today=date(2026, 10, 14), fetch=lambda d: day, sleep=_nap)
+    assert got == {"K1ABC"}
+    assert skimmer_counts(tmp_path, "WF8Z", 1, today=date(2026, 10, 14)) == counts   # clip_busts sees every call
+
+
+def test_together_counts_operators_and_not_our_own() -> None:
+    assert _together([_row(c, "K1ABC") for c in ("W1NT-2", "W1NT-6", "W1NT-8", "KM3T")]) == set()
+    assert _together([_row(c, "K1ABC") for c in ("WF8Z-1", "W1NT", "KM3T")]) == set()
+    assert _together([_row(c, "K1ABC") for c in ("W3LPL", "W1NT", "KM3T")]) == {"K1ABC"}
+    assert _together([_row("W3LPL", "K1ABC/P"), _row("W1NT", "K1ABC"), _row("KM3T", "W4/K1ABC")]) == {"K1ABC"}
+
+
+def test_together_limits_are_1_khz_and_10_minutes_between_all_three() -> None:
+    def three(khz: tuple[float, ...] = (7030.0,) * 3, at: tuple[str, ...] = ("12:00:00",) * 3) -> bool:
+        rows = [_row(f"SK{i}", "K1ABC", khz=f, at=t) for i, (f, t) in enumerate(zip(khz, at, strict=True))]
+        found = {bool(_together([rows[i] for i in order])) for order in itertools.permutations(range(3))}
+        assert len(found) == 1                            # whatever the order of the rows
+        return found.pop()
+
+    assert three(khz=(7029.1, 7029.6, 7030.1))            # exactly 1 kHz, over a kHz and a half-kHz edge
+    assert not three(khz=(7029.1, 7029.6, 7030.11))
+    assert not three(khz=(7029.1, 7030.0, 7030.9))        # the outer two are 1.8 kHz apart
+    assert three(at=("11:55:00", "12:00:00", "12:05:00"))  # exactly 10 minutes, over the hour
+    assert not three(at=("11:55:00", "12:00:00", "12:05:01"))
+    assert not three(at=("11:51:00", "12:00:00", "12:09:00"))
+
+
+def test_a_spot_with_no_usable_frequency_or_time_counts_but_is_not_together() -> None:
+    rows = [_row("W3LPL", "K1ABC"), _row("W1NT", "K1ABC"), _row("KM3T", "K1ABC", at="xx"),
+            _row("K9IMM", "K1ABC").replace("7030.0", "nan")]
+    counts, together = day_counts(read_archive(_zip(rows)), "")
+    assert counts == {"K1ABC": 4} and together == set()
+
+
+def test_days_cached_before_the_together_check_are_fetched_once(tmp_path: Path) -> None:
+    good = _zip([_row(f"SK{i}", "K1ABC") for i in range(10)])
+    fetched: list[date] = []
+    for back in range(1, 8):
+        (tmp_path / f"{date(2026, 10, 14 - back):%Y%m%d}_WF8Z_v2.calls").write_text("T5T\t12\n")
+    for _ in range(2):
+        assert refresh(tmp_path, "WF8Z", today=date(2026, 10, 14), fetch=lambda d: fetched.append(d) or good,
+                       sleep=_nap) == {"K1ABC"}
+    assert len(fetched) == 7
+    cached = tmp_path / f"20261013_WF8Z_v{CACHE_VERSION}.calls"
+    assert cached.read_text() == "K1ABC\t10\t1\n"
+
+
 def test_busts_many_skimmers_share() -> None:
     """Counts as on 11-08 (SS weekend): K5MVSS is K5MV with SS glued on, AA3N one edit from AA3B."""
     from collections import Counter
@@ -156,8 +228,8 @@ def test_busts_many_skimmers_share() -> None:
 
 def test_drop_busts_keeps_a_listed_call_and_a_day_it_stood_alone() -> None:
     from collections import Counter
-    sat = Counter({"AA3B": 184, "AA3N": 24, "AA3T": 27, "K5MV": 141, "K5MVSS": 27})
-    sun = Counter({"AA3T": 15})                            # AA3T without AA3B: on the air itself
+    sat_counts = Counter({"AA3B": 184, "AA3N": 24, "AA3T": 27, "K5MV": 141, "K5MVSS": 27})
+    sat, sun = (sat_counts, set(sat_counts)), (Counter({"AA3T": 15}), {"AA3T"})                      # AA3T without AA3B: on the air itself
     assert known_calls([sat, sun]) == {"AA3B", "AA3N", "AA3T", "K5MV", "K5MVSS"}
     assert known_calls([sat, sun], drop_busts=True) == {"AA3B", "AA3T", "K5MV"}
     assert known_calls([sat], drop_busts=True, keep={"AA3N"}.__contains__) == {"AA3B", "AA3N", "K5MV"}
