@@ -61,6 +61,42 @@ _mqtt_pub_init_failed = False
 
 # GUI feed (feed_server.FeedServer) when the gui_feed config block is set; None otherwise.
 _gui_feed = None
+# the log lines log_level normal leaves out, by their format: decoded text and FT8/FT4 decodes ("%s %s p%d: ")
+DECODE_LINES = ('ITILA raw ', 'ITILA scan ', 'ITILA window ', 'ITILA cost-gate ', 'DCW4 raw ', 'DCW4 word ', 'RTTY %s @ ', '%s %s p%d: ')
+LOG_LEVELS = ('full', 'normal')
+
+
+class _DecodeLog(logging.Filter):
+    """config log_level: 'normal' drops DECODE_LINES before they are formatted. Counts the decoded windows
+    (ITILA raw lines) by kHz at either level, for the server's window counts."""
+
+    def __init__(self):
+        super().__init__()
+        self.normal = False
+        self.windows = Counter()
+
+    def filter(self, record):
+        if record.levelno != logging.INFO or not str(record.msg).startswith(DECODE_LINES):
+            return True
+        if record.msg.startswith('ITILA raw '):
+            self.windows[int(record.args[0])] += 1
+        return not self.normal
+
+
+_decode_log = _DecodeLog()
+
+
+def _select_log_level(cfg, verbose=False):
+    """Config key log_level: 'full' (default) or 'normal'; -v always logs everything."""
+    level = cfg.get('log_level', 'full')
+    if level not in LOG_LEVELS:
+        log.warning("log_level %r is not one of %s: full is used", level, ', '.join(LOG_LEVELS))
+    _decode_log.normal = level == 'normal' and not verbose
+    log.addFilter(_decode_log)
+    if _decode_log.normal:
+        log.info("Log level: normal (no decoded text or FT8/FT4 decodes)")
+
+
 # live mode's link to the SparkGap server's process hub (process_link.ProcessLink); None otherwise.
 _link = None
 _config_path = None   # the config file SparkGap runs with, for the GUI status page
@@ -10452,9 +10488,11 @@ class SparkGap:
         return reply(True, "retuned to %s" % name)
 
     def _link_receivers(self):
-        """Each band's receiver as the server's link reports it, with its live bin count."""
+        """Each band's receiver as the server's link reports it, with its live bin count and decoded windows."""
+        half = self.cfg.get('sample_rate', 48_000) / 2000
         return [{'band': n, 'centre_khz': round(self._corrected_freq_khz(c / 1000.0), 3), 'rx': r,
-                 'bins': self._bins_of(k)}
+                 'bins': self._bins_of(k),
+                 'windows': sum(v for khz, v in list(_decode_log.windows.items()) if abs(khz - c / 1000.0) <= half)}
                 for k, (n, c, r) in enumerate(self._band_meta)]
 
     def _bins_of(self, k):
@@ -12474,6 +12512,7 @@ def main():
     if not os.path.exists(args.config):
         sys.exit(f"Config not found: {args.config}")
     config = load_config(args.config)
+    _select_log_level(config, args.verbose)
     global _config_path
     _config_path = os.path.abspath(args.config)
     if not config.get('callsign'):

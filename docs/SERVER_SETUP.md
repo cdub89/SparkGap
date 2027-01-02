@@ -116,10 +116,15 @@ not.
   refusals, radio state changes (`Server: radio Dallas reconnecting`), and
   every warning and error from each receiver, station and feeder
   (`Station Dallas: ...`, `Skimmer Dallas-2: ...`, `Feeder Dallas: ...`).
+  **System Log** on the Server card, set to Debug, adds the other messages of
+  the stations and feeders from then on; nothing restarts.
 - **A receiver's Details** in SparkGap Web: its packets, reconnects, and
   recent warnings and errors.
 - **Each process's own log**, in `logs/`: `<receiver>_<band>_<UTC>.log`,
-  `station_<radio>_<UTC>.log`, `rbn2_<radio>_<UTC>.log`.
+  `station_<radio>_<UTC>.log`, `rbn2_<radio>_<UTC>.log`. Each start begins a
+  new one. A receiver's is mostly decoded text; **Run Log** on the
+  Server card, set to Spots Only, leaves that out for every receiver there
+  (`log_level` `normal` in the config; Detailed is `full`).
 
 ## server.json
 
@@ -138,6 +143,7 @@ not.
 - `join_code`: written at first start. Five wrong codes from one address lock
   that address out for 10 minutes. The code also grants control: anyone with it
   can start, stop and retune the receivers.
+- `system_log`: `debug` or `default`, set by **System Log** on the Server card.
 - `tls_cert` and `tls_key` (optional): serve `https://` and `wss://`. Without
   them the page and the code cross the network unencrypted.
 

@@ -45,7 +45,8 @@ const HINTS = {
   validation: "Steps the reads a call needs (gate 3): permissive one fewer, aggressive one more than normal's 2, 3 or 5 by the call's pattern. Unset is normal, and RBN is told Normal.",
   network: "Whether other computers can open SparkGap Web on this server, each with the join code once. Off: only this machine. The connection is not encrypted without a certificate: use it on a home network or a VPN.",
   telnet: "The port each receiver serves its spots on, for an Aggregator or cluster to connect to. A change restarts the receiver if it runs.",
-  details: "This machine's setup and health in one report: copy it into a support request. It is also written to the server log and to logs/diagnostics_<time>.txt. No join code, passwords, paths or operator name.",
+  log_level: "Choose Detailed when tracing decoder issues.",
+  system_log: "Choose Debug when troubleshooting system issues.",
   downloads: "Files this machine downloads, as sparkgap.sh status lists them. A failed fetch keeps the previous copy; receivers read a new one at their next start. Check for updates compares each file's date on its server with the download; Refresh fetches them all now.",
   modes: "Decodes FT8, FT4 or RTTY beside CW (enable_ft8, enable_ft4, enable_rtty). FT8 and FT4 need decode_ft8 (make ft8); RTTY needs 192 kHz. Applying restarts the skimmer.",
   udp: "Sends this machine's FT8 and FT4 decodes as WSJT-X UDP messages (wsjtx_udp.py) to an Aggregator's UDP input or another WSJT-X program. One sender per machine; Off stops it.",
@@ -1944,8 +1945,9 @@ async function addReceiver(sv, rn) {
   const name = `${rn}-${d.channel}`;
   const k = pendKey(sv, addKey(rn));
   const seat = sv.link.seat || {}, flexMates = !addRoom(seat, rn).hpsdr && (seat.instances || []).some(i => i.radio === rn);
-  const node = flexMates ? Object.fromEntries([...OPTION_KEYS, "sample_rate"].filter(key => key in nodeBase(seat, rn)).map(key => [key, nodeBase(seat, rn)[key]])) : {};
-  const ok = await seatRequest(sv.link, "add", name, { ...node, ...(app.pending[k] || {}), band: d.band });
+  const node = flexMates ? Object.fromEntries([...OPTION_KEYS, "sample_rate", "log_level"].filter(key => key in nodeBase(seat, rn)).map(key => [key, nodeBase(seat, rn)[key]])) : {};
+  const level = (seat.instances || []).some(i => i.radio === rn) ? null : logLevel(sv);  // a new radio: the server's Run Log
+  const ok = await seatRequest(sv.link, "add", name, { ...node, ...(level ? { log_level: level } : {}), ...(app.pending[k] || {}), band: d.band });
   const hp = addRoom(sv.link.seat || {}, rn).hpsdr;  // an HPSDR receiver: its radio's process, its number
   if (ok) { app.addDraft = null; delete app.pending[k]; app.pick = hp ? { k: app.servers.indexOf(sv), kind: "rx", name: rn, rx: d.channel } : { k: app.servers.indexOf(sv), kind: "rx", name }; }
   renderSettings();
@@ -2108,10 +2110,11 @@ function receiverPaneHtml(k, sv, i, rxNum, part = "rx") {
   const facts = node ? statusTilesHtml({ ...shown, ...sum, ft8_spots: undefined, spots_hour: undefined, bins_peak: undefined }) : rr ? statusTilesHtml({ ...shown, spots: rr.spots, ft8_spots: rr.ft8_spots, calls: rr.calls, windows: rr.windows, bins: binsOf(rr), spots_hour: undefined, bins_peak: undefined },
     { label: all, ...sum }) : statusTilesHtml(shown);
   const state = busy ? `${busy}...` : run ? `running${where ? ` · ${where}` : ""}` : "stopped";
+  const reading = i.log_read !== null && i.log_read !== undefined ? ` · reading its log, ${i.log_read}%` : "";  // its counts are not whole yet
   const err = !run && i.last_error ? `<div class="small err">${esc(i.last_error)}</div>` : "";
   // laid out by the Node pane; its status boxes open with Details, as they are the skimmer's, not the node's
-  if (node) return { err, rows, entries: entries.replace("<!--facts-->", facts), state: state.split(" · ")[0], dot: busy ? "busy" : i.state };
-  const head = rr ? `${state.split(" · ")[0]} · ${rr.band}${rr.centre_khz ? ` ${Number(rr.centre_khz).toFixed(1)} kHz` : ""}${run && rr.spots !== null ? ` · ${spotsText(rr)}` : ""}` : state;
+  if (node) return { err, rows, entries: entries.replace("<!--facts-->", facts), state: state.split(" · ")[0] + reading, dot: busy ? "busy" : i.state };
+  const head = (rr ? `${state.split(" · ")[0]} · ${rr.band}${rr.centre_khz ? ` ${Number(rr.centre_khz).toFixed(1)} kHz` : ""}${run && rr.spots !== null ? ` · ${spotsText(rr)}` : ""}` : state) + reading;
   return `<div class="phead"><span class="ptitle">${esc(rr ? rr.name : i.name)}</span>${dot(busy ? "busy" : i.state)}<span class="muted">${esc(head)}</span></div>`
     + facts + err + `<div class="form">${rows.join("")}</div><div class="fentries">${entries}</div>`
     + (node || !i.radio || (radioOf(sv, i).type !== "flex" && !rr) ? "" : `<div class="fremove"><button class="btn small${pend.remove ? " pend" : ""}" ${at} data-value="${esc(JSON.stringify(rr ? rr.name : true))}" data-key="remove"${busy ? " disabled" : ""}>`
@@ -2367,10 +2370,10 @@ function downloadsHtml(seat, k) {
     + `<div class="dlist mono">${["file", "records", "downloaded", "location"].map(h => cell(h, "dlhead")).join("")}${rows}</div></section>`;
 }
 
-// the Server card's settings, pending until Apply: each receiver's telnet port, each radio's UDP sender
+// the Server card's settings, pending until Apply: each receiver's telnet port, each radio's UDP sender, the logging
 function cardPend(sv) {
   const all = app.cardPending || (app.cardPending = {});
-  return all[sv.address] || (all[sv.address] = { telnet: {}, udp: {}, web: {} });
+  return all[sv.address] || (all[sv.address] = { telnet: {}, udp: {}, web: {}, log: {} });
 }
 function cardPick(sv, part, name, key, value, saved) {  // picked back to what is saved: no longer pending
   const p = cardPend(sv)[part], one = p[name] || (p[name] = {});
@@ -2380,6 +2383,8 @@ function cardPick(sv, part, name, key, value, saved) {  // picked back to what i
 function cardPlan(sv) {
   const p = cardPend(sv);
   const what = [...Object.entries(p.telnet).map(([n, v]) => `${n} telnet port ${v.port}`),
+    ...(p.log.level ? [`Run Log ${RUN_LOG[p.log.level.to]} for ${logged(sv).map(i => i.name).join(", ")}`] : []),
+    ...(p.log.system ? [`System Log ${SYSTEM_LOG[p.log.system.to]}`] : []),
     ...Object.entries(p.udp).map(([n, v]) => `${n} UDP sender ${[v.on !== undefined ? (v.on === "true" ? "on" : "off") : "", v.to ? `to ${v.to}` : ""].filter(Boolean).join(", ")}`),
     ...(p.web.access ? [`network access ${p.web.access.on === "true" ? "on" : "off"}`] : [])].join("; ");
   return what && { what, warn: networkWarning(sv), apply: () => cardApply(sv), cancel: () => { delete app.cardPending[sv.address]; } };
@@ -2387,10 +2392,17 @@ function cardPlan(sv) {
 async function cardApply(sv) {  // each change in turn; one refused stops there and stays pending with the rest
   const p = cardPend(sv), files = (sv.link.seat && sv.link.seat.radio_files) || [];
   const refused = () => { renderSettings(); return false; };
-  for (const [name, v] of Object.entries(p.telnet)) {
-    const res = await sv.link.request("set", name, { telnet_port: Number(v.port) });
+  const level = (p.log.level || {}).to, relog = level ? logged(sv).filter(i => i.settings.log_level !== level).map(i => i.name) : [];
+  for (const name of new Set([...Object.keys(p.telnet), ...relog])) {  // both in one request: one restart
+    const res = await sv.link.request("set", name, { ...(p.telnet[name] ? { telnet_port: Number(p.telnet[name].port) } : {}), ...(relog.includes(name) ? { log_level: level } : {}) });
     if (!res.ok) return refused();
     delete p.telnet[name];
+  }
+  delete p.log.level;
+  if (p.log.system) {
+    const res = await sv.link.request("system_log", "system_log", { level: p.log.system.to });
+    if (!res.ok) return refused();
+    delete p.log.system;
   }
   for (const [radio, v] of Object.entries(p.udp)) {
     const r = files.find(f => f.name === radio) || {};
@@ -2405,6 +2417,36 @@ async function cardApply(sv) {  // each change in turn; one refused stops there 
   }
   renderSettings();
   return true;
+}
+
+// Run Log (log_level): one for every receiver on this server; null: they differ
+const RUN_LOG = { full: "Detailed", normal: "Spots Only" };
+const SYSTEM_LOG = { debug: "Debug", default: "Default" };  // the server's own log, shown below on the card
+const logged = sv => ((sv.link.seat || {}).instances || []).filter(i => "log_level" in (i.settings || {}));
+function logLevel(sv) {
+  const all = [...new Set(logged(sv).map(i => i.settings.log_level))];
+  return all.length === 1 ? all[0] : null;
+}
+function logLevelHtml(k, sv) {
+  const list = logged(sv);
+  if (!list.length) return "";
+  const pend = cardPend(sv).log.level, now = logLevel(sv), want = pend ? pend.to : now;
+  const seg = `<div class="seg${pend ? " pend" : ""}${list.some(i => i.busy) ? " off" : ""}">${Object.entries(RUN_LOG).map(([v, l]) =>
+    `<span data-act="cardlog" data-v="${v}" data-server="${k}"${v === want ? ' class="on"' : ""}>${l}</span>`).join("")}</div>`;
+  const note = pend ? "restarts the running receivers" : now ? HINTS.log_level : `differs: ${list.map(i => `${i.name} ${RUN_LOG[i.settings.log_level] || i.settings.log_level}`).join(", ")}`;
+  return `<div title="${esc(HINTS.log_level)}">${setupRow("Run Log", seg, esc(note))}</div>`;
+}
+function systemLogHtml(k, sv) {
+  const now = (sv.link.seat || {}).system_log;
+  if (!now) return "";  // an older server
+  const pend = cardPend(sv).log.system, want = pend ? pend.to : now;
+  const seg = `<div class="seg${pend ? " pend" : ""}">${Object.entries(SYSTEM_LOG).map(([v, l]) =>
+    `<span data-act="cardsyslog" data-v="${v}" data-server="${k}"${v === want ? ' class="on"' : ""}>${l}</span>`).join("")}</div>`;
+  return `<div title="${esc(HINTS.system_log)}">${setupRow("System Log", seg, esc(HINTS.system_log))}</div>`;
+}
+function loggingHtml(k, sv) {
+  const rows = logLevelHtml(k, sv) + systemLogHtml(k, sv);
+  return rows && `<section class="psection"><div class="psec"><span class="psectitle">Logging</span></div><div class="form">${rows}</div></section>`;
 }
 
 // Network access: whether other computers may open SparkGap Web; Apply changes it at once
@@ -2452,7 +2494,8 @@ const diagHtml = text => String(text).split("\n").map(l => /^(SparkGap diagnosti
 
 // Help's Diagnostics: the report from the server in use, in its own dialog with Copy (cdub89/SparkGap#73)
 function openDiagnostics() {
-  const sv = app.servers.find(x => x.link && x.link.state === "live") || app.servers.find(x => x.link);
+  const open = app.servers[(app.pick || {}).k];  // the server whose card or radio is open, else the first one connected
+  const sv = [open, ...app.servers].find(x => x && x.link && x.link.state === "live") || app.servers.find(x => x.link);
   $("diagModal").hidden = false; $("diagCopy").disabled = true; $("diagCopy").textContent = "Copy";
   $("diagText").textContent = ""; $("diagNote").textContent = sv ? "gathering..." : "no SparkGap server connected";
   app.diagText = "";
@@ -2462,15 +2505,6 @@ function openDiagnostics() {
     app.diagText = res.message || ""; $("diagText").innerHTML = diagHtml(app.diagText);
     $("diagNote").textContent = "also written to the server's logs folder"; $("diagCopy").disabled = false;
   });
-}
-
-// Details (cdub89/SparkGap#73): the setup and health report to copy into a support request
-function detailsHtml(k) {
-  const d = (app.details || {})[k], failed = (app.detailsError || {})[k];
-  return `<section class="psection"><div class="psec" title="${esc(HINTS.details)}"><span class="psectitle">Details</span><span class="grow"></span>`
-    + `<button class="btn small" data-act="details" data-server="${k}"${d === null ? " disabled" : ""}>${d === null ? "Gathering..." : "Show details"}</button>`
-    + (d ? `<button class="btn small" data-act="copydetails" data-server="${k}">Copy</button>` : "") + `</div>`
-    + (failed ? `<div class="small err">${esc(failed)}</div>` : d ? `<pre class="console mono diagtext">${diagHtml(d)}</pre>` : "") + `</section>`;
 }
 
 function serverPaneHtml(k, sv) {
@@ -2485,8 +2519,8 @@ function serverPaneHtml(k, sv) {
     + sec(addRadioHtml(k, sv))
     + telnetHtml(k, sv)
     + udpHtml(k, sv)
+    + loggingHtml(k, sv)
     + downloadsHtml(a.seat, k)
-    + detailsHtml(k)
     + sec(`<div class="psec"><span class="psectitle">Log</span><span class="grow"></span><button class="btn small" data-act="copylog" data-log="r${k}">Copy</button></div><div class="console mono" tabindex="0" data-console="r${k}">${lines || '<div class="cl faint">nothing logged yet</div>'}</div>`);
 }
 
@@ -3102,26 +3136,14 @@ function bindInput() {
       copyText(text).then(ok => { cl.textContent = ok ? "Copied" : "Copy failed"; setTimeout(() => { cl.textContent = "Copy"; }, 1500); });
       return;
     }
-    const cp = e.target.closest('[data-act="cardudp"], [data-act="cardnetwork"]');
+    const cp = e.target.closest('[data-act="cardudp"], [data-act="cardnetwork"], [data-act="cardlog"], [data-act="cardsyslog"]');
     if (cp) {
       const sv = app.servers[Number(cp.dataset.server)];
       if (!sv || !sv.link || cp.closest(".seg.off")) return;
       if (cp.dataset.act === "cardnetwork") cardPick(sv, "web", "access", "on", cp.dataset.v, String(!!((sv.link.seat || {}).web || {}).network));
+      else if (cp.dataset.act === "cardlog") cardPick(sv, "log", "level", "to", cp.dataset.v, String(logLevel(sv)));
+      else if (cp.dataset.act === "cardsyslog") cardPick(sv, "log", "system", "to", cp.dataset.v, String((sv.link.seat || {}).system_log));
       else cardPick(sv, "udp", cp.dataset.radio, "on", cp.dataset.v, String(!!(radioFileOf(sv, cp.dataset.radio) || {}).udp_sender));
-      renderSettings();
-      return;
-    }
-    const dt = e.target.closest('[data-act="details"], [data-act="copydetails"]');
-    if (dt) {
-      const k = Number(dt.dataset.server), sv = app.servers[k], all = app.details || (app.details = {});
-      if (dt.dataset.act === "copydetails") { copyText(all[k] || "").then(ok => { dt.textContent = ok ? "Copied" : "Copy failed"; }); return; }
-      if (!sv || !sv.link) return;
-      const errs = app.detailsError || (app.detailsError = {});
-      all[k] = null; delete errs[k];   // gathering
-      sv.link.request("details", "details").then(res => {   // a failure is shown, never copied as a report
-        if (res.ok) all[k] = res.message || ""; else { delete all[k]; errs[k] = res.error || "refused"; }
-        renderSettings();
-      });
       renderSettings();
       return;
     }

@@ -129,6 +129,11 @@ def _uptime(started: float | None, now: float) -> str:
     return f"up {s // 3600}h {s % 3600 // 60}m" if s >= 3600 else f"up {s // 60}m {s % 60}s"
 
 
+def reading(i: dict[str, Any]) -> str:
+    """The server still reads a long log: its counts are not whole yet."""
+    return f"reading its log, {i['log_read']}%" if i.get("log_read") is not None else ""
+
+
 def receiver_lines(i: dict[str, Any], now: float, rr: dict[str, Any] | None = None) -> list[str]:
     """One receiver: its state line, then its detail; rr, one receiver of an HPSDR radio (the
     detail is its radio's process, shared by all its receivers)."""
@@ -146,6 +151,7 @@ def receiver_lines(i: dict[str, Any], now: float, rr: dict[str, Any] | None = No
             head += [f"cpu {i['cpu']}%"]
         if i.get("rss_mb") is not None:
             head += [f"{i['rss_mb']} MB"]
+    head += [reading(i)]
     out = ["  " + ", ".join(x for x in head if x)]
     out.append(f"    Spots: {spots_text(i, i.get('spots', 0))}, errors {i.get('errors', 0)}, warnings "
                f"{i.get('warnings', 0)}, reconnects {i.get('reconnects', 0)}, telnet "
@@ -207,6 +213,9 @@ def receiver_row(i: dict[str, Any], now: float, paint: Paint) -> tuple[list[str]
     if rec:  # recording IQ: said beside the state, as the web's receiver card does
         plain[1] += ", rec"
         shown_state += ", " + paint("rec", "33")
+    if text := reading(i):
+        plain[1] += f", {text}"
+        shown_state += f", {text}"
     shown = [paint(i["name"], "1"), shown_state,
              *plain[2:5], paint.count(err, "31"), paint.count(warn, "33"), *plain[7:]]
     return plain, shown

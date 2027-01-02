@@ -4,6 +4,8 @@ import asyncio
 import json
 import socket
 import stat
+import subprocess
+import sys
 import threading
 import time
 import types
@@ -223,6 +225,15 @@ def test_a_setting_off_the_list_is_refused(server: Server) -> None:
     ws.send(OP_TEXT, json.dumps(msg).encode())
     r = _result(ws, 3)
     assert not r["ok"] and "cannot be changed" in r["error"]
+
+
+def test_the_log_level_is_set_through_the_server(server: Server) -> None:
+    ws = _ws(server)
+    _ask(ws, 1, "set", "dallas1", log_level="normal")
+    assert _result(ws, 1)["ok"]
+    assert server.seat.config(server.seat.instance("dallas1"))["log_level"] == "normal"
+    _ask(ws, 2, "set", "dallas1", log_level="quiet")
+    assert "log_level must be one of" in _result(ws, 2)["error"]
 
 
 def test_a_copys_feed_is_passed_through_with_its_own_code(server: Server, seat: Seat) -> None:  # noqa: F811
@@ -845,6 +856,26 @@ def test_details_come_back_to_who_asked_and_go_to_logs(server: Server, seat: Sea
     assert len(files) == 1 and files[0].read_text() == r["message"]
 
 
+def test_details_read_the_logs_off_the_event_loop(server: Server, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A long log's piece would hold up every page and receiver; a failure is still answered."""
+    ws, on = _ws(server), []
+
+    def snapshot() -> dict:
+        try:
+            asyncio.get_running_loop()
+            on.append("loop")
+        except RuntimeError:
+            on.append("thread")
+        raise OSError("no logs")
+
+    ws.json("seat")
+    monkeypatch.setattr(server, "_snapshot", snapshot)
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": 9, "cmd": "details"}).encode())
+    r = _result(ws, 9)
+    assert not r["ok"] and "could not be gathered" in r["error"] and set(on) == {"thread"}
+    assert not server.details_busy
+
+
 def test_a_second_details_request_waits_its_turn(server: Server) -> None:  # noqa: F811
     """Codex on #73: one report at a time; a request while one is gathered is told so."""
     server.details_busy = True
@@ -993,3 +1024,59 @@ def test_asking_without_a_code_is_not_a_wrong_try(server: Server) -> None:
         op, data = _ws(server, code="").frame()
         assert op == OP_CLOSE and int.from_bytes(data[:2], "big") == 4401
     assert _ws(server).json("hello")["server"] is True
+
+
+STATION = """
+import logging, sys, time
+from process_link import ProcessLink
+logging.basicConfig(level=logging.INFO)
+link = ProcessLink(sys.argv[1], "Lake", port=int(sys.argv[2])).start()
+while True:
+    time.sleep(0.05)
+    logging.getLogger("sparkgap.flex").info("[Flex] >>> C1|info")
+"""
+
+
+def _system_log(ws: WS, rid: int, level: object) -> dict:
+    ws.send(OP_TEXT, json.dumps({"type": "server", "id": rid, "cmd": "system_log",
+                                 "settings": {"level": level}}).encode())
+    return _result(ws, rid)
+
+
+def _heard(server: Server, line: str) -> bool:
+    return any(x["msg"] == line for x in list(server.log_ring.lines))
+
+
+@pytest.mark.parametrize("role, reaches", [("station", True), ("feeder", True), ("skimmer", False)])
+def test_system_log_debug_adds_the_stations_and_feeders_messages(server: Server, role: str, reaches: bool) -> None:
+    path, line = _settings(server.seat.root), f"{role.capitalize()} Lake: [Flex] >>> C1|info"
+    ws = _ws(server)
+    assert ws.json("seat")["system_log"] == "default"
+    with subprocess.Popen([sys.executable, "-c", STATION, role, str(server.port)],  # its own process, as it runs
+                          cwd=Path(__file__).parent.parent, stderr=subprocess.DEVNULL) as p:
+        try:
+            wait_for(lambda: (role, "Lake") in server.procs)
+            time.sleep(0.3)
+            assert not _heard(server, line)
+            assert _system_log(ws, 1, "debug")["ok"]
+            assert json.loads(path.read_text()) == {"port": 0, "join_code": CODE, "system_log": "debug"}
+            if reaches:
+                wait_for(lambda: _heard(server, line))
+                server.procs[(role, "Lake")].writer.close()  # linked again: told again
+                server.log_ring.lines.clear()
+                wait_for(lambda: _heard(server, line), 15)
+            else:
+                time.sleep(0.5)
+                assert not _heard(server, line)
+            assert _system_log(ws, 2, "default")["ok"]
+            time.sleep(0.3)
+            server.log_ring.lines.clear()
+            time.sleep(0.3)
+            assert not _heard(server, line)
+        finally:
+            p.kill()
+
+
+def test_system_log_takes_its_two_levels_and_is_read_at_start(server: Server, seat: Seat) -> None:  # noqa: F811
+    assert "must be one of: default, debug" in _system_log(_ws(server), 1, "full")["error"]
+    assert Server(seat.root, {"join_code": CODE, "system_log": "debug"}).system_log == "debug"

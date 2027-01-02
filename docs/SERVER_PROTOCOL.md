@@ -76,6 +76,8 @@ one address lock it out for 10 minutes (close 4429).
   `discovering`), else null.
 - `feed_port`: the port this run of the copy got, null while stopped.
 - `last_error`: the last error in a stopped copy's log.
+- `log_read`: null, or while the server still reads a long log (a piece every
+  2 s, after the server starts) the percent read: the counts are not whole yet.
 - `stations`: the Flex station of each radio the instances use. `state` is the
   process, `running` or `stopped`. The rest is what the station reports (on
   each heartbeat and as a recovery starts), absent until its first report:
@@ -136,6 +138,9 @@ connected`).
   network address `network_off`, with the `url` that still opens, and closes it
   a second later. `seat` gives it as `web`:
   `network` and `urls` (the page's addresses).
+- `system_log` (no `name`, `settings`: `level`): System Log, `default` or `debug`,
+  at once and kept in `server.json`; `seat` gives it as `system_log`. With
+  `debug` the stations' and feeders' other messages reach the `log` too.
 - `seat` also has `steps`, what a start under way is doing (`name`, `text` and
   `s`, the seconds it has been at it), `work`, the operation under way (`id`,
   `name` and every step so far), or null, and `last`, how the last operation ended
@@ -173,7 +178,8 @@ connected`).
   receiver's bandwidth; refused for an RTP receiver, whose source sets it;
   48000 is taken but not offered; a running copy that does not start with it
   gets its earlier settings back and is started again, and the result is an
-  error that says so). Anything else is refused and nothing
+  error that says so), and `log_level` (`full` or `normal`).
+  Anything else is refused and nothing
   is written: the Gated Rule's tuning, `spot_rule_strongest_db` and
   `itila2_snr_decoder` are config keys.
 - A running copy given the band alone is changed live: the server writes the
@@ -232,12 +238,16 @@ running when the server is away and links again when it is back
 - `{"type": "log", "level": "WARNING", "msg": "..."}`: from the process for each
   log line at WARNING or worse, cut at 400 characters and dropped while the
   server is away. The server logs it as `<Role> <name>: <msg>`.
+- `{"type": "system_log", "level": "debug"}`: from the server to a station or a
+  feeder, as it links and when System Log changes. With `debug` the process
+  sends its INFO lines too; `default` is WARNING or worse.
 - `{"type": "command", "id": "...", "cmd": "stop", "args": {}}`: from the
   server; the process answers `{"type": "result", "id": "...", "ok": true,
   "message": "..."}` (or `"error"` when `ok` is false).
 
 A skimmer (a live `sparkgap.py`) sends `state`, `feed_port`, `telnet_port`,
-`spots`, `cpu`, `rss_mb` and `receivers` (each `band`, `centre_khz`, `rx`) and
+`spots`, `cpu`, `rss_mb` and `receivers` (each `band`, `centre_khz`, `rx`, `bins`,
+`windows`) and
 takes `stop` and `note` (text for its log: who asked for what is about to
 happen). An instance whose skimmer is linked shows `linked: true`, `state:
 running` and the link's `feed_port` and `receivers`. A station's link status is

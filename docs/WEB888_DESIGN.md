@@ -166,8 +166,8 @@ change, no station.
   means the Flex station a receiver needs, so none starts for HPSDR.
 - An HPSDR receiver of a radio file takes `sdr_ip` from that file.
 - Each receiver's band, spots, calls and windows from the log (its
-  `SparkGap LIVE` and spot lines), running or stopped; its open bins from the
-  skimmer link, sent every 2 s.
+  `SparkGap LIVE` and spot lines), running or stopped; its open bins, and its
+  windows while it runs, from the skimmer link, sent every 2 s.
 - A band change for one receiver (`rx_bands`) rewrites that entry and restarts
   the radio's process.
 - Add: the next receiver and a band; the first creates the process from

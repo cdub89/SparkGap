@@ -52,6 +52,9 @@ SPOT_RE = re.compile(r"SPOT:")
 FT8_MODES = ("FT8", "FT4")  # a spot line's mode, after its dB: "*** SPOT: 3573.3 W4VPK +10 dB FT8 [CQ W4VPK FM02] ***"
 LIVE_RE = re.compile(r"SparkGap LIVE: (\S+) \(([\d.]+) kHz\) rx(\d+)")  # one receiver's band and centre
 RAW_RE = re.compile(r"ITILA raw ([\d.]+) kHz")  # one decoded window, at its frequency
+LOG_NORMAL = " INFO Log level: normal"  # sparkgap.py's log_level: a log without the decoded windows
+LOG_PIECE = 1_048_576  # bytes read from a log at a time
+LOG_READ_MAX = 16 * LOG_PIECE  # and from all the logs in one pass: 0.5 s on a Pi 5 (632 MB took 19.5 s)
 NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,31}$")
 RECEIVER_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*)-([1-9])$")  # <radio>-<DAX-IQ channel>
 PORT_KEYS = ("flex_udp_port", "telnet_port", "telnet_local_port")
@@ -88,6 +91,7 @@ OPTION_FLAGS = (
 OPTION_CHOICES: dict[str, tuple[Any, ...]] = {
     "itila_window_sec": (60, 30, 20, 10),
     "sample_rate": (96_000, 192_000),  # the receiver's bandwidth, one for a radio's receivers (cdub89/SparkGap#96 N2)
+    "log_level": ("full", "normal"),  # normal: no decoded text in the log (sparkgap.py)
 }
 # not offered, but a config holding one may still be sent back: earlier windows, and 48 kHz (38 kHz of a band)
 KEPT_CHOICES: dict[str, tuple[Any, ...]] = {"itila_window_sec": (15, 7.5), "sample_rate": (48_000,)}
@@ -105,7 +109,7 @@ UDP_RETRY_S = 60.0  # a sender that died is started again no sooner than this
 UDP_RETRY_MAX_S = 3600.0  # each failed start doubles the wait, up to this
 UDP_HOST_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}$")  # a host name or IPv4 address
 RULE_FILES = {"spot_rule_bad_calls": "BadCalls.txt", "spot_rule_notched_freqs": "NotchedFreqs.txt"}
-OPTION_DEFAULTS: dict[str, Any] = {"itila_window_sec": 60, "sample_rate": 48_000}  # where the key is read
+OPTION_DEFAULTS: dict[str, Any] = {"itila_window_sec": 60, "sample_rate": 48_000, "log_level": "full"}  # where the key is read
 # a Flex copy's receive path: setting -> (the copy's live key, its config key).  SparkGap follows
 # the radio: a running copy changes it live; the config keys are the operator's startup values
 RX_SETTINGS = {
@@ -122,16 +126,18 @@ IQ_TRIMMED_RE = re.compile(r"IQ trimmed before scanner: ([\d.]+s)")
 
 @dataclass
 class LogStats:
-    """Counts from one log, read on from where the last call stopped: logs reach tens of MB."""
+    """Counts from one log, read on from where the last call stopped: logs reach hundreds of MB."""
 
     offset: int = 0
-    partial: str = ""
+    size: int = 0  # the log's, at the last read
+    partial: bytes = b""
     spots: Counter[str] = field(default_factory=Counter)
     ft8_spots: int = 0  # FT8 and FT4 spot lines, out of spots, spot_khz and spot_calls (cdub89/SparkGap#72)
     ft8_khz: Counter[int] = field(default_factory=Counter)  # those by kHz: an HPSDR receiver's own
     spot_khz: Counter[int] = field(default_factory=Counter)  # spots by kHz: an HPSDR receiver's own
     spot_calls: set[tuple[int, str]] = field(default_factory=set)  # (kHz, call): its calls
     raw_khz: Counter[int] = field(default_factory=Counter)  # decoded windows by kHz: its windows
+    normal: bool = False  # log_level normal: no windows to count here
     live: dict[int, tuple[str, float]] = field(default_factory=dict)  # receiver index -> band, centre kHz
     errors: list[str] = field(default_factory=list)
     n_errors: int = 0
@@ -141,16 +147,23 @@ class LogStats:
     feed_failed: bool = False
     iq_trimmed: str | None = None
 
-    def update(self, log: Path) -> None:
+    @property
+    def behind(self) -> bool:
+        return self.offset < self.size
+
+    def update(self, log: Path, most: int = -1) -> int:
+        """Count the next most bytes (-1: all the rest); how many were read."""
         try:
             with open(log, "rb") as f:
+                self.size = os.fstat(f.fileno()).st_size
                 f.seek(self.offset)
-                chunk = f.read()
+                chunk = f.read(most)
         except OSError:
-            return
+            self.size = 0
+            return 0
         self.offset += len(chunk)
-        *lines, self.partial = (self.partial + chunk.decode(errors="replace")).split("\n")
-        for line in lines:
+        done, _, self.partial = (self.partial + chunk).rpartition(b"\n")  # whole lines: no character is cut
+        for line in done.decode(errors="replace").split("\n"):
             if SPOT_RE.search(line) and len(line.split()) > 8 and line.split()[8] in FT8_MODES:
                 self.ft8_spots += 1
                 with contextlib.suppress(ValueError):
@@ -168,6 +181,8 @@ class LogStats:
             elif ERROR_RE.match(line):
                 self.errors = (self.errors + [line])[-ERRORS_KEPT:]
                 self.n_errors += 1
+            elif LOG_NORMAL in line:
+                self.normal = True
             if " WARNING " in line:
                 self.warnings += 1
             if "connecting again" in line:
@@ -178,6 +193,7 @@ class LogStats:
                 self.feed_failed = True
             if m := IQ_TRIMMED_RE.search(line):
                 self.iq_trimmed = m.group(1)
+        return len(chunk)
 
 
 def station_view(radio: str, running: bool, health: dict[str, Any] | None) -> dict[str, Any]:
@@ -603,7 +619,11 @@ class Seat:
         number can be reused, and a stop must never signal some other process."""
         try:
             pid = int(pidfile.read_text().strip())
-            argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            for _ in range(5):  # empty for an instant while a start execs: look again
+                if line := Path(f"/proc/{pid}/cmdline").read_bytes():
+                    break
+                time.sleep(0.001)
+            argv = line.split(b"\0")
         except (OSError, ValueError):
             return None
         return pid if any(Path(a.decode(errors="replace")).name == program for a in argv) else None
@@ -1715,18 +1735,36 @@ class Seat:
 
     # ---- status ----
 
-    def status(self, i: Instance) -> dict[str, Any]:
-        with self._stats_lock:  # a log's counts are read on from where the last call stopped
-            return self._status(i)
+    def read_logs(self) -> bool:
+        """Read every receiver's log on, one bounded pass; True while one has more."""
+        return self._read_logs([self.newest_log(i.name) for i in self.instances()])
 
-    def _status(self, i: Instance) -> dict[str, Any]:
+    def _read_logs(self, logs: list[Path | None]) -> bool:
+        """A piece of each log in turn, LOG_READ_MAX in all: a long one catches up over the next passes,
+        and every log's start (its feed port, its receivers) is read in the first."""
+        with self._stats_lock:  # a log's counts are read on from where the last call stopped
+            todo = {log: self._stats.setdefault(log, LogStats()) for log in logs if log}
+            left = LOG_READ_MAX
+            while todo and left > 0:
+                for log, stats in list(todo.items()):
+                    left -= stats.update(log, LOG_PIECE)
+                    if not stats.behind:
+                        del todo[log]
+            self._stats = {k: v for k, v in self._stats.items() if k.exists()}
+            return bool(todo)
+
+    def status(self, i: Instance) -> dict[str, Any]:
+        log = self.newest_log(i.name)
+        self._read_logs([log])
+        return self._status(i, log)
+
+    def _status(self, i: Instance, log: Path | None) -> dict[str, Any]:
+        with self._stats_lock:
+            return self._status_of(i, log, self._stats.get(log, LogStats()) if log else LogStats())
+
+    def _status_of(self, i: Instance, log: Path | None, stats: LogStats) -> dict[str, Any]:
         cfg = self.config(i)
         pid = self.pid(i.name)
-        log = self.newest_log(i.name)
-        stats = self._stats.setdefault(log, LogStats()) if log else LogStats()
-        if log:
-            stats.update(log)
-            self._stats = {k: v for k, v in self._stats.items() if k.exists()}
         feed = cfg.get("gui_feed") if isinstance(cfg.get("gui_feed"), dict) else None
         # the port this run got, from its log: a configured port can be taken (the server's 7320)
         port = stats.feed_port if pid and feed and not stats.feed_failed else None
@@ -1748,10 +1786,11 @@ class Seat:
             **({"ft8_spots": stats.ft8_spots} if ftx_on(cfg) else {}),
             "top_calls": stats.spots.most_common(TOP_CALLS),
             "errors": stats.n_errors,
-            "last_error": errors[-1] if errors and not pid else None,
+            "last_error": errors[-1] if errors and not pid and not stats.behind else None,
             "warnings": stats.warnings,
             "reconnects": stats.reconnects,
             "log": log.name if log else None,
+            "log_read": 100 * stats.offset // stats.size if stats.behind else None,  # %, while the counts catch up
             "started": proc_started(pid) if pid else None,
             "build": self.build(i.code),
             "iq_trimmed": stats.iq_trimmed if pid else None,
@@ -1784,7 +1823,7 @@ class Seat:
                         **({"ft8_spots": sum(c for k, c in stats.ft8_khz.items() if near(k)) if near else None}
                            if ftx_on(cfg) else {}),
                         "calls": len({c for k, c in stats.spot_calls if near(k)}) if near else None,
-                        "windows": sum(c for k, c in stats.raw_khz.items() if near(k)) if near else None})
+                        "windows": sum(c for k, c in stats.raw_khz.items() if near(k)) if near and not stats.normal else None})
         return out
 
     @staticmethod
@@ -1885,8 +1924,10 @@ class Seat:
         instances = self.instances()
         stations = sorted({r for i in instances if (r := self.radio(i))})
         nodes = {self.feeder_name(i): i for i in instances if self.radio_file(i)}
+        logs = [self.newest_log(i.name) for i in instances]
+        self._read_logs(logs)
         return {
-            "instances": [self.status(i) for i in instances],
+            "instances": [self._status(i, log) for i, log in zip(instances, logs, strict=True)],
             "stations": [self.station_status(r) for r in stations],
             "radios": [self.radio_view(i) for _, i in sorted(nodes.items())],
             "radio_files": radios.radio_files(self.root / "config"),  # every radio, for setup
