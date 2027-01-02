@@ -1946,7 +1946,8 @@ async function addReceiver(sv, rn) {
   const k = pendKey(sv, addKey(rn));
   const seat = sv.link.seat || {}, flexMates = !addRoom(seat, rn).hpsdr && (seat.instances || []).some(i => i.radio === rn);
   const node = flexMates ? Object.fromEntries([...OPTION_KEYS, "sample_rate", "log_level"].filter(key => key in nodeBase(seat, rn)).map(key => [key, nodeBase(seat, rn)[key]])) : {};
-  const ok = await seatRequest(sv.link, "add", name, { ...node, ...(app.pending[k] || {}), band: d.band });
+  const level = (seat.instances || []).some(i => i.radio === rn) ? null : logLevel(sv);  // a new radio: the server's Run Log
+  const ok = await seatRequest(sv.link, "add", name, { ...node, ...(level ? { log_level: level } : {}), ...(app.pending[k] || {}), band: d.band });
   const hp = addRoom(sv.link.seat || {}, rn).hpsdr;  // an HPSDR receiver: its radio's process, its number
   if (ok) { app.addDraft = null; delete app.pending[k]; app.pick = hp ? { k: app.servers.indexOf(sv), kind: "rx", name: rn, rx: d.channel } : { k: app.servers.indexOf(sv), kind: "rx", name }; }
   renderSettings();

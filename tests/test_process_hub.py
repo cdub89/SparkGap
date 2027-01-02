@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 
+import process_link
 from process_link import ProcessLink
 from seat import Seat, SeatError, write_config
 from sparkgap_server import Server
@@ -546,3 +547,21 @@ def test_a_feeder_is_not_started_for_an_aggregator_node(
         assert got == "rbn feeder not started: rbn_mode is aggregator" and not spawned
     finally:
         skimmer.close()
+
+
+def test_no_log_line_is_sent_before_the_hello(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The server drops a link that does not start with the hello: until it is sent, a line logged is not."""
+    link, ready = ProcessLink("station", "Lake"), []
+
+    def frame(_op: int, payload: bytes) -> bytes:
+        ready.append((json.loads(payload)["type"], link._sock is not None))
+        return b""
+
+    monkeypatch.setattr(process_link, "client_frame", frame)
+    ours, theirs = socket.socketpair()
+    monkeypatch.setattr(process_link.socket, "create_connection", lambda *_a, **_k: ours)
+    theirs.sendall(b"HTTP/1.1 101 x\r\n\r\n")
+    theirs.shutdown(socket.SHUT_WR)
+    with theirs, pytest.raises(EOFError):
+        link._session()
+    assert ready == [("hello", False)]

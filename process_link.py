@@ -161,15 +161,15 @@ class ProcessLink:
             while f.readline() not in (b"\r\n", b""):
                 pass
             s.settimeout(None)  # the server pings; a dead one closes the socket
-            with self._lock:
-                self._sock = s
             hello = {"type": "hello", "role": self.role, "name": self.name,
                      "pid": os.getpid(), "pgid": os.getpgid(0)}
-            self._send(hello)
+            self._debug(False)  # until the server says so
+            s.sendall(client_frame(OP_TEXT, json.dumps(hello).encode()))  # before any log line: the server takes it first
+            with self._lock:
+                self._sock = s
             if self._status:
                 self._send({**self._status, "type": "status"})
             self.connected.set()
-            self._debug(False)  # until the server says so
             log.info("Link: %s %s registered with the server on port %d", self.role, self.name,
                      self.port)
             while not self._stop.is_set():
