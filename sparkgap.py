@@ -62,7 +62,7 @@ _mqtt_pub_init_failed = False
 # GUI feed (feed_server.FeedServer) when the gui_feed config block is set; None otherwise.
 _gui_feed = None
 # the log lines log_level normal leaves out, by their format: decoded text and FT8/FT4 decodes ("%s %s p%d: ")
-DECODE_LINES = ('ITILA raw ', 'ITILA window ', 'ITILA cost-gate ', 'DCW4 raw ', 'DCW4 word ', 'RTTY %s @ ', '%s %s p%d: ')
+DECODE_LINES = ('ITILA raw ', 'ITILA scan ', 'ITILA window ', 'ITILA cost-gate ', 'DCW4 raw ', 'DCW4 word ', 'RTTY %s @ ', '%s %s p%d: ')
 LOG_LEVELS = ('full', 'normal')
 
 

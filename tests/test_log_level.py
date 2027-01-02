@@ -15,6 +15,7 @@ import sparkgap
 DECODES = (
     ("ITILA raw %.1f kHz cost=%.2f%s%s: %r", 7030.1, 0.4, "", "", "CQ K1ABC"),
     ("ITILA raw %.1f kHz bf=%.2f t=%.2f-%.2f%s: %r", 7030.2, 9.0, 0.1, 0.4, "", "CQ"),
+    ("ITILA scan %.1f kHz: %s %d WPM (raw: %s)", 7030.2, "K1ABC", 22, "CQ K1ABC"),
     ("ITILA cost-gate %.1f kHz: dropped raw (cost=%.2f > %.2f)", 7030.1, 999.0, 100.0),
     ("DCW4 raw %.1f kHz%s: %r", 7030.1, "", "CQ K1ABC"),
     ("DCW4 word %.2f kHz t0=%.2f t1=%.2f lag=%.1f lvl=%s wpm=%s: %r", 7030.1, 1, 2, 3, 4, 5, "CQ"),

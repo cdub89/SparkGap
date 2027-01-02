@@ -477,7 +477,7 @@ class Server:
                 "work": {**work, "steps": list(self.seat.trail)} if (work := self.work) else None,
                 "last": self.last,
                 "system_log": self.system_log,
-                "busy_radio": {k: v for k, v in self.busy.items() if k in RADIO_COMMANDS}}
+                "busy_radio": {k: v for k, v in list(self.busy.items()) if k in RADIO_COMMANDS}}
 
     # ---- connections ----
 
