@@ -29,6 +29,7 @@ const UDP_TO = "127.0.0.1:2237";  // the UDP sender's default: an Aggregator on 
 const MODE_KEYS = [["enable_ft8", "FT8"], ["enable_ft4", "FT4"], ["enable_rtty", "RTTY"]];  // the digital modes, on or off
 const OPTION_HINTS = {
   decoder: "itila2 is the default production decoder; itila3 runs the isolated streaming coherent Bayesian chain (libitila3_scanner.so).",
+  chorus: "Runs DeepCW alongside the decoder and combines their spots.",
   afc: "Each signal's decoder follows its tone as it drifts.",
   itila_window_sec: "How much audio each decoded window holds; shorter shows text sooner and costs more CPU.",
   spot_rule_bad_calls: "Never spots a call listed in BadCalls.txt.",
@@ -39,6 +40,7 @@ const OPTION_HINTS = {
 const HINTS = {
   bandwidth: "How much of the band each receiver takes in (sample_rate), one setting for all the radio's receivers. 96 kHz takes half the data from the radio; RTTY needs 192 kHz. Applying restarts the running receivers.",
   decoder: "CW decoder chain (cw_decoder). itila2 is the default; itila3 runs the experimental streaming coherent Bayesian decoder in libitila3_scanner.so with direct live signal tap. Applying restarts the skimmer.",
+  chorus: "Runs DeepCW, a neural network, beside the CW decoder picked and combines their spots (docs/DEEPCW.md). A call only DeepCW reads waits until the decoder or a second check agrees. Applying restarts the skimmer.",
   window: "How much signal each decoded window holds (itila_window_sec). Shorter windows show text sooner but fit each signal's timing on less of it and cost more CPU. Experimental: 30 and 60 s are measured, 20 and 10 s untried. Applying restarts the skimmer.",
   record: "Saves the raw signal to disk for replay; needs 5 GB free. Starts and stops in place, for every running receiver of the Node, and is off after a restart. A Web-888 records every band: it starts at once, its files appear at the next minute, and it stops at the next minute; it keeps recording across a restart while its RECORD file is there.",
   afc: "Each signal's decoder follows its keyed tone, which helps weak and slightly off-tune signals (itila2_afc). Applying restarts the skimmer.",
@@ -1809,6 +1811,8 @@ function decoderOptions(at, st, pend) {
   const valid = st.validation || "off", win = st.itila_window_sec === undefined || st.itila_window_sec === null ? 60 : st.itila_window_sec;
   const dec = st.decoder || "itila2";
   const gatesOnly = dec === "itila3";
+  const noChorus = (st.chorus_with || []).includes(dec) ? "" : dec === "itila2" ? "needs DeepCW: make native with libglib2.0-dev" : `not available with ${dec} yet`;
+  const chorus = !noChorus && !!st.chorus;  // the decoder and DeepCW together
   const gates = gatesOnly || st.spot_rule === "gates", files = st.rule_files || {};
   const filters = gates ? DECODER_OPTIONS : [];  // the Aggregator's filters: only the Gated Rule reads them
   const ons = filters.filter(([key]) => !!st[key]).length;
@@ -1831,6 +1835,8 @@ function decoderOptions(at, st, pend) {
       + `<span class="fnote">${esc(why && !on ? why : on ? goes[key] : "")}</span>`));
   });
   const decRows = [hinted(HINTS.decoder, row("CW decoder", choose("decoder", decs.map(d => [d, decName(d)]), dec))) + short("decoder"),
+    ...("chorus" in st ? [hinted(HINTS.chorus, row("Chorus", choose("chorus", [[false, "disabled"], [true, "enabled"]], chorus, noChorus)
+      + `<span class="fnote">${esc(noChorus)}</span>`)) + short("chorus")] : []),
     hinted(HINTS.validation, row("Call validation", choose("validation", VALIDATION.filter(v => v !== "off").map(v => [v, v]), valid === "off" ? "normal" : valid))),
     hinted(HINTS.call_source, row("Known call list", choose("call_source", CALL_SOURCES, st.call_source ?? null))),
     ...(gatesOnly ? [] : [
@@ -1841,7 +1847,7 @@ function decoderOptions(at, st, pend) {
       choose(key, [[false, "off"], [true, "on"]], !!st[key])}</span></div>` + short(key) + where(key)),
     `<div class="frow"><span class="flabel muted">Digital modes</span><span></span></div>`, ...modeRows];
   const modes = MODE_KEYS.filter(([key]) => st[key]).map(([, l]) => l);
-  const summary = `${dec !== "itila2" ? `${dec} · ` : ""}${gates ? "Gated Rule" : "No spot rule"}${modes.length ? ` · ${modes.join(", ")}` : ""}${gatesOnly ? "" : ` · ${win} s windows`} · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
+  const summary = `${dec !== "itila2" ? `${dec} · ` : ""}${chorus ? "Chorus · " : ""}${gates ? "Gated Rule" : "No spot rule"}${modes.length ? ` · ${modes.join(", ")}` : ""}${gatesOnly ? "" : ` · ${win} s windows`} · validation ${valid === "off" ? "normal" : valid}${gates ? ` · ${ons} of ${filters.length} filters on` : ""}`;
   return { decRows, win, valid, ons, choose, summary };
 }
 
@@ -2124,7 +2130,7 @@ const RADIO_TYPES = [["flex", "FlexRadio"], ["hpsdr", "HPSDR (Web-888)"]];  // r
 // The same steps as sparkgap.sh setup, run by the server (discover, node, rename, remove_radio).
 const TYPE_NAMES = { flex: "FlexRadio", hpsdr: "HPSDR" };
 const LINK_WORDS = { up: "connected", down: "not connected", wait: "reconnecting", first: "connecting" };
-const OPTION_KEYS = ["decoder", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k), ...MODE_KEYS.map(([k]) => k)];
+const OPTION_KEYS = ["decoder", "chorus", "validation", "call_source", "itila_window_sec", "afc", ...DECODER_OPTIONS.map(([k]) => k), ...MODE_KEYS.map(([k]) => k)];
 
 function radioFileOf(sv, name) { return ((sv.link.seat || {}).radio_files || []).find(x => x.name === name); }
 
@@ -2740,6 +2746,7 @@ function pickSetting(link, name, key, value) {
     delete pend.afc;
     delete pend.itila_window_sec;
   }
+  if (key === "decoder" && !(saved.chorus_with || []).includes(value)) delete pend.chorus;  // no Chorus with it
   if (!Object.keys(pend).length) delete app.pending[k];
   renderSettings();
 }
@@ -2781,7 +2788,7 @@ function copyPlan(sv, i) {
   const others = Object.keys(pend).filter(x => !RX_KEYS.includes(x));
   const live = run && others.every(x => x === "band" || x === "record") && others.length <= 1;  // a band or recording changes in place
   const label = { sample_rate: "bandwidth", run: "run", band: "band", antenna: "antenna", rf_gain: "RF gain", record: "recording", afc: "AFC", itila_window_sec: "window",
-    validation: "call validation", call_source: "known call list", decoder: "CW decoder", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])),
+    validation: "call validation", call_source: "known call list", decoder: "CW decoder", chorus: "Chorus", ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])),
     ...Object.fromEntries(MODE_KEYS) };
   const what = pend.remove ? `remove ${typeof pend.remove === "string" ? pend.remove : i.name}`
     : Object.entries(pend).map(([key, v]) => key === "rx_bands" ? Object.entries(v).map(([n, b]) => `${radio}-${n} ${b}`).join(", ")
@@ -2793,7 +2800,7 @@ function nodePlan(sv, radio, copies) {  // a Flex radio's decoder options, for e
   const seat = sv.link.seat || {}, k = pendKey(sv, nodeKey(radio)), pend = app.pending[k] || {}, picked = Object.keys(pend), differ = nodeDiffers(seat, radio);
   if (!picked.length && !differ.length) return null;
   const running = copies.filter(c => c.state === "running").map(c => c.name);
-  const label = { sample_rate: "bandwidth", record: "recording", decoder: "CW decoder", validation: "call validation", call_source: "known call list", itila_window_sec: "window", afc: "AFC",
+  const label = { sample_rate: "bandwidth", record: "recording", decoder: "CW decoder", chorus: "Chorus", validation: "call validation", call_source: "known call list", itila_window_sec: "window", afc: "AFC",
     ...Object.fromEntries(DECODER_OPTIONS.map(([key, l]) => [key, l])), ...Object.fromEntries(MODE_KEYS) };
   const what = picked.length ? picked.map(key => `${label[key] || key} ${pend[key] === true ? "on" : pend[key] === false ? "off" : key === "sample_rate" ? `${pend[key] / 1000} kHz` : pend[key] ?? "none"}`).join(", ")
     : `${copies.map(c => c.name).join(", ")} differ`;
@@ -2967,7 +2974,8 @@ async function applyNode(link, radio) {
     if (ok) changed.push(c);
   }
   if (rate && !ok) for (const c of changed) {  // c: as it was before the first change
-    const was = Object.fromEntries(Object.keys(settings).filter(key => key in c.settings && c.settings[key] !== settings[key]).map(key => [key, c.settings[key]]));
+    const keys = "decoder" in settings ? [...Object.keys(settings), "chorus"] : Object.keys(settings);  // a decoder can turn Chorus off
+    const was = Object.fromEntries(keys.filter(key => key in c.settings && (c.settings[key] !== settings[key] || (key === "chorus" && "decoder" in settings))).map(key => [key, c.settings[key]]));
     if (Object.keys(was).length && await seatRequest(link, "set", c.name, was) && app.work) app.work.errors.push(`${c.name} went back too: a radio's receivers share one bandwidth.`);
   }
   // then recording, in place on every running receiver: after the restarts, which come up not recording

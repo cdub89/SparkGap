@@ -130,8 +130,9 @@ A receiver's settings:
   narrow filter. **Best** (the default) shows whichever it is surer of;
   you can show both, or only one. This is for this browser, all receivers.
 - **Decoder options** (click to open): the spot rule, call validation, the
-  known call list, the decode window, AFC and, under the Gated Rule, its
-  filters. The line beside it sums them up. Changes restart the receiver.
+  known call list, the CW decoder, the decode window, AFC and, under the Gated
+  Rule, its filters. The line beside it sums them up. Changes restart the
+  receiver.
   **Reset to defaults** goes back to the shipped settings.
 - **Window (Experimental)**: how much signal each decoded window holds.
   Shorter windows show text sooner but give the decoder less signal to work
@@ -155,6 +156,14 @@ Settings, in plain terms:
   ([SPOT_RULES.md](SPOT_RULES.md)). Validation steps the reads a call needs:
   permissive one fewer, aggressive one more; normal (the default) suits most
   stations.
+- **CW decoder**: itila2 is the default; itila3 is experimental and offered
+  where its library is built.
+- **Chorus**: runs DeepCW, a neural network, alongside the CW decoder and
+  combines their spots ([DEEPCW.md](DEEPCW.md)): `cw_decoder` `chorus` with
+  itila2, `chorus3` with itila3 once the receiver's code has it. It is greyed
+  out where the code can't run it: it needs `make native` with
+  `libglib2.0-dev`. Enabling it also turns on its extractor check
+  (`deepcw_callev: "v2"`).
 - **AFC**: each signal's decoder follows the signal's own tone, which helps
   weak signals and ones slightly off tune. Changing it restarts the receiver.
   It acts only with the itila2 decoder and is greyed out with any other.

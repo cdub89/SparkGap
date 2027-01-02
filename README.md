@@ -171,7 +171,7 @@ Dependencies (Debian/Ubuntu):
 
 ```
 apt install build-essential gcc python3 python3-numpy python3-scipy \
-            libfftw3-dev pkg-config
+            libfftw3-dev pkg-config libglib2.0-dev
 ```
 
 PSKReporter and MQTT need `paho-mqtt>=2.0`, which Ubuntu doesn't package; use
@@ -185,6 +185,10 @@ Build the C libraries (`make native ARCH=native` for `-march=native`):
 ```
 make native
 ```
+
+DeepCW is built in with `libglib2.0-dev` (2.72 or later) and `pkg-config`;
+without them `make native` says it left DeepCW out, and the rest works. The
+shipped libraries have DeepCW; the chorus's extractor check needs `make native`.
 
 FT8 needs `decode_ft8` from [ft8_lib](https://github.com/kgoba/ft8_lib): `make ft8` fetches it
 (pinned to the commit tested) and builds it beside `sparkgap.py`. To use one elsewhere, set
@@ -201,7 +205,7 @@ telnet localhost 7300
 Every config needs at least your `callsign` and `grid`; the examples below show the rest.
 `cw_decoder: itila2` (the default) is the current decoder, with the Gated Rule; `cw_decoder: itila` selects the original chain
 ([docs/HISTORY.md](docs/HISTORY.md)).
-`cw_decoder: deepcw` (experimental, built with `make dcw4`) decodes with e04's DeepCW network on itila2's
+`cw_decoder: deepcw` (experimental) decodes with e04's DeepCW network on itila2's
 scanner; `deepcw_compare: true` logs its text beside itila2's; `cw_decoder: chorus` runs both on every signal
 and combines their decisions ([docs/DEEPCW.md](docs/DEEPCW.md)).
 

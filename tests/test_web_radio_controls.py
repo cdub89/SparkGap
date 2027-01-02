@@ -65,8 +65,8 @@ def test_itila3_is_offered_only_where_its_scanner_is_built(seat: Seat) -> None: 
 
 
 def test_a_config_s_own_decoder_stays_offered(seat: Seat) -> None:  # noqa: F811
-    write_config(seat.root / "config" / "dallas1.local.json", {"cw_decoder": "chorus"})
-    assert seat.decoders(seat.instance("dallas1")) == ["itila2", "chorus"]
+    write_config(seat.root / "config" / "dallas1.local.json", {"cw_decoder": "deepcw"})
+    assert seat.decoders(seat.instance("dallas1")) == ["itila2", "deepcw"]
 
 
 def test_the_digital_modes_read_as_sparkgap_reads_a_missing_key() -> None:

@@ -1,6 +1,7 @@
 """seat.py runs a machine's SparkGap instances: real processes from
 stand-in sparkgap.py and flex_station.py scripts in a temporary root."""
 
+import ctypes
 import json
 import re
 import socket
@@ -155,6 +156,77 @@ def test_decoder_toggles_between_itila2_and_itila3(seat: Seat) -> None:
     assert seat.settings(i)["spot_rule"] == "gates"
     with pytest.raises(SeatError, match="decoder must be one of"):
         seat.change("dallas1", {"decoder": "bogus"})
+
+
+def _deepcw_code(i: seat_mod.Instance, libs: str) -> None:
+    """Stand-ins for a build with DeepCW, both scanners and the extractor check; libs: its _ITILA_LIBS names."""
+    (i.code / "dcw4").mkdir()
+    (i.code / "dcw4" / "deepcw-v4-narrow.bin").write_bytes(b"w")
+    (i.code / "libitila2_scanner.so").write_bytes(b"\x7fELF\xff\x00itila_sc_create\x00itila_sc_set_dcw4\x00")
+    (i.code / "libitila3_scanner.so").write_bytes(b"")
+    (i.code / "libsg_callev.so").write_bytes(b"")
+    with open(i.code / "sparkgap.py", "a") as f:
+        f.write("\n_ITILA_LIBS = {" + ", ".join(f"'{n}': './libitila2.so'" for n in libs.split()) + "}\n")
+
+
+@pytest.mark.parametrize("gone", ["libitila2_scanner.so", "libsg_callev.so", "dcw4/deepcw-v4-narrow.bin", "plain"])
+def test_chorus_needs_the_deepcw_build(seat: Seat, gone: str) -> None:
+    i = seat.instance("dallas1")
+    _deepcw_code(i, "itila3 chorus")
+    assert seat.settings(i)["chorus_with"] == ["itila2"] and seat.settings(i)["decoders"] == ["itila2", "itila3"]
+    if gone == "plain":  # the scanner built without glib has the same name
+        (i.code / "libitila2_scanner.so").write_bytes(b"\x7fELF\xff\x00itila_sc_create\x00")
+    else:
+        (i.code / gone).unlink()
+    assert seat.settings(i)["chorus_with"] == []
+    assert seat.change("dallas1", {"chorus": True}) == "dallas1: chorus False"
+    assert seat.config(i)["cw_decoder"] == "itila2"
+
+
+def test_chorus_runs_the_version_of_the_decoder_picked(seat: Seat) -> None:
+    i = seat.instance("dallas1")
+    _deepcw_code(i, "itila3 chorus chorus3")
+
+    def now() -> tuple[str, bool, str]:
+        st = seat.settings(i)
+        return st["decoder"], st["chorus"], seat.config(i)["cw_decoder"]
+
+    write_config(i.config, {"deepcw_callev": False})
+    seat.change("dallas1", {"chorus": True})
+    assert now() == ("itila2", True, "chorus") and seat.config(i)["deepcw_callev"] == "v2"
+    seat.change("dallas1", {"decoder": "itila3"})  # Chorus stays enabled, with itila3's version
+    assert now() == ("itila3", True, "chorus3")
+    assert all(seat.config(i)[k] is True for k in ("chorus_near_rival", "chorus_silent_listen", "chorus_dcw_majority"))
+    seat.change("dallas1", {"decoder": "itila2"})
+    assert now() == ("itila2", True, "chorus")
+    seat.change("dallas1", {"chorus": False})
+    assert now() == ("itila2", False, "itila2")
+    seat.change("dallas1", {"chorus": True, "decoder": "itila3"})  # both at once, in either order
+    assert now() == ("itila3", True, "chorus3")
+    seat.change("dallas1", {"decoder": "itila2", "chorus": False})
+    assert now() == ("itila2", False, "itila2")
+
+
+def test_chorus_is_off_with_a_decoder_that_has_no_version_of_it(seat: Seat) -> None:
+    i = seat.instance("dallas1")
+    _deepcw_code(i, "itila3 chorus")  # no chorus3 in this code
+    for asked in ({"decoder": "itila3", "chorus": True}, {"chorus": True, "decoder": "itila3"}, {"chorus": True}):
+        seat.change("dallas1", asked)  # the last one on a receiver already on itila3
+        assert seat.config(i)["cw_decoder"] == "itila3" and not seat.settings(i)["chorus"]
+    seat.change("dallas1", {"decoder": "itila2", "chorus": True})
+    seat.change("dallas1", {"decoder": "itila3"})
+    assert seat.config(i)["cw_decoder"] == "itila3"
+    for bad, why in (({"chorus": "yes"}, "chorus must be true or false"), ({"decoder": "itila3", "chorus": "yes"}, "chorus must be"),
+                     ({"chorus": True, "decoder": "bogus"}, "decoder must be one of")):
+        with pytest.raises(SeatError, match=why):
+            seat.change("dallas1", bad)
+    assert seat.config(i)["cw_decoder"] == "itila3"
+
+
+def test_the_deepcw_check_agrees_with_the_library_itself() -> None:
+    """The shipped libitila2_scanner.so has DeepCW; CI builds its own over it, without."""
+    lib = ctypes.CDLL(str(seat_mod.CODE / "libitila2_scanner.so"))
+    assert seat_mod.deepcw_built(seat_mod.CODE) is hasattr(lib, seat_mod.DEEPCW_SYMBOL)
 
 
 def test_telnet_port_is_written_when_free_and_no_other_receivers(seat: Seat) -> None:

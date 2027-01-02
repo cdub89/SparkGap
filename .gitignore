@@ -10,6 +10,7 @@ bayes-cwskimmer
 bayes-cwskimmer2
 bayes-cwskimmer3
 libcw_dispatcher.so
+libsg_callev.so
 __pycache__/
 
 # Audio recordings (large)
