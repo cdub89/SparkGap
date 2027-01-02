@@ -2975,7 +2975,7 @@ async function applyNode(link, radio) {
   }
   if (rate && !ok) for (const c of changed) {  // c: as it was before the first change
     const keys = "decoder" in settings ? [...Object.keys(settings), "chorus"] : Object.keys(settings);  // a decoder can turn Chorus off
-    const was = Object.fromEntries(keys.filter(key => key in c.settings && c.settings[key] !== settings[key]).map(key => [key, c.settings[key]]));
+    const was = Object.fromEntries(keys.filter(key => key in c.settings && (c.settings[key] !== settings[key] || (key === "chorus" && "decoder" in settings))).map(key => [key, c.settings[key]]));
     if (Object.keys(was).length && await seatRequest(link, "set", c.name, was) && app.work) app.work.errors.push(`${c.name} went back too: a radio's receivers share one bandwidth.`);
   }
   // then recording, in place on every running receiver: after the restarts, which come up not recording
